@@ -111,25 +111,27 @@ CatToken create_moqt_token() {
   token.core.exp = std::chrono::system_clock::to_time_t(
       std::chrono::system_clock::now() + std::chrono::hours{1});
 
-  // MOQT claims
+  // MOQT claims. Track Namespaces are tuples; `exactly` pins the tuple
+  // length, `startingWith` also admits longer namespaces.
   MoqtClaims moqt_claims = MoqtClaims::create(2);
 
   // Publisher permissions
   std::vector<int> publish_actions = {moqt_actions::PUBLISH};
-  moqt_claims.addScope(publish_actions, MoqtBinaryMatch::exact("live-streams"),
+  moqt_claims.addScope(publish_actions,
+                       MoqtNamespaceMatch::exactly({"live-streams"}),
                        MoqtBinaryMatch::prefix("user123-"));
 
   // Subscriber permissions
   std::vector<int> subscribe_actions = {moqt_actions::SUBSCRIBE,
                                         moqt_actions::FETCH};
   moqt_claims.addScope(subscribe_actions,
-                       MoqtBinaryMatch::exact("public-streams"),
+                       MoqtNamespaceMatch::startingWith({"public-streams"}),
                        MoqtBinaryMatch::prefix("news-"));
 
-  // Set revalidation interval
-  moqt_claims.setRevalidationInterval(std::chrono::seconds{300});
-
   token.extended.setMoqtClaims(std::move(moqt_claims));
+
+  // Set revalidation interval (`moqt-reval`)
+  token.withMoqtRevalidationInterval(std::chrono::seconds{300});
 
   return token;
 }

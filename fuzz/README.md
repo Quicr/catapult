@@ -13,7 +13,7 @@ directly to the parser under test rather than to a composition of them.
 | `fuzz_cwt_decode_payload` | `Cwt::decodePayload` | Payload-only decode; exercises the CBOR-to-CatToken conversion without triggering crypto. |
 | `fuzz_cwt_header` | `Cwt::decodeHeader` | Header extraction the KeyResolver dispatch depends on. |
 | `fuzz_base64url` | `base64UrlDecode` | Input surface for every base64url-encoded token. |
-| `fuzz_dpop_deserialize` | `DpopProof::deserialize` | JOSE + JWT parser accepting attacker-controlled proofs. |
+| `fuzz_dpop_deserialize` | `DpopProof::parse` | Strict COSE_Sign1 DPoP proof parser (`kccs` COSE_Key, `actx`, `ath`) accepting attacker-controlled proofs. |
 
 Every harness catches `catapult::CatError` (and any expected `std::exception`)
 and returns `0`. Uncaught exceptions, timeouts, and sanitizer traps are all

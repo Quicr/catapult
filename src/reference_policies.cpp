@@ -149,11 +149,6 @@ bool IpAllowlistPolicy::acceptProofOfPossession(const CatProofOfPossession&,
   return matches(ctx);
 }
 
-bool IpAllowlistPolicy::acceptDpopBinding(const CatDpopSettings&,
-                                          const PolicyContext& ctx) {
-  return matches(ctx);
-}
-
 bool IpAllowlistPolicy::acceptRequestDirective(std::string_view,
                                                const CatRequestDirective&,
                                                const PolicyContext& ctx) {
@@ -173,24 +168,6 @@ bool IpAllowlistPolicy::acceptGeohash(const GeohashClaimValue&,
 bool IpAllowlistPolicy::acceptGeoAltitude(const GeoAltitude&,
                                           const PolicyContext& ctx) {
   return matches(ctx);
-}
-
-// --------------------------------------------------------------------------
-// DpopBindingPolicy
-// --------------------------------------------------------------------------
-
-bool DpopBindingPolicy::acceptDpopBinding(const CatDpopSettings& wire,
-                                          const PolicyContext& ctx) {
-  if (ctx.dpop_proof == nullptr) {
-    CAT_METRIC_INC(::catapult::metrics::names::kPolicyDpopBindingReject);
-    return false;
-  }
-  if (overlay_target_ != nullptr) {
-    std::lock_guard<std::mutex> lock(overlay_mu_);
-    overlay_target_->overlayCatDpopSettings(wire);
-  }
-  CAT_METRIC_INC(::catapult::metrics::names::kPolicyDpopBindingAccept);
-  return true;
 }
 
 }  // namespace catapult

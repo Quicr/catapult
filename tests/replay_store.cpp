@@ -122,6 +122,18 @@ TEST_SUITE("InMemoryReplayStore") {
     CHECK(store.admit(exact, now, 300s) == ReplayAdmitResult::Admitted);
   }
 
+  TEST_CASE("Short-window traffic does not purge a longer-window entry") {
+    // cleanup on every admit, so each short-window admit sweeps the shard.
+    InMemoryReplayStore store{1024, 1};
+    auto t0 = Clock::now();
+    REQUIRE(store.admit("long", t0, 300s) == ReplayAdmitResult::Admitted);
+    for (int i = 0; i < 64; ++i) {
+      (void)store.admit("short-" + std::to_string(i), t0 + 100s, 10s);
+    }
+    store.purgeExpired(t0 + 100s, 10s);
+    CHECK(store.admit("long", t0 + 100s, 300s) == ReplayAdmitResult::Replay);
+  }
+
   TEST_CASE("purgeExpired drops expired entries") {
     InMemoryReplayStore store;
     auto t0 = Clock::now();

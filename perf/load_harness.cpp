@@ -3,19 +3,20 @@
  * @brief Single-host CDN-scale proof for the CAT admission hot path.
  *
  * Spawns `--threads` worker threads that hammer a single, shared
- * `CatTokenValidator` + `DpopProofValidator` pair with a realistic
- * workload:
+ * `CatTokenValidator` (with a shared `DpopProofValidator` installed) with
+ * a realistic workload:
  *
- *   - each worker holds its own pool of pre-signed CAT tokens and DPoP
- *     key pairs, sized so the working set collectively spans
- *     `--flows` distinct "client sessions"
+ *   - workers share a pool of pre-signed, DPoP-bound CAT tokens and
+ *     client DPoP keys spanning `--flows` distinct "client sessions"
  *   - every iteration picks a random flow, generates a fresh DPoP
- *     proof (fresh jti so replay tracking exercises insertion, not the
+ *     proof (fresh `cti` so replay tracking exercises insertion, not the
  *     replay-hit fast path), and runs the full admission sequence:
- *     `Cwt::validateCwt` → `CatTokenValidator::intoValidated` →
- *     `DpopProofValidator::validate_proof`
+ *     `Cwt::validateCwt` → `CatTokenValidator::intoValidated` (which
+ *     verifies the proof, checks the MOQT scope and commits the proof
+ *     `cti` to the replay store)
  *   - a small fraction of iterations (`--replay-pct`) intentionally
- *     replay a previously-used jti to exercise the replay-reject path
+ *     replay a previously-accepted proof to exercise the replay-reject
+ *     path
  *   - a small fraction of iterations (`--expired-pct`) use an expired
  *     token to exercise the temporal-reject path
  *
@@ -28,7 +29,7 @@
  * network, TLS, QUIC, or a distributed replay backend — those are the
  * relay's concern. What it does prove is what the library costs *once
  * bytes are on the CPU*, and how that cost degrades as N workers
- * contend on the shared replay store, usage store, and JWK cache.
+ * contend on the shared replay store and DPoP key cache.
  */
 
 #include <algorithm>
@@ -75,10 +76,10 @@ struct Config {
   double expired_pct = 0.01;
   bool pretty = false;
   unsigned seed = 42;
-  // When true, each worker gets its own DpopProofValidator. Diagnostic:
-  // the shared validator's parsed-JWK-cache mutex is single-guarded, so
-  // running per-worker validators isolates whether that mutex is the
-  // bottleneck at high thread counts.
+  // When true, each worker gets its own DpopProofValidator (and
+  // CatTokenValidator wrapping it). Diagnostic: isolates whether the shared
+  // validator's verifier-cache locks are the bottleneck at high thread
+  // counts.
   bool per_worker_dpop = false;
 };
 
@@ -89,7 +90,8 @@ void printUsage(const char* argv0) {
       "  --threads N            worker threads (default 4)\n"
       "  --flows N              distinct client flows (default 1024)\n"
       "  --iterations N         admissions per thread (default 20000)\n"
-      "  --replay-pct F         fraction of iterations that replay jti (0.02)\n"
+      "  --replay-pct F         fraction of iterations that replay a proof "
+      "(0.02)\n"
       "  --expired-pct F        fraction of iterations using expired token "
       "(0.01)\n"
       "  --seed N               RNG seed (default 42)\n"
@@ -141,15 +143,13 @@ Config parseArgs(int argc, char** argv) {
   return c;
 }
 
-// Per-flow static state: signed CWT bytes (never mutated), an equally
-// long-lived DPoP key pair, and the pre-computed jkt for CWT proof
-// validation. Everything the worker needs to admit that flow on a
-// per-request basis is here.
+// Per-flow static state: signed CWT bytes (never mutated) bound via
+// `cnf.ckt` to an equally long-lived client DPoP key. Everything the
+// worker needs to admit that flow on a per-request basis is here.
 struct FlowState {
   std::vector<uint8_t> cwt_bytes;
   std::vector<uint8_t> expired_cwt_bytes;
-  std::unique_ptr<DpopKeyPair> dpop_key;
-  std::string jkt_b64;
+  std::unique_ptr<DpopProofSigner> dpop_key;
 };
 
 // Peak observed permission-adjusted allow/reject counts. We keep this
@@ -257,7 +257,6 @@ int main(int argc, char** argv) {
   metrics::setMetricsSink(metrics_sink);
 
   // --- Setup: issuer key, per-flow CWTs, DPoP key pairs. -------------------
-  const std::string relay_endpoint = "relay.moqt-cdn.example.com:4433";
   const std::string issuer_name = "auth.moqt-cdn.example.com";
   const std::string relay_aud = "relay.moqt-cdn.example.com";
 
@@ -281,14 +280,9 @@ int main(int argc, char** argv) {
           int i = next.fetch_add(1);
           if (i >= cfg.flows) return;
           auto& f = flows[static_cast<size_t>(i)];
-          auto alg = std::make_unique<Es256Algorithm>();
-          f.dpop_key = std::make_unique<DpopKeyPair>(std::move(alg));
-          // JWT proofs are validated against the JWK thumbprint, not the
-          // COSE thumbprint. The CAT token's `cnf.jkt` and the relay's
-          // expected-thumbprint argument to `validate_proof` must both
-          // use the same form.
-          f.jkt_b64 = jwk::calculateJWKThumbprint(
-              f.dpop_key->get_public_key_jwk());
+          f.dpop_key = std::make_unique<DpopProofSigner>(
+              DpopProofSigner::generate(ALG_ES256));
+          const Sha256Digest ckt = f.dpop_key->ckt();
 
           auto build_token = [&](std::chrono::seconds exp_from_now) {
             auto token = CatToken::builder()
@@ -298,14 +292,12 @@ int main(int argc, char** argv) {
                              .build();
             {
               CatConfirmation cnf;
-              cnf.jkt = base64UrlDecode(f.jkt_b64);
-              token.dpop.cnf = std::move(cnf);
+              cnf.ckt = std::vector<uint8_t>(ckt.begin(), ckt.end());
+              token.withConfirmation(std::move(cnf));
             }
-            MoqtClaims moqt;
-            std::vector<int> pub_actions = {moqt_actions::PUBLISH};
-            moqt.addScope(pub_actions, MoqtBinaryMatch::exact("live"),
-                          MoqtBinaryMatch::any());
-            token.extended.setMoqtClaims(std::move(moqt));
+            // PUBLISH any track in namespace ("live").
+            token.withMoqtActions<moqt_actions::PUBLISH>(
+                MoqtNamespaceMatch::exactly({"live"}));
             Cwt cwt(ALG_ES256, token);
             return cwt.createCwt(CwtMode::Signed, issuer_signer);
           };
@@ -320,21 +312,26 @@ int main(int argc, char** argv) {
   std::fprintf(stderr, "load_harness: flow setup done.\n");
 
   // --- Shared validators. Constructed once, shared by every worker. --------
-  CatTokenValidator cat_validator;
-  cat_validator.withExpectedIssuers({issuer_name})
-      .withExpectedAudiences({relay_aud})
-      .withAuthorizationPolicy(&permissivePolicy());
-
-  DpopValidationSettings dpop_settings;
-  dpop_settings.set_window(300s);
+  DpopValidatorConfig dpop_config;
+  dpop_config.default_window = 300s;
+  // Each simulated flow sends far more proofs per second than a real
+  // client; the per-key limit would reject them, so it is off here.
+  dpop_config.per_key_proofs_per_second = 0;
   // A shared replay store, always. Correct replay semantics require
   // it. `--per-worker-dpop` gives each worker its own validator wrapping
-  // this same store, isolating the validator's parsed-JWK-cache mutex
+  // this same store, isolating the validator's verifier-cache locks
   // without losing cross-worker replay detection.
-  auto shared_replay_store = std::make_shared<InMemoryReplayStore>(
-      dpop_settings.get_max_jti_entries(),
-      dpop_settings.get_jti_cleanup_interval());
-  DpopProofValidator shared_dpop_validator(dpop_settings, shared_replay_store);
+  auto shared_replay_store = std::make_shared<InMemoryReplayStore>();
+  auto make_validator = [&](std::shared_ptr<DpopProofValidator> dpop) {
+    CatTokenValidator v;
+    v.withExpectedIssuers({issuer_name})
+        .withExpectedAudiences({relay_aud})
+        .withAuthorizationPolicy(&permissivePolicy())
+        .withDpopValidator(std::move(dpop));
+    return v;
+  };
+  const CatTokenValidator shared_cat_validator = make_validator(
+      std::make_shared<DpopProofValidator>(dpop_config, shared_replay_store));
 
   // --- Worker loop. --------------------------------------------------------
   std::vector<WorkerStats> per_worker(cfg.threads);
@@ -348,12 +345,14 @@ int main(int argc, char** argv) {
       auto& stats = per_worker[t];
       // Local validator when the diagnostic flag is set; otherwise
       // reference the shared one.
-      std::optional<DpopProofValidator> local_dpop;
+      std::optional<CatTokenValidator> local_validator;
       if (cfg.per_worker_dpop) {
-        local_dpop.emplace(dpop_settings, shared_replay_store);
+        local_validator.emplace(
+            make_validator(std::make_shared<DpopProofValidator>(
+                dpop_config, shared_replay_store)));
       }
-      DpopProofValidator& dpop_validator =
-          cfg.per_worker_dpop ? *local_dpop : shared_dpop_validator;
+      const CatTokenValidator& cat_validator =
+          cfg.per_worker_dpop ? *local_validator : shared_cat_validator;
       stats.latencies_ns.reserve(
           static_cast<size_t>(cfg.iterations_per_thread));
 
@@ -361,10 +360,14 @@ int main(int argc, char** argv) {
       std::uniform_int_distribution<int> flow_pick(0, cfg.flows - 1);
       std::uniform_real_distribution<double> unit(0.0, 1.0);
 
-      // Cache a single reused jti for replay-hit iterations so the
-      // second admission actually collides.
-      std::optional<std::string> stashed_jti;
+      // Cache a single previously-accepted proof for replay-hit
+      // iterations so the second admission actually collides.
+      std::optional<std::vector<uint8_t>> stashed_proof;
       int stashed_flow = 0;
+
+      const MoqtTrackNamespace ns{"live"};
+      const MoqtBytes track = moqtBytes("video");
+      const MoqtRequest request{moqt_actions::PUBLISH, ns.view(), track};
 
       for (long i = 0; i < cfg.iterations_per_thread; ++i) {
         int flow_idx = flow_pick(rng);
@@ -372,22 +375,19 @@ int main(int argc, char** argv) {
 
         double roll = unit(rng);
         bool do_expired = roll < cfg.expired_pct;
-        bool do_replay = !do_expired && stashed_jti.has_value() &&
+        bool do_replay = !do_expired && stashed_proof.has_value() &&
                          roll < cfg.expired_pct + cfg.replay_pct;
 
-        std::string jti = do_replay ? *stashed_jti : moqt_dpop::generate_jti();
         int use_flow = do_replay ? stashed_flow : flow_idx;
         auto& active = flows[static_cast<size_t>(use_flow)];
         const auto& cwt_bytes =
             do_expired ? active.expired_cwt_bytes : active.cwt_bytes;
 
-        // JWT-encoded so each proof embeds its own JWK. This avoids
-        // needing to reconfigure `set_cwt_verifier` on the shared
-        // validator per iteration, which would be a data race under
-        // concurrent workers.
-        auto proof = active.dpop_key->generate_proof(
-            moqt_actions::PUBLISH, "live", "video", relay_endpoint, jti,
-            DpopEncoding::JWT);
+        // Proof signing is client-side work and stays outside the timed
+        // region.
+        std::vector<uint8_t> proof =
+            do_replay ? *stashed_proof
+                      : active.dpop_key->createProof(request, cwt_bytes);
 
         auto op_start = std::chrono::steady_clock::now();
         bool allowed = false;
@@ -397,30 +397,17 @@ int main(int argc, char** argv) {
               std::span<const uint8_t>(cwt_bytes.data(), cwt_bytes.size()),
               *issuer_verifier);
           PolicyContext pctx;
-          int action = moqt_actions::PUBLISH;
-          pctx.moqt_action = action;
-          std::string_view ns_sv = "live";
-          std::string_view tk_sv = "video";
-          pctx.moqt_namespace = ns_sv;
-          pctx.moqt_track = tk_sv;
-          auto validated = cat_validator.intoValidated(
-              std::move(cwt.payload), pctx);
-
-          // JWT-encoded proofs carry their JWK — no per-request
-          // verifier plumbing needed.
-          auto expected_uri = moqt_dpop::construct_moqt_uri(
-              relay_endpoint, "live", "video");
-          if (dpop_validator.validate_proof(proof, moqt_actions::PUBLISH,
-                                            expected_uri, active.jkt_b64)) {
-            allowed = true;
-          } else {
-            // `validate_proof` returns false on both replay-hit and other
-            // DPoP-layer rejections. In this harness, the only
-            // deterministic false-return path is the intentional replay
-            // roll; a false return outside that roll indicates a
-            // configuration bug.
-            reject_class = 3;
-          }
+          pctx.presented_token = std::span<const uint8_t>(cwt_bytes);
+          pctx.dpop_proof_bytes = std::span<const uint8_t>(proof);
+          pctx.moqt_action = request.action;
+          pctx.moqt_namespace = request.track_namespace;
+          pctx.moqt_track = request.track_name;
+          // Verifies the DPoP proof, checks the MOQT scope, then commits
+          // the proof `cti` to the shared replay store.
+          auto validated =
+              cat_validator.intoValidated(std::move(cwt.payload), pctx);
+          (void)validated;
+          allowed = true;
         } catch (const SignatureVerificationError&) {
           reject_class = 1;
         } catch (const TokenExpiredError&) {
@@ -440,9 +427,9 @@ int main(int argc, char** argv) {
                 .count()));
         if (allowed) {
           ++stats.allow;
-          if (!stashed_jti.has_value()) {
-            stashed_jti = jti;
-            stashed_flow = flow_idx;
+          if (!stashed_proof.has_value()) {
+            stashed_proof = std::move(proof);
+            stashed_flow = use_flow;
           }
         } else {
           switch (reject_class) {

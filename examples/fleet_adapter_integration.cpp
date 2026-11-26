@@ -13,7 +13,7 @@
  *
  * The three moving parts, in order:
  *
- *   1. `DistributedReplayStore`     — DPoP `jti` freshness, atomic across
+ *   1. `DistributedReplayStore`     — DPoP proof `cti` freshness, atomic across
  *                                     the fleet, ephemeral is fine.
  *   2. `DistributedUsageStore`      — CAT `cti` usage / revocation,
  *                                     atomic + persistent + fleet-scoped.
@@ -54,7 +54,7 @@ using namespace catapult;
 using Clock = std::chrono::system_clock;
 
 // ---------------------------------------------------------------------------
-// 1. DistributedReplayStore — DPoP jti freshness with cluster atomicity.
+// 1. DistributedReplayStore — DPoP proof cti freshness with cluster atomicity.
 //
 // A production adapter forwards `admit()` to a service whose primitive
 // is atomic across every relay: Redis `SET NX PX`, a SERIALIZABLE
@@ -140,7 +140,13 @@ class DistributedUsageStore final : public UsageStateHook {
     virtual std::optional<UsageAdmitResult> admit(
         std::string_view cti, CatReplayMode mode,
         std::optional<Clock::time_point> expiry) = 0;
+    // `catreplay` = 1: atomically bind `cti` to `connection_id` if unbound
+    // and report whether it is bound to that connection.
+    virtual std::optional<UsageAdmitResult> bindConnection(
+        std::string_view cti, std::string_view connection_id,
+        Clock::time_point retain_until) = 0;
     virtual std::optional<RevokeResult> revoke(std::string_view cti) = 0;
+    virtual std::optional<bool> isRevoked(std::string_view cti) = 0;
     virtual ~Backend() = default;
   };
 
@@ -157,12 +163,31 @@ class DistributedUsageStore final : public UsageStateHook {
     return r.value_or(UsageAdmitResult::StoreExhausted);
   }
 
+  // draft-ietf-moq-c4m `catreplay` = 1: the first connection to present a
+  // cti owns it until `retain_until`, fleet-wide. The bind-or-compare MUST
+  // be a single atomic backend operation (e.g. Redis `SET NX` followed by
+  // a GET in one Lua script); two relays racing on the same cti must not
+  // both bind it.
+  UsageAdmitResult admitConnection(std::string_view cti,
+                                   std::string_view connection_id,
+                                   Clock::time_point /*now*/,
+                                   Clock::time_point retain_until) override {
+    auto r = backend_->bindConnection(cti, connection_id, retain_until);
+    return r.value_or(UsageAdmitResult::StoreExhausted);
+  }
+
   RevokeResult revoke(std::string_view cti) override {
     auto r = backend_->revoke(cti);
     // Same fail-closed rule for revocation: refusing to record a
     // revocation is safer than silently claiming success and later
     // admitting the token.
     return r.value_or(RevokeResult::StoreExhausted);
+  }
+
+  // Revalidation reads revocation state without recording a use. A
+  // backend that cannot answer is treated as "revoked" (fail closed).
+  bool isRevoked(std::string_view cti, Clock::time_point) const override {
+    return backend_->isRevoked(cti).value_or(true);
   }
 
   void purgeExpired(Clock::time_point) override {
@@ -260,14 +285,14 @@ RelayConfig configureRelay(
   // relay refuses to boot — this is FC-4 in `docs/security-invariants.md`
   // and by design.
   //
-  // DPoP jti freshness runs against a short replay window; an ephemeral
+  // DPoP proof cti freshness runs against a short replay window; an ephemeral
   // backend is acceptable there as long as it is cluster-atomic and
   // fleet-scoped. Persistence is only mandatory for the usage-state
   // hook (revocations must survive restart). We spell out the relaxed
   // requirements at the call site so the decision is auditable.
   FleetRequirements dpop_requirements{
       /*require_cluster_atomicity=*/true,
-      /*require_persistent=*/false,  // jti window is short; ephemeral ok
+      /*require_persistent=*/false,  // proof window is short; ephemeral ok
       /*require_fleet_scope=*/true,
   };
   requireFleetCapableReplayBackend(*cfg.replay_store, dpop_requirements);
@@ -299,8 +324,9 @@ RelayConfig configureRelay(
 struct AdmitInputs {
   std::string_view token_resource_digest;  // caller-computed
   std::string_view context_digest;         // caller-computed
-  std::string_view dpop_jti;               // from parsed DPoP proof
+  std::string_view dpop_cti;               // from verified DPoP proof
   std::string_view cat_cti;                // from parsed CAT token
+  std::string_view connection_id;          // QUIC / WebTransport connection
   CatReplayMode catreplay = CatReplayMode::None;
   std::optional<Clock::time_point> cat_exp;
   std::chrono::seconds dpop_window{60};
@@ -312,8 +338,8 @@ bool admitOneRequest(RelayConfig& cfg, const AdmitInputs& in,
   //
   // Note: even on a cache HIT we still run the replay/usage admissions
   // below. Skipping them here would let an attacker replay a DPoP proof
-  // whose jti was accepted on a prior request — the cache remembers the
-  // *decision*, not that we already consumed the jti nonce.
+  // whose cti was accepted on a prior request — the cache remembers the
+  // *decision*, not that we already consumed the proof cti.
   auto cached = cfg.policy_cache->lookup(in.token_resource_digest,
                                          in.context_digest, now);
   if (!cached.has_value()) {
@@ -335,18 +361,27 @@ bool admitOneRequest(RelayConfig& cfg, const AdmitInputs& in,
     return false;
   }
 
-  // Step 3b: DPoP jti admission. Fires on every request, regardless of
-  // cache hit/miss. `StoreExhausted` → fail closed.
-  auto jti_result = cfg.replay_store->admit(in.dpop_jti, now, in.dpop_window);
-  if (jti_result != ReplayAdmitResult::Admitted) {
+  // Step 3b: DPoP proof `cti` admission. Fires on every request,
+  // regardless of cache hit/miss. `StoreExhausted` → fail closed.
+  auto proof_result =
+      cfg.replay_store->admit(in.dpop_cti, now, in.dpop_window);
+  if (proof_result != ReplayAdmitResult::Admitted) {
     return false;
   }
 
-  // Step 3c: cti usage admission for RejectOnReplay / RevokeOnReplay.
+  // Step 3c: token cti usage admission. `catreplay` = 1 binds the cti to
+  // the first connection that presents it; `catreplay` = 2 is single use.
   // `None` skips this hook by contract.
   if (in.catreplay != CatReplayMode::None) {
-    auto cti_result = cfg.usage_state->admit(in.cat_cti, in.catreplay, now,
-                                             in.cat_exp);
+    UsageAdmitResult cti_result;
+    if (in.catreplay == CatReplayMode::RejectOnReplay) {
+      if (in.connection_id.empty() || !in.cat_exp) return false;
+      cti_result = cfg.usage_state->admitConnection(
+          in.cat_cti, in.connection_id, now, *in.cat_exp);
+    } else {
+      cti_result =
+          cfg.usage_state->admit(in.cat_cti, in.catreplay, now, in.cat_exp);
+    }
     if (cti_result != UsageAdmitResult::Admitted) {
       return false;
     }
@@ -385,14 +420,27 @@ class FakeUsageBackend final : public DistributedUsageStore::Backend {
     return inserted ? UsageAdmitResult::Admitted
                     : UsageAdmitResult::Replay;
   }
+  std::optional<UsageAdmitResult> bindConnection(
+      std::string_view cti, std::string_view connection_id,
+      Clock::time_point) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto [it, _] = bound_.try_emplace(std::string(cti), connection_id);
+    return it->second == connection_id ? UsageAdmitResult::Admitted
+                                       : UsageAdmitResult::Replay;
+  }
   std::optional<RevokeResult> revoke(std::string_view cti) override {
     std::lock_guard<std::mutex> lock(mu_);
     revoked_.emplace(std::string(cti));
     return RevokeResult::Accepted;
   }
+  std::optional<bool> isRevoked(std::string_view cti) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    return revoked_.count(std::string(cti)) != 0;
+  }
  private:
   std::mutex mu_;
   std::unordered_set<std::string> seen_;
+  std::unordered_map<std::string, std::string> bound_;
   std::unordered_set<std::string> revoked_;
 };
 
@@ -406,14 +454,15 @@ int main() {
   const auto now = Clock::now();
   const std::string token_digest(32, 'A');
   const std::string ctx_digest(16, 'B');
-  const std::string jti("jti-1");
+  const std::string proof_cti("proof-cti-1");
   const std::string cti("cti-1");
 
   AdmitInputs in{
       .token_resource_digest = token_digest,
       .context_digest = ctx_digest,
-      .dpop_jti = jti,
+      .dpop_cti = proof_cti,
       .cat_cti = cti,
+      .connection_id = "conn-1",
       .catreplay = CatReplayMode::RejectOnReplay,
       .cat_exp = now + std::chrono::minutes(5),
       .dpop_window = std::chrono::seconds(60),
@@ -423,7 +472,20 @@ int main() {
   const bool second = admitOneRequest(cfg, in, now);
   std::cout << "First admission:  " << (first ? "allow" : "deny") << "\n";
   std::cout << "Second admission: " << (second ? "allow" : "deny")
-            << "  (must be deny — jti was consumed even on cache hit)\n";
+            << "  (must be deny — proof cti was consumed even on cache hit)\n";
+
+  // Same token, fresh proof, but on another connection: `catreplay` = 1
+  // binds the token to conn-1.
+  AdmitInputs other_conn = in;
+  other_conn.dpop_cti = "proof-cti-2";
+  other_conn.connection_id = "conn-2";
+  const bool third = admitOneRequest(cfg, other_conn, now);
+  std::cout << "Other connection: " << (third ? "allow" : "deny")
+            << "  (must be deny — catreplay=1 bound the token to conn-1)\n";
+  if (!first || second || third) {
+    std::cout << "UNEXPECTED admission result\n";
+    return 1;
+  }
 
   // Demonstrate the startup gate rejecting the in-tree default when
   // fleet-wide is required.

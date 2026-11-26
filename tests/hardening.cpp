@@ -1,0 +1,471 @@
+/**
+ * @file hardening.cpp
+ * @brief Regression tests for the security-review follow-ups: COSE header
+ *        rules, deterministic CBOR, request-restriction claims, store
+ *        bounds, side-effect-free revalidation and issuer-bound keys.
+ */
+
+#include <doctest/doctest.h>
+
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "catapult/crypto.hpp"
+#include "catapult/cwt.hpp"
+#include "catapult/dpop.hpp"
+#include "catapult/internal/cbor_writer.hpp"
+#include "catapult/internal/strict_cbor.hpp"
+#include "catapult/key_resolver.hpp"
+#include "catapult/token.hpp"
+#include "catapult/usage_state.hpp"
+#include "catapult/validator.hpp"
+
+using namespace catapult;
+using catapult::internal::CborWriter;
+using namespace std::chrono_literals;
+using Clock = std::chrono::system_clock;
+
+namespace {
+
+int64_t nowS() {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             Clock::now().time_since_epoch())
+      .count();
+}
+
+const std::vector<uint8_t> kMacKey(32, 9);
+
+// COSE_Mac0 with caller-built header buckets around a minimal payload.
+std::vector<uint8_t> mac0(const std::function<void(CborWriter&)>& prot,
+                          const std::function<void(CborWriter&)>& unprot) {
+  CborWriter p, payload;
+  prot(p);
+  payload.map(1);
+  payload.integer(CLAIM_ISS);
+  payload.text("iss");
+  CborWriter mac_input;
+  mac_input.array(4);
+  mac_input.text("MAC0");
+  mac_input.bytes(p.data());
+  mac_input.bytes({});
+  mac_input.bytes(payload.data());
+  HmacSha256Algorithm hmac(kMacKey);
+  auto tag = hmac.sign(mac_input.data());
+  CborWriter out;
+  out.tag(17);
+  out.array(4);
+  out.bytes(p.data());
+  unprot(out);
+  out.bytes(payload.data());
+  out.bytes(tag);
+  return out.take();
+}
+
+void algHeader(CborWriter& w, int extra = 0) {
+  w.map(1 + extra);
+  w.integer(1);
+  w.integer(ALG_HMAC256_256);
+}
+
+}  // namespace
+
+TEST_SUITE("COSE header rules (RFC 9052 §3)") {
+  HmacSha256Algorithm hmac(kMacKey);
+
+  TEST_CASE("Well-formed headers verify") {
+    auto t = mac0([](CborWriter& w) { algHeader(w); },
+                  [](CborWriter& w) { w.map(0); });
+    CHECK_NOTHROW(Cwt::validateCwt(t, hmac));
+  }
+
+  TEST_CASE("crit names an extension we do not implement: rejected") {
+    auto t = mac0(
+        [](CborWriter& w) {
+          algHeader(w, 2);
+          w.integer(2);
+          w.array(1);
+          w.integer(99);
+          w.integer(99);
+          w.integer(1);
+        },
+        [](CborWriter& w) { w.map(0); });
+    CHECK_THROWS(Cwt::validateCwt(t, hmac));
+  }
+
+  TEST_CASE("alg or crit in the unprotected bucket: rejected") {
+    auto alg_unprot = mac0([](CborWriter& w) { algHeader(w); },
+                           [](CborWriter& w) {
+                             w.map(1);
+                             w.integer(1);
+                             w.integer(ALG_HMAC256_256);
+                           });
+    CHECK_THROWS(Cwt::validateCwt(alg_unprot, hmac));
+    auto crit_unprot = mac0([](CborWriter& w) { algHeader(w); },
+                            [](CborWriter& w) {
+                              w.map(1);
+                              w.integer(2);
+                              w.array(1);
+                              w.integer(4);
+                            });
+    CHECK_THROWS(Cwt::validateCwt(crit_unprot, hmac));
+  }
+
+  TEST_CASE("A label in both buckets: rejected") {
+    auto t = mac0(
+        [](CborWriter& w) {
+          algHeader(w, 1);
+          w.integer(4);
+          w.bytes(moqtBytes("k1"));
+        },
+        [](CborWriter& w) {
+          w.map(1);
+          w.integer(4);
+          w.bytes(moqtBytes("k2"));
+        });
+    CHECK_THROWS(Cwt::validateCwt(t, hmac));
+  }
+
+  TEST_CASE("A byte-string kid routes through the resolver") {
+    auto t = mac0(
+        [](CborWriter& w) {
+          algHeader(w, 1);
+          w.integer(4);
+          w.bytes(moqtBytes("key-1"));
+        },
+        [](CborWriter& w) { w.map(0); });
+    CHECK(Cwt::decodeHeader(t).kid == "key-1");
+    StaticKeyResolver r;
+    r.add("key-1", ALG_HMAC256_256, std::make_shared<HmacSha256Algorithm>(kMacKey));
+    CHECK_NOTHROW(Cwt::validateCwt(t, r));
+  }
+}
+
+TEST_SUITE("Deterministic CBOR (RFC 8949 §4.2)") {
+  using catapult::internal::loadStrict;
+  TEST_CASE("Non-shortest heads are rejected for every major type") {
+    for (auto bytes : std::vector<std::vector<uint8_t>>{
+             {0x18, 0x05},              // uint 5 in a one-byte argument
+             {0x38, 0x00},              // -1 likewise
+             {0x58, 0x01, 0x41},        // bstr length 1 in a one-byte head
+             {0x79, 0x00, 0x01, 0x41},  // tstr length in two bytes
+             {0x98, 0x01, 0x00},        // array count
+             {0xb8, 0x01, 0x01, 0x00},  // map count
+         }) {
+      CAPTURE(bytes.size());
+      CHECK_THROWS_AS(loadStrict(bytes), InvalidCborError);
+    }
+    internal::StrictCborOptions tags;
+    tags.allowed_tags = {52};
+    const std::vector<uint8_t> tag = {0xd9, 0x00, 0x34, 0x44, 1, 2, 3, 4};
+    CHECK_THROWS_AS(loadStrict(tag, tags), InvalidCborError);
+  }
+
+  TEST_CASE("Floats must use their shortest exact width") {
+    const std::vector<uint8_t> one_double = {0xfb, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0};
+    const std::vector<uint8_t> one_single = {0xfa, 0x3f, 0x80, 0, 0};
+    const std::vector<uint8_t> one_half = {0xf9, 0x3c, 0x00};
+    CHECK_THROWS_AS(loadStrict(one_double), InvalidCborError);
+    CHECK_THROWS_AS(loadStrict(one_single), InvalidCborError);
+    CHECK_NOTHROW(loadStrict(one_half));
+    // 0.1 needs a double.
+    const std::vector<uint8_t> tenth = {0xfb, 0x3f, 0xb9, 0x99, 0x99,
+                                        0x99, 0x99, 0x99, 0x9a};
+    CHECK_NOTHROW(loadStrict(tenth));
+  }
+
+  TEST_CASE("undefined and unassigned simple values are rejected") {
+    CHECK_THROWS(loadStrict(std::vector<uint8_t>{0xf7}));
+    CHECK_THROWS(loadStrict(std::vector<uint8_t>{0xe0}));
+    CHECK_THROWS(loadStrict(std::vector<uint8_t>{0xf8, 0x20}));
+  }
+
+  TEST_CASE("Our encoder emits preferred floats, so tokens round-trip") {
+    CatToken t;
+    t.withGeoCoordinate(1.5, -0.25, 100.0);
+    t.cat.catpor = CatProofOfPossession{0.5, {1}, std::nullopt};
+    auto bytes = Cwt(ALG_HMAC256_256, t).encodePayload();
+    auto back = Cwt::decodePayload(bytes);
+    CHECK(back.cat.catgeocoord->lat == 1.5);
+    CHECK(back.cat.catgeocoord->lon == -0.25);
+    CHECK(back.cat.catpor->probability == 0.5);
+  }
+}
+
+TEST_SUITE("Request restriction claims") {
+  CatToken base() {
+    CatToken t;
+    t.core.exp = nowS() + 600;
+    return t;
+  }
+
+  TEST_CASE("catnip: address, prefix, ASN and ASN range") {
+    // [52(h'c0a80164'), 52([8, h'0a']), 64512, [64512, 64768]] (draft vector)
+    const std::vector<uint8_t> payload = {
+        0xa1, 0x19, 0x01, 0x37, 0x84, 0xd8, 0x34, 0x44, 0xc0, 0xa8,
+        0x01, 0x64, 0xd8, 0x34, 0x82, 0x08, 0x41, 0x0a, 0x19, 0xfc,
+        0x00, 0x82, 0x19, 0xfc, 0x00, 0x19, 0xfd, 0x00};
+    auto t = Cwt::decodePayload(payload);
+    REQUIRE(t.cat.catnip.has_value());
+    REQUIRE(t.cat.catnip->size() == 4);
+    CHECK(Cwt(ALG_HMAC256_256, t).encodePayload() == payload);
+
+    CatTokenValidator v;
+    auto ip = [&](const char* addr) {
+      PolicyContext c;
+      c.client_ip = std::string_view(addr);
+      return c;
+    };
+    CHECK_NOTHROW(v.validate(t, ip("192.168.1.100")));
+    CHECK_NOTHROW(v.validate(t, ip("10.20.30.40")));
+    CHECK_NOTHROW(v.validate(t, ip("::ffff:10.0.0.1")));  // IPv4-mapped
+    PolicyContext asn_ctx = ip("203.0.113.1");
+    asn_ctx.client_asn = 64600;
+    CHECK_NOTHROW(v.validate(t, asn_ctx));
+    asn_ctx.client_asn = 1;
+    CHECK_THROWS_AS(v.validate(t, asn_ctx), InvalidClaimValueError);
+    // Outside every IP entry and no ASN known: undecidable, fail closed.
+    CHECK_THROWS_AS(v.validate(t, ip("203.0.113.1")), MissingRequiredClaimError);
+    CHECK_THROWS_AS(v.validate(t), MissingRequiredClaimError);
+  }
+
+  TEST_CASE("catnip prefixes must be canonical (RFC 9164)") {
+    // 52([8, h'0a00']) has a trailing zero byte.
+    const std::vector<uint8_t> trailing = {0xa1, 0x19, 0x01, 0x37, 0x81, 0xd8,
+                                           0x34, 0x82, 0x08, 0x42, 0x0a, 0x00};
+    CHECK_THROWS(Cwt::decodePayload(trailing));
+    // 52([4, h'0f']) sets bits past the prefix.
+    const std::vector<uint8_t> bits = {0xa1, 0x19, 0x01, 0x37, 0x81, 0xd8,
+                                       0x34, 0x82, 0x04, 0x41, 0x0f};
+    CHECK_THROWS(Cwt::decodePayload(bits));
+  }
+
+  TEST_CASE("cattpk, catalpn, catm") {
+    auto t = base();
+    t.cat.cattpk = std::vector<uint8_t>{1, 2, 3};
+    t.cat.catalpn = std::vector<std::vector<uint8_t>>{{'m', 'o', 'q'}};
+    t.cat.catm = std::vector<std::string>{"CONNECT"};
+    CatTokenValidator v;
+    const std::vector<uint8_t> tp = {1, 2, 3};
+    const std::vector<uint8_t> other_tp = {9};
+    const std::vector<uint8_t> moq = {'m', 'o', 'q'};
+    PolicyContext c;
+    c.tls_key_thumbprint = std::span<const uint8_t>(tp);
+    c.alpn = std::span<const uint8_t>(moq);
+    c.request_method = std::string_view("CONNECT");
+    CHECK_NOTHROW(v.validate(t, c));
+
+    auto wrong_key = c;
+    wrong_key.tls_key_thumbprint = std::span<const uint8_t>(other_tp);
+    CHECK_THROWS_AS(v.validate(t, wrong_key), InvalidClaimValueError);
+    auto wrong_method = c;
+    wrong_method.request_method = std::string_view("GET");
+    CHECK_THROWS_AS(v.validate(t, wrong_method), InvalidClaimValueError);
+    auto no_alpn = c;
+    no_alpn.alpn.reset();
+    CHECK_THROWS_AS(v.validate(t, no_alpn), MissingRequiredClaimError);
+  }
+
+  TEST_CASE("catu and cath") {
+    auto t = base();
+    CatUriMatchMap catu;
+    catu.components[1] = UriComponentMatch{
+        UriMatchType::Exact,
+        std::vector<uint8_t>{'r', 'e', 'l', 'a', 'y', '.', 'e', 'x'}};
+    t.cat.catu = catu;
+    CatHostHeaderMatchList cath;
+    cath.entries.push_back(CatHeaderMatch{
+        "X-Tenant", UriComponentMatch{UriMatchType::Prefix, {'a', 'c'}}});
+    t.cat.cath = cath;
+    CatTokenValidator v;
+    const std::vector<std::pair<std::string_view, std::string_view>> headers = {
+        {"x-tenant", "acme"}};
+    PolicyContext c;
+    c.request_uri = std::string_view("https://relay.ex/moq");
+    c.request_headers = std::span(headers);
+    CHECK_NOTHROW(v.validate(t, c));
+    auto other_host = c;
+    other_host.request_uri = std::string_view("https://evil.ex/moq");
+    CHECK_THROWS_AS(v.validate(t, other_host), InvalidClaimValueError);
+    const std::vector<std::pair<std::string_view, std::string_view>> wrong = {
+        {"X-Tenant", "zeta"}};
+    auto bad_header = c;
+    bad_header.request_headers = std::span(wrong);
+    CHECK_THROWS_AS(v.validate(t, bad_header), InvalidClaimValueError);
+  }
+
+  TEST_CASE("catgeocoord: within the radius") {
+    auto t = base();
+    t.withGeoCoordinate(48.8566, 2.3522, 5000.0);  // Paris, 5 km
+    CatTokenValidator v;
+    PolicyContext near;
+    near.client_location = PolicyContext::GeoPoint{48.86, 2.34};
+    CHECK_NOTHROW(v.validate(t, near));
+    PolicyContext far;
+    far.client_location = PolicyContext::GeoPoint{51.5074, -0.1278};  // London
+    CHECK_THROWS_AS(v.validate(t, far), GeographicValidationError);
+  }
+
+  TEST_CASE("Restrictions inside or-alternatives") {
+    CatToken lan;
+    lan.cat.catnip = std::vector<CatNipEntry>{
+        CatNipEntry::prefix(kRfc9164IPv4Tag, {10, 0, 0, 0}, 8)};
+    CatToken asn;
+    asn.cat.catnip = std::vector<CatNipEntry>{CatNipEntry::asn(64512)};
+    auto t = base();
+    t.composite.orClaim = composite_utils::createOrFromTokens({lan, asn});
+    CatTokenValidator v;
+    PolicyContext c;
+    c.client_ip = std::string_view("10.1.1.1");
+    c.client_asn = 1;
+    CHECK_NOTHROW(v.validate(t, c));
+    c.client_ip = std::string_view("192.0.2.1");
+    CHECK_THROWS(v.validate(t, c));
+  }
+}
+
+TEST_SUITE("Usage store bounds") {
+  TEST_CASE("catreplay=2 requires exp") {
+    InMemoryUsageState usage;
+    CatTokenValidator v;
+    v.withUsageStateHook(&usage);
+    CatToken t;
+    t.core.cti = std::vector<uint8_t>{1};
+    t.cat.catreplay = CatReplayMode::RevokeOnReplay;
+    CHECK_THROWS_AS(v.validate(t), MissingRequiredClaimError);
+  }
+
+  TEST_CASE("Replay-triggered revocations expire with the token") {
+    InMemoryUsageState usage;
+    const auto t0 = Clock::now();
+    const auto until = t0 + 60s;
+    REQUIRE(usage.admit("c", CatReplayMode::RevokeOnReplay, t0, until) ==
+            UsageAdmitResult::Admitted);
+    CHECK(usage.admit("c", CatReplayMode::RevokeOnReplay, t0, until) ==
+          UsageAdmitResult::Revoked);
+    CHECK(usage.isRevoked("c", t0));
+    usage.purgeExpired(t0 + 61s);
+    CHECK(usage.size() == 0);
+    // Operator revocations are permanent.
+    REQUIRE(usage.revoke("op") == RevokeResult::Accepted);
+    usage.purgeExpired(t0 + 3600s);
+    CHECK(usage.isRevoked("op", t0 + 3600s));
+  }
+}
+
+TEST_SUITE("revalidate()") {
+  TEST_CASE("Single-use and DPoP-bound tokens survive revalidation") {
+    auto signer = DpopProofSigner::generate();
+    CatToken t;
+    t.core.exp = nowS() + 600;
+    t.core.cti = std::vector<uint8_t>{7};
+    t.cat.catreplay = CatReplayMode::RevokeOnReplay;
+    CatConfirmation cnf;
+    auto ckt = signer.ckt();
+    cnf.ckt = std::vector<uint8_t>(ckt.begin(), ckt.end());
+    t.dpop.cnf = cnf;
+    t.withMoqtScope(std::vector<int>{moqt_actions::SUBSCRIBE},
+                    MoqtNamespaceMatch::startingWith({"live"}));
+    t.withMoqtRevalidationInterval(60s);
+
+    HmacSha256Algorithm key(kMacKey);
+    auto bytes = Cwt(ALG_HMAC256_256, t).createCwt(CwtMode::MACed, key);
+    auto decoded = Cwt::validateCwt(bytes, key).payload;
+
+    auto usage = std::make_shared<InMemoryUsageState>();
+    auto dpop = std::make_shared<DpopProofValidator>();
+    CatTokenValidator v;
+    v.withUsageStateHook(usage).withDpopValidator(dpop).withMoqtRevalidation(1s);
+
+    MoqtTrackNamespace ns{"live", "a"};
+    const std::string track = "video";
+    MoqtRequest req{moqt_actions::SUBSCRIBE, ns.view(), moqtBytes(track)};
+    auto proof = signer.createProof(req, bytes);
+    PolicyContext admit;
+    admit.presented_token = std::span<const uint8_t>(bytes);
+    admit.dpop_proof_bytes = std::span<const uint8_t>(proof);
+    admit.moqt_action = req.action;
+    admit.moqt_namespace = ns.view();
+    admit.moqt_track = moqtBytes(track);
+    auto validated = v.intoValidated(decoded, admit);
+    const auto replay_entries = dpop->replayStore().size();
+    const auto usage_entries = usage->size();
+
+    // The stream's own context, without a proof.
+    PolicyContext stream = admit;
+    stream.dpop_proof_bytes.reset();
+    stream.presented_token.reset();
+    for (int i = 0; i < 3; ++i) {
+      CHECK_NOTHROW(v.revalidate(validated, stream));
+    }
+    CHECK(dpop->replayStore().size() == replay_entries);
+    CHECK(usage->size() == usage_entries);
+
+    // Scope still applies.
+    MoqtTrackNamespace other{"vod"};
+    auto out_of_scope = stream;
+    out_of_scope.moqt_namespace = other.view();
+    CHECK(v.tryRevalidate(validated, out_of_scope) ==
+          CatErrorCode::INVALID_CLAIM_VALUE);
+
+    // Revocation ends the stream at the next revalidation.
+    REQUIRE(usage->revoke(std::string_view("\x07", 1)) == RevokeResult::Accepted);
+    CHECK_THROWS_AS(v.revalidate(validated, stream), ReplayAttackError);
+  }
+
+  TEST_CASE("Expiry ends the stream at revalidation") {
+    CatToken t;
+    t.core.exp = nowS() + 10;
+    t.withMoqtScope(std::vector<int>{moqt_actions::SETUP});
+    CatTokenValidator v;
+    PolicyContext c;
+    c.moqt_action = moqt_actions::SETUP;
+    auto validated = v.intoValidated(t, c);
+    c.request_time = Clock::now() + 20s;
+    CHECK_THROWS_AS(v.revalidate(validated, c), TokenExpiredError);
+  }
+}
+
+TEST_SUITE("Issuer-bound keys and the relay preset") {
+  TEST_CASE("A key bound to an issuer cannot sign for another") {
+    auto key = std::make_shared<HmacSha256Algorithm>(kMacKey);
+    StaticKeyResolver r;
+    r.add("tenant-a", ALG_HMAC256_256, key, {"https://a.example"});
+    auto sign = [&](const char* iss) {
+      CatToken t;
+      t.core.iss = iss;
+      Cwt cwt(ALG_HMAC256_256, t);
+      cwt.withKeyId("tenant-a");
+      return cwt.createCwt(CwtMode::MACed, *key);
+    };
+    CHECK_NOTHROW(Cwt::validateCwt(sign("https://a.example"), r));
+    CHECK_THROWS_AS(Cwt::validateCwt(sign("https://b.example"), r),
+                    InvalidIssuerError);
+    // An unbound key still accepts any issuer.
+    StaticKeyResolver open;
+    open.add("tenant-a", ALG_HMAC256_256, key);
+    CHECK_NOTHROW(Cwt::validateCwt(sign("https://b.example"), open));
+  }
+
+  TEST_CASE("forMoqtRelay requires issuers, audiences and a named action") {
+    CHECK_THROWS_AS(CatTokenValidator::forMoqtRelay({}), InvalidClaimValueError);
+    MoqtRelayProfile p;
+    p.issuers = {"https://issuer.example"};
+    p.audiences = {"relay"};
+    auto v = CatTokenValidator::forMoqtRelay(p);
+    CatToken t;
+    t.core.iss = "https://issuer.example";
+    t.core.aud = std::vector<std::string>{"relay"};
+    t.core.exp = nowS() + 60;
+    t.withMoqtScope(std::vector<int>{moqt_actions::SETUP});
+    CHECK_THROWS_AS(v.validate(t), MissingRequiredClaimError);
+    PolicyContext setup;
+    setup.moqt_action = moqt_actions::SETUP;
+    CHECK_NOTHROW(v.validate(t, setup));
+    t.core.aud = std::vector<std::string>{"elsewhere"};
+    CHECK_THROWS_AS(v.validate(t, setup), InvalidAudienceError);
+  }
+}

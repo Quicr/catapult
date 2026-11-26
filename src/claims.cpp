@@ -175,8 +175,11 @@ CatToken& CatToken::withMoqtClaims(MoqtClaims claims) {
 
 CatToken& CatToken::withMoqtRevalidationInterval(
     std::chrono::seconds interval) {
-  auto& moqt_claims = extended.getMoqtClaims();
-  moqt_claims.setRevalidationInterval(interval);
+  if (interval.count() < 0) {
+    throw InvalidClaimValueError("'moqt-reval' must be non-negative");
+  }
+  extended.moqt_reval =
+      std::chrono::duration_cast<std::chrono::milliseconds>(interval);
   return *this;
 }
 

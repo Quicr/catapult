@@ -1,7 +1,8 @@
-// Fuzz target: base64url decoder. Every token surface (CWT bytes, DPoP JWT
-// segments, HTTP headers) hits this decoder before anything else. The
-// implementation MUST NOT crash on padding-vs-no-padding permutations,
-// non-alphabet characters, or lengths that fall on and off the 4-byte grid.
+// Fuzz target: base64url decoder. Every text-transported token surface
+// (base64url CWT bytes, HTTP headers) hits this decoder before anything
+// else. The implementation MUST NOT crash on padding-vs-no-padding
+// permutations, non-alphabet characters, or lengths that fall on and off the
+// 4-byte grid.
 
 #include <cstddef>
 #include <cstdint>

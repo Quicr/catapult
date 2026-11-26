@@ -8,7 +8,9 @@
 #include "catapult/claims.hpp"
 #include "catapult/composite_impl.hpp"
 #include "catapult/cwt.hpp"
+#include "catapult/dpop.hpp"
 #include "catapult/internal/parse_limits.hpp"
+#include "catapult/internal/request_restrictions.hpp"
 #include "catapult/internal/safe_arith.hpp"
 #include "catapult/logging.hpp"
 #include "catapult/metrics.hpp"
@@ -112,6 +114,47 @@ CatTokenValidator& CatTokenValidator::withMoqtScopeContextOptional(
   return *this;
 }
 
+CatTokenValidator CatTokenValidator::forMoqtRelay(MoqtRelayProfile profile) {
+  if (profile.issuers.empty() || profile.audiences.empty()) {
+    throw InvalidClaimValueError(
+        "forMoqtRelay requires expected issuers and audiences");
+  }
+  CatTokenValidator v;
+  v.withExpectedIssuers(profile.issuers)
+      .withExpectedAudiences(profile.audiences)
+      .withClockSkewTolerance(profile.clock_skew_seconds)
+      .withDpopValidator(profile.dpop ? std::move(profile.dpop)
+                                      : std::make_shared<DpopProofValidator>())
+      .withStrictNamespaceActions(profile.strict_namespace_actions);
+  if (profile.usage) v.withUsageStateHook(std::move(profile.usage));
+  if (profile.policy) v.withAuthorizationPolicy(std::move(profile.policy));
+  if (profile.min_revalidation) {
+    v.withMoqtRevalidation(*profile.min_revalidation);
+  }
+  v.moqt_action_required_ = true;
+  return v;
+}
+
+CatTokenValidator& CatTokenValidator::withStrictNamespaceActions(bool strict) {
+  strict_namespace_actions_ = strict;
+  return *this;
+}
+
+CatTokenValidator& CatTokenValidator::withDpopValidator(
+    std::shared_ptr<DpopProofValidator> validator) {
+  dpop_validator_ = std::move(validator);
+  return *this;
+}
+
+CatTokenValidator& CatTokenValidator::withMoqtRevalidation(
+    std::chrono::milliseconds min_interval) {
+  if (min_interval.count() <= 0) {
+    throw InvalidClaimValueError("minimum revalidation interval must be > 0");
+  }
+  min_reval_interval_ = min_interval;
+  return *this;
+}
+
 /**
  * @brief Template-based claim validation helper
  */
@@ -133,179 +176,346 @@ void CatTokenValidator::validate(const CatToken& token) const {
   validate(token, PolicyContext{});
 }
 
+namespace {
+
+enum class Temporal { Ok, Expired, NotYetValid };
+
+// `exp` / `nbf` with the configured leeway. Overflow and an inverted
+// (nbf > exp) window make the claim set malformed, not merely unacceptable.
+Temporal checkTemporal(const CatToken& t, int64_t now, int64_t skew) {
+  if (t.core.exp && t.core.nbf && *t.core.nbf > *t.core.exp) {
+    throw InvalidClaimValueError(
+        "Token 'nbf' is after 'exp' — token is uninhabitable");
+  }
+  if (t.core.exp) {
+    int64_t deadline;
+    if (internal::addOverflow(*t.core.exp, skew, deadline)) {
+      throw InvalidClaimValueError(
+          "'exp' + clock skew tolerance overflows int64_t");
+    }
+    // RFC 8392 / RFC 7519: not accepted "on or after" exp.
+    if (now >= deadline) return Temporal::Expired;
+  }
+  if (t.core.nbf) {
+    int64_t floor;
+    if (internal::subOverflow(*t.core.nbf, skew, floor)) {
+      throw InvalidClaimValueError(
+          "'nbf' - clock skew tolerance overflows int64_t");
+    }
+    if (now < floor) return Temporal::NotYetValid;
+  }
+  return Temporal::Ok;
+}
+
+bool audienceMatches(const std::vector<std::string>& aud,
+                     const std::unordered_set<std::string>& expected) {
+  return std::ranges::any_of(
+      aud, [&](const std::string& a) { return expected.contains(a); });
+}
+
+// Only the parts of the Full Track Name an action addresses are carried
+// in the request, so a stray field cannot make a proof or scope mismatch.
+MoqtRequest requestFrom(const PolicyContext& ctx) {
+  MoqtRequest r;
+  r.action = *ctx.moqt_action;
+  const auto target = moqt_actions::target_of(r.action);
+  if (target != moqt_actions::Target::Session) {
+    r.track_namespace = ctx.moqt_namespace;
+  }
+  if (target == moqt_actions::Target::Track) {
+    r.track_name = ctx.moqt_track;
+  }
+  return r;
+}
+
+// Throws unless the context carries every Full Track Name part the action
+// addresses.
+void requireMoqtTuple(const PolicyContext& ctx, const char* why) {
+  if (!ctx.moqt_action) {
+    throw MissingRequiredClaimError(
+        std::string("policy context: moqt_action (") + why + ")");
+  }
+  if (!moqt_actions::is_valid_action(*ctx.moqt_action)) {
+    throw InvalidClaimValueError("policy context: unknown MOQT action");
+  }
+  const auto target = moqt_actions::target_of(*ctx.moqt_action);
+  if (target != moqt_actions::Target::Session && !ctx.moqt_namespace) {
+    throw MissingRequiredClaimError(
+        std::string("policy context: moqt_namespace (") + why + ")");
+  }
+  if (target == moqt_actions::Target::Track && !ctx.moqt_track) {
+    throw MissingRequiredClaimError(
+        std::string("policy context: moqt_track (") + why + ")");
+  }
+}
+
+// Claims that bind the token itself (and `moqt-reval`, which the draft
+// confines to the base claim set) make a composite claim set malformed. The
+// decoder rejects them on the wire; this walk covers tokens built in memory
+// and runs over every claim set, independent of evaluation short-circuits.
+void assertCompositeWellFormed(const CompositeClaims& c, size_t depth);
+
+void assertClaimSetWellFormed(const ClaimSet& cs, size_t depth) {
+  if (depth > composite_constants::MAX_NESTING_DEPTH) {
+    throw InvalidClaimValueError(
+        "Composite claim nesting depth exceeds maximum");
+  }
+  auto walk = [&](const auto& composite) {
+    if (composite.claims.empty() ||
+        composite.claims.size() >
+            composite_constants::MAX_CLAIM_SETS_PER_COMPOSITE) {
+      throw InvalidClaimValueError("composite claim set count out of range");
+    }
+    for (const auto& inner : composite.claims) {
+      assertClaimSetWellFormed(inner, depth + 1);
+    }
+  };
+  if (cs.token) {
+    const auto& t = *cs.token;
+    if (t.extended.moqt_reval) {
+      throw InvalidClaimValueError(
+          "'moqt-reval' MUST NOT appear inside a composite claim");
+    }
+    if (t.dpop.cnf || t.dpop.catdpop || t.cat.catreplay) {
+      throw InvalidClaimValueError(
+          "'cnf', 'catdpop' and 'catreplay' are not permitted inside a "
+          "composite claim");
+    }
+    assertCompositeWellFormed(t.composite, depth);
+  } else if (cs.orComposite) {
+    walk(*cs.orComposite);
+  } else if (cs.andComposite) {
+    walk(*cs.andComposite);
+  } else if (cs.norComposite) {
+    walk(*cs.norComposite);
+  } else {
+    throw InvalidClaimValueError("empty composite claim set");
+  }
+}
+
+void assertCompositeWellFormed(const CompositeClaims& c, size_t depth) {
+  auto check = [&](const auto& opt) {
+    if (!opt || !*opt) return;
+    const auto& composite = **opt;
+    if (composite.claims.empty() ||
+        composite.claims.size() >
+            composite_constants::MAX_CLAIM_SETS_PER_COMPOSITE) {
+      throw InvalidClaimValueError("composite claim set count out of range");
+    }
+    for (const auto& cs : composite.claims) {
+      assertClaimSetWellFormed(cs, depth + 1);
+    }
+  };
+  check(c.orClaim);
+  check(c.norClaim);
+  check(c.andClaim);
+}
+
+}  // namespace
+
+// Validation order (production readiness gate 1):
+//   1. temporal, issuer and audience claims
+//   2. structural sanity of geographic claims
+//   3. `moqt-reval` capability
+//   4. DPoP proof (stateless verification)
+//   5. composite claims, evaluated against the request
+//   6. operator policy hooks (they see the verified DPoP proof)
+//   7. MOQT scopes
+//   8. commit: DPoP `cti` replay state, then `catreplay` usage state
+// Nothing is written before step 8, so a request rejected for any
+// request-specific reason leaves no trace in replay or usage state.
 void CatTokenValidator::validate(const CatToken& token,
                                  const PolicyContext& context) const {
-  CAT_LOG_DEBUG("Starting token validation");
+  validateImpl(token, context, Mode::Admit);
+}
 
-  // Compile-time validation of all claim types used in validation
+void CatTokenValidator::revalidate(const ValidatedCatToken& token,
+                                   const PolicyContext& context) const {
+  validateImpl(token.token(), context, Mode::Revalidate);
+}
+
+CatErrorCode CatTokenValidator::tryRevalidate(
+    const ValidatedCatToken& token,
+    const PolicyContext& context) const noexcept {
+  try {
+    revalidate(token, context);
+    return CatErrorCode::SUCCESS;
+  } catch (const CatError& e) {
+    return e.errorCode();
+  } catch (...) {
+    return CatErrorCode::INVALID_CLAIM_VALUE;
+  }
+}
+
+void CatTokenValidator::validateImpl(const CatToken& token,
+                                     const PolicyContext& context,
+                                     Mode mode) const {
+  CAT_LOG_DEBUG("Starting token validation");
+  if (moqt_action_required_ && !context.moqt_action) {
+    throw MissingRequiredClaimError("policy context: moqt_action");
+  }
+
   using namespace claim_validation;
   validate_claims<IssuerClaim, AudienceClaim, ExpirationClaim, NotBeforeClaim,
                   CwtIdClaim, CatUsageClaim, CatVersionClaim>();
 
-  // Additional registry validation
-  static_assert(StandardClaimRegistry::is_valid_id(ExpirationClaim::value),
-                "ExpirationClaim not in standard registry");
-  static_assert(StandardClaimRegistry::is_valid_id(NotBeforeClaim::value),
-                "NotBeforeClaim not in standard registry");
+  // One whole-second clock reading for every step, including the commits,
+  // so a check and the state it writes cannot disagree about "now".
+  const int64_t now =
+      std::chrono::duration_cast<std::chrono::seconds>(
+          context.request_time.value_or(std::chrono::system_clock::now())
+              .time_since_epoch())
+          .count();
+  const auto now_tp =
+      std::chrono::system_clock::time_point(std::chrono::seconds(now));
 
-  auto now = std::chrono::duration_cast<std::chrono::seconds>(
-                 std::chrono::system_clock::now().time_since_epoch())
-                 .count();
-
-  // Cross-claim relationship: nbf must not exceed exp.
-  if (token.core.exp && token.core.nbf && *token.core.nbf > *token.core.exp) {
-    throw InvalidClaimValueError(
-        "Token 'nbf' is after 'exp' — token is uninhabitable");
-  }
-
-  // Check expiration. Guard the tolerance addition against signed overflow
-  // before comparing against `now`.
-  if (token.core.exp) {
-    const int64_t exp = *token.core.exp;
-    int64_t exp_deadline;
-    if (internal::addOverflow(exp, clockSkewTolerance_, exp_deadline)) {
-      // Overflow implies an implausibly distant future — treat as invalid
-      // rather than accept a token whose deadline cannot be represented.
-      throw InvalidClaimValueError(
-          "'exp' + clock skew tolerance overflows int64_t");
-    }
-    if (now > exp_deadline) {
+  switch (checkTemporal(token, now, clockSkewTolerance_)) {
+    case Temporal::Expired:
       throw TokenExpiredError();
-    }
-  }
-
-  // Check not before, guarding subtraction against signed overflow.
-  if (token.core.nbf) {
-    const int64_t nbf = *token.core.nbf;
-    int64_t nbf_floor;
-    if (internal::subOverflow(nbf, clockSkewTolerance_, nbf_floor)) {
-      throw InvalidClaimValueError(
-          "'nbf' - clock skew tolerance overflows int64_t");
-    }
-    if (now < nbf_floor) {
+    case Temporal::NotYetValid:
       throw TokenNotYetValidError();
-    }
+    case Temporal::Ok:
+      break;
   }
-
-  // Check issuer
   if (expectedIssuers_) {
-    if (token.core.iss) {
-      if (expectedIssuers_->find(*token.core.iss) == expectedIssuers_->end()) {
-        throw InvalidIssuerError();
-      }
-    } else {
-      throw MissingRequiredClaimError("iss");
+    if (!token.core.iss) throw MissingRequiredClaimError("iss");
+    if (!expectedIssuers_->contains(*token.core.iss)) {
+      throw InvalidIssuerError();
     }
   }
-
-  // Check audience
   if (expectedAudiences_) {
-    if (token.core.aud) {
-      bool found = false;
-      for (const auto& aud : *token.core.aud) {
-        if (expectedAudiences_->find(aud) != expectedAudiences_->end()) {
-          found = true;
-          break;
-        }
-      }
-      if (!found) {
-        throw InvalidAudienceError();
-      }
-    } else {
-      throw MissingRequiredClaimError("aud");
+    if (!token.core.aud) throw MissingRequiredClaimError("aud");
+    if (!audienceMatches(*token.core.aud, *expectedAudiences_)) {
+      throw InvalidAudienceError();
     }
   }
 
   validateGeographicRestrictions(token);
-  validateCompositeClaims(token);
-  validateAuthorizationPolicy(token, context);
-  validateMoqtRevalidation(token, now);
-  validateMoqtScopes(token, context);
+  validateMoqtRevalidation(token);
 
-  // Usage admission runs LAST — any earlier check can reject the token
-  // for reasons that are request-specific (policy hook, MOQT scope,
-  // reval deadline). If admission ran before those checks, a token
-  // rejected for a request-side reason would still have consumed its
-  // one-time `cti`, so the client could never retry with a corrected
-  // request. `UsageStateHook::admit` is the single write in this
-  // pipeline; deferring it until every read-only check has passed is
-  // equivalent to "commit only when everything else succeeded" without
-  // needing a two-phase admission API on the hook.
-  validateUsageLimits(token);
+  // Possession is proven once, when the action is admitted; an ongoing
+  // stream has no fresh proof to check.
+  const auto dpop =
+      mode == Mode::Admit ? verifyDpop(token, context, now) : std::nullopt;
+  PolicyContext ctx = context;
+  ctx.dpop_proof = dpop ? &*dpop : nullptr;
+
+  ClaimSetVerdict composite_verdict{true, false};
+  if (token.composite.hasComposites()) {
+    assertCompositeWellFormed(token.composite, 0);
+    composite_verdict = compositesAcceptable(token.composite, ctx, now);
+    if (!composite_verdict.acceptable) {
+      throw InvalidClaimValueError("Composite claim validation failed");
+    }
+  }
+  (void)applyPolicy(token, ctx, /*throw_on_reject=*/true);
+  if (std::string failed;
+      !internal::requestRestrictionsSatisfied(token, ctx, failed)) {
+    if (failed == "catgeocoord") {
+      throw GeographicValidationError("catgeocoord does not match the client");
+    }
+    throw InvalidClaimValueError(failed + " does not match the request");
+  }
+  (void)moqtScopesAccept(token, ctx, /*throw_on_reject=*/true);
+  // draft-ietf-moq-c4m: "The default for all actions is Blocked". A MOQT
+  // request needs a `moqt` claim that authorizes it, either at top level
+  // (checked just above) or on a composite path that was accepted.
+  if (ctx.moqt_action && !moqt_scope_context_optional_ &&
+      !token.extended.hasMoqtClaims() && !composite_verdict.grants_moqt) {
+    throw InvalidClaimValueError(
+        "no 'moqt' claim authorizes this action; MOQT actions are blocked by "
+        "default");
+  }
+
+  if (mode == Mode::Revalidate) {
+    // Read-only: a revoked token stops here, but nothing is recorded.
+    if (token.cat.catreplay && *token.cat.catreplay != CatReplayMode::None &&
+        token.core.cti) {
+      if (usage_state_ == nullptr) throw ReplayAttackError();
+      const std::string_view cti(
+          reinterpret_cast<const char*>(token.core.cti->data()),
+          token.core.cti->size());
+      if (usage_state_->isRevoked(cti, now_tp)) throw ReplayAttackError();
+    }
+    return;
+  }
+
+  if (dpop) {
+    switch (dpop_validator_->commit(*dpop, now_tp)) {
+      case DpopError::Ok:
+        break;
+      case DpopError::Replay:
+        throw ReplayAttackError();
+      case DpopError::RateLimited:
+        throw DpopValidationError(to_string(DpopError::RateLimited));
+      default:
+        CAT_LOG_ERROR(
+            "DPoP replay store exhausted — failing closed. Provision a larger "
+            "or distributed replay backend.");
+        throw ReplayAttackError();
+    }
+  }
+  commitUsage(token, ctx, now_tp);
 }
 
-// CAT-4-MOQT (draft-ietf-moq-c4m-01): if `moqt-reval` is present the
-// resource server MUST reject the token when
-// `iat + moqt-reval < now (adjusted by clock skew tolerance)`. The client
-// is then required to obtain a fresh token from the issuer.
-//
-// Two constraints follow from the draft:
-//  - `moqt-reval` is only meaningful when `moqt` scopes are present. That
-//    invariant is enforced by the decoder, so we don't re-check it here.
-//  - The reval anchor is `iat`. A token that carries `moqt-reval` but
-//    omits `iat` cannot be authoritatively measured against the interval,
-//    which is exactly the failure mode the reval mechanism exists to
-//    prevent — treat this as a required-claim violation.
-void CatTokenValidator::validateMoqtRevalidation(
-    const CatToken& token, int64_t now_epoch_seconds) const {
-  if (!token.extended.hasMoqtClaims()) {
-    return;
-  }
-  const auto* moqt = token.extended.getMoqtClaimsReadOnly();
-  auto interval = moqt->getRevalidationInterval();
-  if (!interval.has_value()) {
-    return;
-  }
-  if (!token.informational.iat.has_value()) {
-    throw MissingRequiredClaimError("iat (required when moqt-reval is set)");
-  }
-  const int64_t iat = *token.informational.iat;
-  const int64_t reval = interval->count();
-
-  // Guard the deadline arithmetic against signed overflow: an issuer that
-  // encodes a huge `moqt-reval` should be rejected rather than silently
-  // wrapping to a small deadline (which would masquerade as a valid,
-  // near-future revalidation window).
-  int64_t deadline;
-  if (internal::addOverflow(iat, reval, deadline)) {
-    throw InvalidClaimValueError("'iat + moqt-reval' overflows int64_t");
-  }
-  // Apply the operator-configured clock skew tolerance in the same
-  // direction as `exp`: extend the acceptance window forward. Overflow
-  // here is again treated as invalid rather than wrapping.
-  int64_t deadline_with_skew;
-  if (internal::addOverflow(deadline, clockSkewTolerance_,
-                            deadline_with_skew)) {
-    throw InvalidClaimValueError("'iat + moqt-reval + skew' overflows int64_t");
-  }
-  const bool expired = now_epoch_seconds > deadline_with_skew;
-
-  // Fire the observability hook before the authorization outcome so a
-  // callback that queues an async refresh gets the signal even when we
-  // are about to throw. `time_to_reval` is signed: negative when we are
-  // already past the deadline, so callbacks can distinguish "just now"
-  // from "expired long ago".
+// draft-ietf-moq-c4m §"moqt-reval claim": the value is how often an ongoing
+// stream must be revalidated. A relay that cannot revalidate (no
+// `withMoqtRevalidation`) or not that often MUST reject the token. Zero or
+// absent means "MUST NOT be revalidated".
+void CatTokenValidator::validateMoqtRevalidation(const CatToken& token) const {
+  const auto interval = token.extended.revalidationInterval();
+  if (!interval) return;
+  const bool supported =
+      min_reval_interval_.has_value() && *interval >= *min_reval_interval_;
   if (revalidation_callback_) {
-    const int64_t time_to_reval_seconds =
-        deadline_with_skew - now_epoch_seconds;
-    // `cti` is a bytestring per CTA-5007-B. Callbacks that want to log it
-    // are free to encode however they need; we hand it over as-is so we
-    // do not paper over non-UTF-8 bytes with lossy conversion.
     std::string_view token_id;
-    if (token.core.cti.has_value() && !token.core.cti->empty()) {
+    if (token.core.cti && !token.core.cti->empty()) {
       token_id = std::string_view(
           reinterpret_cast<const char*>(token.core.cti->data()),
           token.core.cti->size());
     }
+    const auto secs =
+        std::chrono::duration_cast<std::chrono::seconds>(*interval);
     revalidation_callback_->onRevalidationCheck(
-        expired ? RevalidationStatus::Expired : RevalidationStatus::Fresh,
-        token_id, iat, std::chrono::seconds(reval),
-        std::chrono::seconds(time_to_reval_seconds));
+        supported ? RevalidationStatus::Fresh : RevalidationStatus::Expired,
+        token_id, token.informational.iat.value_or(0), secs, secs);
   }
-
-  if (expired) {
+  if (!supported) {
     throw TokenRevalidationRequiredError();
   }
+}
+
+// draft-ietf-moq-c4m §"Token Binding": "A relay MUST NOT accept a token
+// that contains a cnf claim for an MOQT action unless the action is
+// accompanied by a valid DPoP proof."
+std::optional<VerifiedDpopProof> CatTokenValidator::verifyDpop(
+    const CatToken& token, const PolicyContext& ctx, int64_t now) const {
+  if (!token.dpop.cnf) return std::nullopt;
+  if (!dpop_validator_) {
+    throw MissingRequiredClaimError(
+        "DPoP validator (token carries 'cnf'; install one with "
+        "withDpopValidator())");
+  }
+  requireMoqtTuple(ctx, "required for DPoP");
+  if (!ctx.dpop_proof_bytes || ctx.dpop_proof_bytes->empty()) {
+    throw DpopValidationError(to_string(DpopError::MissingProof));
+  }
+  if (!ctx.presented_token) {
+    throw MissingRequiredClaimError(
+        "policy context: presented_token (required for DPoP ath)");
+  }
+  VerifiedDpopProof out;
+  const auto now_tp =
+      std::chrono::system_clock::time_point(std::chrono::seconds(now));
+  const DpopError e = dpop_validator_->verify(
+      *ctx.dpop_proof_bytes, *ctx.presented_token, *token.dpop.cnf,
+      token.dpop.catdpop, requestFrom(ctx), now_tp, out);
+  if (e != DpopError::Ok) {
+    CAT_METRIC_INC(::catapult::metrics::names::kDpopValidateReject);
+    throw DpopValidationError(to_string(e));
+  }
+  CAT_METRIC_INC(::catapult::metrics::names::kDpopValidateAllow);
+  return out;
 }
 
 void CatTokenValidator::validateGeographicRestrictions(
@@ -390,52 +600,62 @@ void CatTokenValidator::validateGeographicRestrictions(
   }
 }
 
-// CTA-5007-B §4.6.9 `catreplay`: enforce one-time (RejectOnReplay) or
-// one-time-plus-sticky-revocation (RevokeOnReplay) semantics through an
-// installed `UsageStateHook`. Mode `None` is intentionally a no-op — a
-// token that opts out of replay protection cannot be "replayed" in a
-// sense that a resource server enforces.
-//
-// Fail-closed contracts:
-//  - `RejectOnReplay` / `RevokeOnReplay` require the token to carry a
-//    `cti`. Without one there is no stable key to record; admitting
-//    without recording would defeat the claim's whole purpose.
-//  - Without a hook installed, both non-None modes throw a missing-
-//    required-claim style error. Silently downgrading to `None` would
-//    let a misconfigured relay believe it was enforcing replay when it
-//    was not, which is exactly the failure the claim exists to prevent.
-void CatTokenValidator::validateUsageLimits(const CatToken& token) const {
-  if (!token.cat.catreplay.has_value()) {
+// `catreplay` (draft-ietf-moq-c4m §"Replay Protection without DPoP"):
+//   1  single connection: the first connection to present the token binds
+//      its `cti`; reuse on that connection is allowed, any other connection
+//      is rejected. Requires `cti`, `exp` and `PolicyContext::connection_id`.
+//   2  implementation-defined: single use, and a replay revokes the `cti`.
+// State is retained until `exp` plus the validator's leeway, so a token
+// cannot be replayed inside the leeway after its binding has aged out.
+void CatTokenValidator::commitUsage(
+    const CatToken& token, const PolicyContext& ctx,
+    std::chrono::system_clock::time_point now) const {
+  if (!token.cat.catreplay || *token.cat.catreplay == CatReplayMode::None) {
     return;
   }
   const CatReplayMode mode = *token.cat.catreplay;
-  if (mode == CatReplayMode::None) {
-    return;
-  }
-
-  if (!token.core.cti.has_value() || token.core.cti->empty()) {
+  if (!token.core.cti || token.core.cti->empty()) {
     throw MissingRequiredClaimError(
         "cti (required when 'catreplay' opts into replay enforcement)");
   }
-
+  // Without `exp` the replay state could never be released, so the store
+  // would only grow; both modes need a bounded lifetime.
+  if (!token.core.exp) {
+    throw MissingRequiredClaimError(
+        "exp (required when 'catreplay' opts into replay enforcement)");
+  }
   if (usage_state_ == nullptr) {
-    // No hook installed. Fail closed rather than accept a token that
-    // opted into replay enforcement and silently receive none.
+    // Fail closed rather than accept a token that opted into replay
+    // enforcement and silently receive none.
     throw ReplayAttackError();
   }
-
-  const auto& cti_bytes = *token.core.cti;
-  std::string_view cti_view(reinterpret_cast<const char*>(cti_bytes.data()),
-                            cti_bytes.size());
-
-  auto now = std::chrono::system_clock::now();
-  std::optional<std::chrono::system_clock::time_point> exp_tp;
-  if (token.core.exp.has_value()) {
-    exp_tp = std::chrono::system_clock::time_point(
-        std::chrono::seconds(*token.core.exp));
+  const std::string_view cti(
+      reinterpret_cast<const char*>(token.core.cti->data()),
+      token.core.cti->size());
+  std::optional<std::chrono::system_clock::time_point> retain_until;
+  if (token.core.exp) {
+    // The token is accepted while now < exp + leeway; keep the state one
+    // second past that so it outlives every second the token is usable in.
+    int64_t until;
+    if (internal::addOverflow(*token.core.exp, clockSkewTolerance_ + 1,
+                              until)) {
+      throw InvalidClaimValueError("'exp' + leeway overflows int64_t");
+    }
+    retain_until =
+        std::chrono::system_clock::time_point(std::chrono::seconds(until));
   }
 
-  const auto result = usage_state_->admit(cti_view, mode, now, exp_tp);
+  UsageAdmitResult result;
+  if (mode == CatReplayMode::RejectOnReplay) {
+    if (!ctx.connection_id || ctx.connection_id->empty()) {
+      throw MissingRequiredClaimError(
+          "policy context: connection_id (required when 'catreplay' is 1)");
+    }
+    result = usage_state_->admitConnection(cti, *ctx.connection_id, now,
+                                           *retain_until);
+  } else {
+    result = usage_state_->admit(cti, mode, now, retain_until);
+  }
   switch (result) {
     case UsageAdmitResult::Admitted:
       return;
@@ -443,251 +663,248 @@ void CatTokenValidator::validateUsageLimits(const CatToken& token) const {
     case UsageAdmitResult::Revoked:
       throw ReplayAttackError();
     case UsageAdmitResult::StoreExhausted:
-      // Treat exhaustion as replay (fail closed): admitting a token the
-      // store could not record would mean the next presentation would
-      // also be admitted, silently disabling replay protection under
-      // load. Matches the ReplayStore contract for DPoP jti tracking.
-      //
-      // Exhaustion is a hard incident, not a routine replay — log at
-      // ERROR so operators can distinguish it from ordinary replay
-      // rejections and page on it. A ReplayAttackError still propagates
-      // because from the caller's point of view the token is rejected;
-      // the ERROR log is the observability signal that says "your
-      // capacity is inadequate for the workload".
       CAT_LOG_ERROR(
-          "UsageStateHook::admit returned StoreExhausted for a well-formed "
-          "catreplay token — replay protection is failing closed under load. "
-          "This is a hard incident: provision a larger backend, plug in a "
-          "distributed store, or reduce token issuance rate.");
+          "UsageStateHook returned StoreExhausted for a well-formed catreplay "
+          "token — replay protection is failing closed under load. This is a "
+          "hard incident: provision a larger or distributed backend.");
       throw ReplayAttackError();
   }
-  // Exhaustive switch above; keep the compiler happy on -Werror builds.
   throw ReplayAttackError();
 }
 
-// CTA-5007-B / draft-ietf-moq-c4m-01: claims whose semantics require
-// request context (block-list feed, DPoP presentation, geo policy) are
-// enforced through an operator-supplied `AuthorizationPolicyHook`.
-//
-// Fail-closed contract mirrors `validateUsageLimits`: any of these claims
-// present + no hook installed => reject. Silently admitting would let a
-// misconfigured relay believe it was enforcing the claim when it was
-// not, defeating the purpose of the claim.
-//
-// Structural sanity for these claims (probability range, non-empty
-// identifier, valid geohash characters, geo range bounds) is already
-// enforced upstream at decode time; the hook is asked only whether the
-// current request context satisfies a token that has already parsed as
-// well-formed.
-void CatTokenValidator::validateAuthorizationPolicy(
-    const CatToken& token, const PolicyContext& context) const {
+// Claims whose semantics need operator context (`catpor`, `catif`, `catr`,
+// geographic claims) are decided by `authz_policy_`. Any of them present and
+// no hook installed fails closed.
+bool CatTokenValidator::applyPolicy(const CatToken& token,
+                                    const PolicyContext& context,
+                                    bool throw_on_reject) const {
   const bool has_por = token.cat.catpor.has_value();
-  const bool has_catdpop = token.dpop.catdpop.has_value();
   const bool has_catif = token.request.catif.has_value();
   const bool has_catr = token.request.catr.has_value();
   const bool has_geoiso =
       token.cat.catgeoiso3166.has_value() && !token.cat.catgeoiso3166->empty();
   const bool has_geohash = token.cat.geohash.has_value();
   const bool has_geoalt = token.cat.catgeoalt.has_value();
-
-  const bool needs_policy = has_por || has_catdpop || has_catif || has_catr ||
-                            has_geoiso || has_geohash || has_geoalt;
-  if (!needs_policy) {
-    return;
+  if (!(has_por || has_catif || has_catr || has_geoiso || has_geohash ||
+        has_geoalt)) {
+    return true;
   }
-
   if (authz_policy_ == nullptr) {
-    // No policy installed but the token carries a claim that requires
-    // one. Fail closed rather than admit unenforced. Callers who want to
-    // admit such tokens without semantic checks MUST install
-    // `PermissivePolicy` explicitly.
     throw MissingRequiredClaimError(
         "authorization policy hook (token carries semantic claims requiring "
         "operator-supplied enforcement)");
   }
 
-  // Enforce the required-field contract centrally, so a hook that forgets
-  // to check its own inputs cannot silently admit unenforced requests.
-  // The check fires only when the token actually carries a hook-relevant
-  // claim (guarded above by `needs_policy`), so callers can leave the
-  // context empty for token-only paths that never touch the hook.
+  // Enforce the required-field contract centrally so a hook that forgets to
+  // check its inputs cannot silently admit an unenforced request.
   const auto& req = required_context_fields_;
-  if (req.client_id && !context.client_id.has_value()) {
-    throw MissingRequiredClaimError("policy context: client_id");
-  }
-  if (req.client_ip && !context.client_ip.has_value()) {
-    throw MissingRequiredClaimError("policy context: client_ip");
-  }
-  if (req.dpop_proof && context.dpop_proof == nullptr) {
-    throw MissingRequiredClaimError("policy context: dpop_proof");
-  }
-  if (req.moqt_action && !context.moqt_action.has_value()) {
-    throw MissingRequiredClaimError("policy context: moqt_action");
-  }
-  if (req.moqt_namespace && !context.moqt_namespace.has_value()) {
-    throw MissingRequiredClaimError("policy context: moqt_namespace");
-  }
-  if (req.moqt_track && !context.moqt_track.has_value()) {
-    throw MissingRequiredClaimError("policy context: moqt_track");
-  }
-  if (req.request_time && !context.request_time.has_value()) {
-    throw MissingRequiredClaimError("policy context: request_time");
-  }
-  if (req.session_id && !context.session_id.has_value()) {
-    throw MissingRequiredClaimError("policy context: session_id");
-  }
+  auto need = [](bool required, bool present, const char* name) {
+    if (required && !present) {
+      throw MissingRequiredClaimError(std::string("policy context: ") + name);
+    }
+  };
+  need(req.client_id, context.client_id.has_value(), "client_id");
+  need(req.client_ip, context.client_ip.has_value(), "client_ip");
+  need(req.dpop_proof, context.dpop_proof != nullptr, "dpop_proof");
+  need(req.moqt_action, context.moqt_action.has_value(), "moqt_action");
+  need(req.moqt_namespace, context.moqt_namespace.has_value(),
+       "moqt_namespace");
+  need(req.moqt_track, context.moqt_track.has_value(), "moqt_track");
+  need(req.request_time, context.request_time.has_value(), "request_time");
+  need(req.session_id, context.session_id.has_value(), "session_id");
+  need(req.connection_id, context.connection_id.has_value(), "connection_id");
 
+  auto reject = [&](auto&& error) {
+    if (throw_on_reject) throw error;
+    return false;
+  };
   if (has_por &&
       !authz_policy_->acceptProofOfPossession(*token.cat.catpor, context)) {
-    throw InvalidClaimValueError("catpor rejected by authorization policy");
-  }
-  if (has_catdpop &&
-      !authz_policy_->acceptDpopBinding(*token.dpop.catdpop, context)) {
-    throw InvalidClaimValueError("catdpop rejected by authorization policy");
+    return reject(
+        InvalidClaimValueError("catpor rejected by authorization policy"));
   }
   if (has_catif && !authz_policy_->acceptRequestDirective(
                        "catif", *token.request.catif, context)) {
-    throw InvalidClaimValueError("catif rejected by authorization policy");
+    return reject(
+        InvalidClaimValueError("catif rejected by authorization policy"));
   }
   if (has_catr && !authz_policy_->acceptRequestDirective(
                       "catr", *token.request.catr, context)) {
-    throw InvalidClaimValueError("catr rejected by authorization policy");
+    return reject(
+        InvalidClaimValueError("catr rejected by authorization policy"));
   }
   if (has_geoiso &&
       !authz_policy_->acceptGeoIso3166(*token.cat.catgeoiso3166, context)) {
-    throw GeographicValidationError(
-        "catgeoiso3166 rejected by authorization policy");
+    return reject(GeographicValidationError(
+        "catgeoiso3166 rejected by authorization policy"));
   }
   if (has_geohash &&
       !authz_policy_->acceptGeohash(*token.cat.geohash, context)) {
-    throw GeographicValidationError("geohash rejected by authorization policy");
+    return reject(
+        GeographicValidationError("geohash rejected by authorization policy"));
   }
   if (has_geoalt &&
       !authz_policy_->acceptGeoAltitude(*token.cat.catgeoalt, context)) {
-    throw GeographicValidationError(
-        "catgeoalt rejected by authorization policy");
+    return reject(GeographicValidationError(
+        "catgeoalt rejected by authorization policy"));
   }
+  return true;
 }
 
-// CAT-4-MOQT (draft-ietf-moq-c4m-01): a token that carries `moqt` scopes
-// declares which (action, namespace, track) tuples the bearer is
-// authorized for. Enforcement is fail-closed: if the token has scopes,
-// the caller MUST supply the complete request tuple on the
-// `PolicyContext` so the scopes can be evaluated against a concrete
-// request. A missing or partial tuple is `MissingRequiredClaimError` —
-// otherwise a `validate(token)` call with empty context would silently
-// admit a scoped token without ever comparing the requested flow to its
-// scopes (P1 finding in `PRODUCTION_READINESS_AUDIT.md`).
+// draft-ietf-moq-c4m §"moqt claim": a `moqt` claim, when present, must
+// authorize the action, namespace and track.
 //
-// A non-MOQT integration that deliberately accepts scoped tokens without
-// tuple enforcement opts out via `withMoqtScopeContextOptional(true)`.
-// That is an explicit, auditable choice; production MOQT relays MUST
-// leave the default in place.
-//
-// When the tuple is present, at least one scope must return true from
-// `isAuthorized`; otherwise the bearer is out of scope for this request
-// and the validator rejects.
-void CatTokenValidator::validateMoqtScopes(const CatToken& token,
-                                           const PolicyContext& context) const {
-  if (!token.extended.hasMoqtClaims()) {
-    return;
-  }
-  const bool tuple_complete = context.moqt_action.has_value() &&
-                              context.moqt_namespace.has_value() &&
-                              context.moqt_track.has_value();
-  if (!tuple_complete) {
-    if (moqt_scope_context_optional_) {
-      return;
-    }
-    if (!context.moqt_action.has_value()) {
-      throw MissingRequiredClaimError(
-          "policy context: moqt_action (required by MOQT-scoped token)");
-    }
-    if (!context.moqt_namespace.has_value()) {
-      throw MissingRequiredClaimError(
-          "policy context: moqt_namespace (required by MOQT-scoped token)");
-    }
-    throw MissingRequiredClaimError(
-        "policy context: moqt_track (required by MOQT-scoped token)");
-  }
+// `withMoqtScopeContextOptional(true)` is for non-MOQT integrations that
+// validate scoped tokens without a request tuple; production relays leave
+// it off.
+bool CatTokenValidator::moqtScopesAccept(const CatToken& token,
+                                         const PolicyContext& ctx,
+                                         bool throw_on_reject) const {
   const auto* moqt = token.extended.getMoqtClaimsReadOnly();
   if (moqt == nullptr) {
-    return;
+    // No `moqt` here; whether anything grants the request is decided by
+    // the caller (see the blocked-by-default check in validate()).
+    return true;
   }
-  const bool authorized = moqt->isAuthorized(
-      *context.moqt_action, *context.moqt_namespace, *context.moqt_track);
-  if (!authorized) {
+  if (moqt_scope_context_optional_ && !ctx.moqt_action) return true;
+  requireMoqtTuple(ctx, "required by MOQT-scoped token");
+  const auto r = requestFrom(ctx);
+  if (moqt->isAuthorized(r.action, r.track_namespace, r.track_name,
+                         strict_namespace_actions_)) {
+    return true;
+  }
+  if (throw_on_reject) {
     throw InvalidClaimValueError(
         "MOQT scopes do not authorize the requested action/namespace/track");
   }
+  return false;
 }
 
-// draft-ietf-moq-c4m-01 §"MOQT Revalidation Claim": `moqt-reval` MUST NOT
-// appear inside a composite (OR / AND / NOR) claim; when it does, the
-// token is not well-formed. Walk every nested ClaimSet reachable from
-// this token and reject if any of them carries `moqt-reval`, so a hostile
-// or misconfigured issuer cannot smuggle a reval interval through a
-// composite branch that we would otherwise accept purely on its
-// authorization outcome.
-namespace {
-void assertNoMoqtRevalInClaimSet(const ClaimSet& claim_set);
-
-template <CompositeOperator Op>
-void assertNoMoqtRevalInComposite(const TypedCompositeClaim<Op>& composite) {
-  for (const auto& cs : composite.claims) {
-    assertNoMoqtRevalInClaimSet(cs);
+// draft-lemmons-cose-composite-claims: a claim set is acceptable when every
+// claim in it is acceptable; absent claims impose no constraint (so `iss` /
+// `aud` are not *required* inside a claim set, only checked when present).
+// Anything that makes the token malformed or impossible to evaluate (missing
+// request context, no policy hook) throws instead of returning false —
+// otherwise a `nor` over an unevaluable claim set would pass.
+CatTokenValidator::ClaimSetVerdict CatTokenValidator::claimSetAcceptable(
+    const CatToken& cs, const PolicyContext& ctx, int64_t now,
+    bool negated) const {
+  constexpr ClaimSetVerdict kRejected{false, false};
+  if (checkTemporal(cs, now, clockSkewTolerance_) != Temporal::Ok) {
+    return kRejected;
   }
-}
-
-void assertNoMoqtRevalInClaimSet(const ClaimSet& claim_set) {
-  if (claim_set.hasToken()) {
-    const auto* moqt = claim_set.token->extended.getMoqtClaimsReadOnly();
-    if (moqt && moqt->getRevalidationInterval().has_value()) {
-      throw InvalidClaimValueError(
-          "'moqt-reval' MUST NOT appear inside a composite claim");
-    }
-    return;
+  if (cs.core.iss && expectedIssuers_ &&
+      !expectedIssuers_->contains(*cs.core.iss)) {
+    return kRejected;
   }
-  if (claim_set.orComposite) {
-    assertNoMoqtRevalInComposite(*claim_set.orComposite);
-  } else if (claim_set.andComposite) {
-    assertNoMoqtRevalInComposite(*claim_set.andComposite);
-  } else if (claim_set.norComposite) {
-    assertNoMoqtRevalInComposite(*claim_set.norComposite);
+  if (cs.core.aud && expectedAudiences_ &&
+      !audienceMatches(*cs.core.aud, *expectedAudiences_)) {
+    return kRejected;
   }
-}
-}  // namespace
-
-void CatTokenValidator::validateCompositeClaims(const CatToken& token) const {
-  if (token.composite.hasComposites()) {
-    // Check nesting depth limit using the provided utility
-    auto checkDepth = [](const auto& claim) {
-      if (claim.has_value() && (*claim) &&
-          (*claim)->getDepth() > composite_constants::MAX_NESTING_DEPTH) {
+  validateGeographicRestrictions(cs);
+  if (!applyPolicy(cs, ctx, /*throw_on_reject=*/false)) return kRejected;
+  if (std::string failed;
+      !internal::requestRestrictionsSatisfied(cs, ctx, failed)) {
+    return kRejected;
+  }
+  bool grants = false;
+  if (const auto* moqt = cs.extended.getMoqtClaimsReadOnly()) {
+    if (moqt->isUnrecognized()) {
+      // draft-ietf-moq-c4m: such a claim set is "not acceptable". Under a
+      // `nor` that would grant, so fail closed instead.
+      if (negated) {
         throw InvalidClaimValueError(
-            "Composite claim nesting depth exceeds maximum");
+            "'moqt' claim with unrecognized keys inside a 'nor' claim");
       }
-    };
-
-    checkDepth(token.composite.orClaim);
-    checkDepth(token.composite.norClaim);
-    checkDepth(token.composite.andClaim);
-
-    if (token.composite.orClaim && *token.composite.orClaim) {
-      assertNoMoqtRevalInComposite(**token.composite.orClaim);
+      return kRejected;
     }
-    if (token.composite.norClaim && *token.composite.norClaim) {
-      assertNoMoqtRevalInComposite(**token.composite.norClaim);
+    if (!moqtScopesAccept(cs, ctx, /*throw_on_reject=*/false)) {
+      return kRejected;
     }
-    if (token.composite.andClaim && *token.composite.andClaim) {
-      assertNoMoqtRevalInComposite(**token.composite.andClaim);
-    }
+    grants = ctx.moqt_action.has_value();
+  }
+  if (cs.composite.hasComposites()) {
+    const auto inner = compositesAcceptable(cs.composite, ctx, now, negated);
+    if (!inner.acceptable) return kRejected;
+    grants = grants || inner.grants_moqt;
+  }
+  return {true, grants};
+}
 
-    // Validate all composite claims using the TokenValidator concept
-    if (!token.composite.validateAll(*this)) {
-      throw InvalidClaimValueError("Composite claim validation failed");
+CatTokenValidator::ClaimSetVerdict CatTokenValidator::claimSetEntryAcceptable(
+    const ClaimSet& cs, const PolicyContext& ctx, int64_t now, size_t depth,
+    bool negated) const {
+  if (cs.token) return claimSetAcceptable(*cs.token, ctx, now, negated);
+  if (cs.orComposite) {
+    return compositeAcceptable(*cs.orComposite, ctx, now, depth + 1, negated);
+  }
+  if (cs.andComposite) {
+    return compositeAcceptable(*cs.andComposite, ctx, now, depth + 1, negated);
+  }
+  if (cs.norComposite) {
+    return compositeAcceptable(*cs.norComposite, ctx, now, depth + 1, negated);
+  }
+  throw InvalidClaimValueError("empty composite claim set");
+}
+
+// `or` and `nor` evaluate every branch: a later branch may be the one that
+// grants the MOQT request, and a malformed later branch must not hide
+// behind an earlier acceptable one. Only accepted branches can grant; a
+// `nor` never grants.
+template <CompositeOperator Op>
+CatTokenValidator::ClaimSetVerdict CatTokenValidator::compositeAcceptable(
+    const TypedCompositeClaim<Op>& composite, const PolicyContext& ctx,
+    int64_t now, size_t depth, bool negated) const {
+  const bool inner_negated = negated != (Op == CompositeOperator::NOR);
+  if (depth > composite_constants::MAX_NESTING_DEPTH ||
+      composite.getDepth() > composite_constants::MAX_NESTING_DEPTH) {
+    throw InvalidClaimValueError(
+        "Composite claim nesting depth exceeds maximum");
+  }
+  if (composite.claims.empty()) {
+    throw InvalidClaimValueError("composite claim must not be empty");
+  }
+  bool any_acceptable = false;
+  bool all_acceptable = true;
+  bool grants = false;
+  for (const auto& cs : composite.claims) {
+    const auto v = claimSetEntryAcceptable(cs, ctx, now, depth, inner_negated);
+    any_acceptable = any_acceptable || v.acceptable;
+    all_acceptable = all_acceptable && v.acceptable;
+    grants = grants || (v.acceptable && v.grants_moqt);
+    if constexpr (Op == CompositeOperator::AND) {
+      if (!v.acceptable) return {false, false};
     }
   }
+  if constexpr (Op == CompositeOperator::OR) {
+    return {any_acceptable, any_acceptable && grants};
+  } else if constexpr (Op == CompositeOperator::AND) {
+    return {all_acceptable, all_acceptable && grants};
+  } else {
+    return {!any_acceptable, false};
+  }
+}
+
+CatTokenValidator::ClaimSetVerdict CatTokenValidator::compositesAcceptable(
+    const CompositeClaims& c, const PolicyContext& ctx, int64_t now,
+    bool negated) const {
+  ClaimSetVerdict result{true, false};
+  auto fold = [&](const ClaimSetVerdict& v) {
+    result.acceptable = result.acceptable && v.acceptable;
+    result.grants_moqt = result.grants_moqt || v.grants_moqt;
+  };
+  if (c.orClaim && *c.orClaim)
+    fold(compositeAcceptable(**c.orClaim, ctx, now, 1, negated));
+  if (!result.acceptable) return {false, false};
+  if (c.norClaim && *c.norClaim) {
+    fold(compositeAcceptable(**c.norClaim, ctx, now, 1, negated));
+  }
+  if (!result.acceptable) return {false, false};
+  if (c.andClaim && *c.andClaim) {
+    fold(compositeAcceptable(**c.andClaim, ctx, now, 1, negated));
+  }
+  if (!result.acceptable) return {false, false};
+  return result;
 }
 
 namespace {
@@ -795,15 +1012,24 @@ Result<ValidatedCatToken, CatErrorCode> CatTokenValidator::tryIntoValidated(
 }
 
 bool CatTokenValidator::validateTypedOrClaim(const OrClaim& orClaim) const {
-  return validateTypedCompositeClaim(orClaim, *this);
+  const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  return compositeAcceptable(orClaim, PolicyContext{}, now, 1).acceptable;
 }
 
 bool CatTokenValidator::validateTypedAndClaim(const AndClaim& andClaim) const {
-  return validateTypedCompositeClaim(andClaim, *this);
+  const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  return compositeAcceptable(andClaim, PolicyContext{}, now, 1).acceptable;
 }
 
 bool CatTokenValidator::validateTypedNorClaim(const NorClaim& norClaim) const {
-  return validateTypedCompositeClaim(norClaim, *this);
+  const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  return compositeAcceptable(norClaim, PolicyContext{}, now, 1).acceptable;
 }
 
 CatToken createMinimalToken(const std::string& issuer,
@@ -817,11 +1043,11 @@ CatToken createMinimalToken(const std::string& issuer,
 // Explicit template instantiations for composite claims with CatTokenValidator
 template bool CompositeClaims::validateAll<CatTokenValidator>(
     const CatTokenValidator& validator) const;
-template bool OrClaim::evaluateClaimSet<CatTokenValidator>(
+template CompositeVerdict OrClaim::evaluateClaimSet<CatTokenValidator>(
     const ClaimSet& claimSet, const CatTokenValidator& validator) const;
-template bool AndClaim::evaluateClaimSet<CatTokenValidator>(
+template CompositeVerdict AndClaim::evaluateClaimSet<CatTokenValidator>(
     const ClaimSet& claimSet, const CatTokenValidator& validator) const;
-template bool NorClaim::evaluateClaimSet<CatTokenValidator>(
+template CompositeVerdict NorClaim::evaluateClaimSet<CatTokenValidator>(
     const ClaimSet& claimSet, const CatTokenValidator& validator) const;
 
 }  // namespace catapult

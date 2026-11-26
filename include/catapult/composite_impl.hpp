@@ -11,25 +11,25 @@ namespace catapult {
 template <CompositeOperator Op>
   requires(is_valid_operator<Op>())
 template <typename Validator>
-bool TypedCompositeClaim<Op>::evaluateClaimSet(
+CompositeVerdict TypedCompositeClaim<Op>::evaluateClaimSet(
     const ClaimSet& claimSet, const Validator& validator) const {
   if (claimSet.hasToken()) {
     try {
       validator.validate(*claimSet.token);
-      return true;
+      return CompositeVerdict::Acceptable;
     } catch (const CatError&) {
-      return false;
-    }
-  } else if (claimSet.hasComposite()) {
-    if (claimSet.orComposite) {
-      return claimSet.orComposite->evaluate(validator);
-    } else if (claimSet.andComposite) {
-      return claimSet.andComposite->evaluate(validator);
-    } else if (claimSet.norComposite) {
-      return claimSet.norComposite->evaluate(validator);
+      return CompositeVerdict::Unknown;
     }
   }
-  return false;
+  if (claimSet.orComposite)
+    return claimSet.orComposite->evaluateVerdict(validator);
+  if (claimSet.andComposite) {
+    return claimSet.andComposite->evaluateVerdict(validator);
+  }
+  if (claimSet.norComposite) {
+    return claimSet.norComposite->evaluateVerdict(validator);
+  }
+  return CompositeVerdict::Unknown;
 }
 
 // Template method definition for CompositeClaims

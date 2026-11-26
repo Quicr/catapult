@@ -220,69 +220,6 @@ TEST_CASE("PayloadValidation") {
   cbor_decref(&item);
 }
 
-TEST_CASE("CompoundMatchRoundtrip") {
-  auto token = CatToken()
-                   .withIssuer("https://test.com")
-                   .withExpiration(std::chrono::system_clock::now() +
-                                   std::chrono::hours(1));
-
-  std::array actions = {moqt_actions::PUBLISH, moqt_actions::SUBSCRIBE};
-  token.withMoqtActionsDynamic(actions,
-                               MoqtCompoundMatch::all({
-                                   MoqtBinaryMatch::prefix("streaming."),
-                                   MoqtBinaryMatch::suffix(".example"),
-                               }),
-                               MoqtCompoundMatch::all({
-                                   MoqtBinaryMatch::prefix("/live/"),
-                                   MoqtBinaryMatch::suffix(".mp4"),
-                               }));
-
-  Cwt cwt(ALG_HMAC256_256, token);
-  auto encoded = cwt.encodePayload();
-  auto decoded = Cwt::decodePayload(encoded);
-
-  const auto* moqt = decoded.extended.getMoqtClaimsReadOnly();
-  REQUIRE(moqt != nullptr);
-  REQUIRE(moqt->getScopeCount() == 1);
-
-  CHECK(moqt->isAuthorized(moqt_actions::PUBLISH, "streaming.media.example",
-                           "/live/clip.mp4"));
-  CHECK(moqt->isAuthorized(moqt_actions::SUBSCRIBE, "streaming.cdn.example",
-                           "/live/stream.mp4"));
-  CHECK_FALSE(moqt->isAuthorized(moqt_actions::PUBLISH, "streaming.media.other",
-                                 "/live/clip.mp4"));
-  CHECK_FALSE(moqt->isAuthorized(moqt_actions::PUBLISH, "other.media.example",
-                                 "/live/clip.mp4"));
-  CHECK_FALSE(moqt->isAuthorized(moqt_actions::PUBLISH,
-                                 "streaming.media.example", "/live/clip.webm"));
-  CHECK_FALSE(moqt->isAuthorized(moqt_actions::PUBLISH,
-                                 "streaming.media.example", "/vod/clip.mp4"));
-}
-
-TEST_CASE("CompoundMatchRoundtripSingleConditionBackcompat") {
-  auto token = CatToken()
-                   .withIssuer("https://test.com")
-                   .withExpiration(std::chrono::system_clock::now() +
-                                   std::chrono::hours(1));
-
-  std::array actions = {moqt_actions::FETCH};
-  token.withMoqtActionsDynamic(actions, MoqtBinaryMatch::exact("cdn.example"),
-                               MoqtBinaryMatch::prefix("/video/"));
-
-  Cwt cwt(ALG_HMAC256_256, token);
-  auto encoded = cwt.encodePayload();
-  auto decoded = Cwt::decodePayload(encoded);
-
-  const auto* moqt = decoded.extended.getMoqtClaimsReadOnly();
-  REQUIRE(moqt != nullptr);
-
-  CHECK(moqt->isAuthorized(moqt_actions::FETCH, "cdn.example", "/video/clip1"));
-  CHECK_FALSE(
-      moqt->isAuthorized(moqt_actions::FETCH, "cdn.example", "/audio/clip1"));
-  CHECK_FALSE(
-      moqt->isAuthorized(moqt_actions::FETCH, "other.example", "/video/clip1"));
-}
-
 // C-01: catv is closed at version 1; higher/lower values MUST be rejected so
 // a future-version producer cannot pass a token past a validator that has no
 // semantics for that version.
@@ -371,11 +308,20 @@ TEST_CASE("CatdpopFailsClosedOnMalformedSubfields") {
     CHECK_THROWS_AS(Cwt::decodePayload(payload), InvalidClaimValueError);
   }
 
-  // catdpop.honor_jti as a uint instead of a bool — rejected.
+  // catdpop jti must be 0 or 1 (draft vectors use uints, not bools).
   {
-    // { 321: { 1: 1 } }
-    // a1 19 01 41 a1 01 01
-    std::vector<uint8_t> payload = {0xa1, 0x19, 0x01, 0x41, 0xa1, 0x01, 0x01};
+    // { 321: { 1: 2 } }
+    std::vector<uint8_t> payload = {0xa1, 0x19, 0x01, 0x41, 0xa1, 0x01, 0x02};
     CHECK_THROWS_AS(Cwt::decodePayload(payload), InvalidClaimValueError);
+    // { 321: { 1: "1" } }
+    std::vector<uint8_t> text = {0xa1, 0x19, 0x01, 0x41, 0xa1, 0x01, 0x61, '1'};
+    CHECK_THROWS_AS(Cwt::decodePayload(text), InvalidClaimValueError);
+  }
+  {
+    // { 321: { 1: 1 } } is the draft's encoding of "detect replays".
+    std::vector<uint8_t> payload = {0xa1, 0x19, 0x01, 0x41, 0xa1, 0x01, 0x01};
+    auto token = Cwt::decodePayload(payload);
+    REQUIRE(token.dpop.catdpop.has_value());
+    CHECK(token.dpop.catdpop->honor_jti == true);
   }
 }

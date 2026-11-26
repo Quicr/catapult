@@ -121,7 +121,7 @@ class SigStructureBuilder {
   }
 
   void addString(CborItemPtr& array, const std::string& value) {
-    auto item = CborItemPtr(cbor_build_string(value.c_str()));
+    auto item = CborItemPtr(cbor_build_stringn(value.data(), value.size()));
     if (!item || !cbor_array_push(array.get(), item.get())) {
       throw InvalidCborError("Failed to add string to Sig_structure");
     }

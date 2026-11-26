@@ -137,14 +137,17 @@ static void to_json(nlohmann::json& j, const CatIfData& d) {
 
 static void to_json(nlohmann::json& j, const CatConfirmation& cnf) {
   j = nlohmann::json::object();
+  if (cnf.ckt.has_value()) {
+    j["ckt_b64"] = bytes_to_b64(cnf.ckt.value());
+  }
   if (cnf.jkt.has_value()) {
     j["jkt_b64"] = bytes_to_b64(cnf.jkt.value());
   }
   if (cnf.kid.has_value()) {
-    j["kid"] = cnf.kid.value();
+    j["kid_b64"] = bytes_to_b64(cnf.kid.value());
   }
-  if (cnf.raw.has_value()) {
-    j["raw_b64"] = bytes_to_b64(cnf.raw.value());
+  if (cnf.cose_key.has_value()) {
+    j["cose_key_b64"] = bytes_to_b64(cnf.cose_key.value());
   }
 }
 
@@ -258,66 +261,48 @@ void to_json(nlohmann::json& j, const RequestClaims& claims) {
 
 void to_json(nlohmann::json& j, const MoqtBinaryMatch& match) {
   j = nlohmann::json::object();
-  j["type"] = static_cast<int>(match.match_type);
-
-  // Convert binary pattern back to string for JSON readability
-  std::string pattern_str;
-  pattern_str.reserve(match.pattern.size());
-  for (uint8_t byte : match.pattern) {
-    pattern_str.push_back(static_cast<char>(byte));
-  }
-  j["pattern"] = pattern_str;
+  j["type"] = match.type() == BinaryMatchType::EXACT    ? "exact"
+              : match.type() == BinaryMatchType::PREFIX ? "prefix"
+                                                        : "suffix";
+  j["pattern_b64"] = bytes_to_b64(match.pattern());
 }
 
-void to_json(nlohmann::json& j, const MoqtCompoundMatch& match) {
-  if (match.is_empty()) {
-    j = nlohmann::json::object();
-    j["type"] = "any";
-    return;
-  }
-  if (match.size() == 1) {
-    to_json(j, match.conditions()[0]);
-    return;
-  }
-  j = nlohmann::json::array();
-  for (const auto& cond : match.conditions()) {
-    nlohmann::json cond_json;
-    to_json(cond_json, cond);
-    j.push_back(std::move(cond_json));
-  }
-}
-
-void to_json(nlohmann::json& j, const MoqtActionScope& scope) {
+void to_json(nlohmann::json& j, const MoqtScope& scope) {
   j = nlohmann::json::object();
-  j["actions"] = scope.actions;
-  to_json(j["namespace_match"], scope.namespace_match);
-  to_json(j["track_match"], scope.track_match);
+  j["actions"] = scope.actions();
+  if (scope.namespaceMatch()) {
+    auto fields = nlohmann::json::array();
+    for (const auto& f : scope.namespaceMatch()->fields()) {
+      nlohmann::json fj;
+      to_json(fj, f);
+      fields.push_back(std::move(fj));
+    }
+    j["namespace"] = {{"fields", std::move(fields)},
+                      {"exact_length", scope.namespaceMatch()->exactLength()}};
+  }
+  if (scope.trackMatch()) {
+    to_json(j["track"], *scope.trackMatch());
+  }
 }
 
 void to_json(nlohmann::json& j, const MoqtClaims& claims) {
   j = nlohmann::json::object();
-
   auto scopes = nlohmann::json::array();
-  const auto& scope_list = claims.getScopes();
-  for (const auto& scope : scope_list) {
-    nlohmann::json scope_json;
-    to_json(scope_json, scope);
-    scopes.push_back(scope_json);
+  for (const auto& scope : claims.getScopes()) {
+    nlohmann::json sj;
+    to_json(sj, scope);
+    scopes.push_back(std::move(sj));
   }
-  j["scopes"] = scopes;
-
-  if (claims.getRevalidationInterval().has_value()) {
-    j["revalidation_interval"] =
-        claims.getRevalidationInterval().value().count();
-  }
+  j["scopes"] = std::move(scopes);
 }
 
 void to_json(nlohmann::json& j, const ExtendedCatClaims& claims) {
   j = nlohmann::json::object();
-
   if (claims.hasMoqtClaims()) {
-    const auto* moqt_claims = claims.getMoqtClaimsReadOnly();
-    to_json(j["moqt"], *moqt_claims);
+    to_json(j["moqt"], *claims.getMoqtClaimsReadOnly());
+  }
+  if (claims.moqt_reval.has_value()) {
+    j["moqt_reval_ms"] = claims.moqt_reval->count();
   }
 }
 
@@ -645,14 +630,13 @@ void from_json(const nlohmann::json& j, CatToken& token) {
     if (dpop_json.contains("cnf") && dpop_json["cnf"].is_object()) {
       const auto& c = dpop_json["cnf"];
       CatConfirmation cnf;
-      if (c.contains("jkt_b64") && c["jkt_b64"].is_string()) {
-        cnf.jkt = b64_to_bytes(c["jkt_b64"].get<std::string>());
-      }
-      if (c.contains("kid") && c["kid"].is_string()) {
-        cnf.kid = c["kid"].get<std::string>();
-      }
-      if (c.contains("raw_b64") && c["raw_b64"].is_string()) {
-        cnf.raw = b64_to_bytes(c["raw_b64"].get<std::string>());
+      for (auto [field, name] :
+           {std::pair{&cnf.ckt, "ckt_b64"}, std::pair{&cnf.jkt, "jkt_b64"},
+            std::pair{&cnf.kid, "kid_b64"},
+            std::pair{&cnf.cose_key, "cose_key_b64"}}) {
+        if (c.contains(name) && c[name].is_string()) {
+          *field = b64_to_bytes(c[name].get<std::string>());
+        }
       }
       token.dpop.cnf = std::move(cnf);
     }

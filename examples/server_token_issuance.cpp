@@ -19,14 +19,14 @@ int main() {
       Es256Algorithm::generateSecureKeyPair();
   Es256Algorithm signer(server_private_key, server_public_key);
 
-  // Client's public key thumbprint (received during authentication)
-  auto client_keypair = std::make_unique<Es256Algorithm>();
-  DpopKeyPair client_dpop(std::move(client_keypair));
-  std::string client_thumbprint = client_dpop.get_public_key_thumbprint();
-  std::cout << "Client key thumbprint: " << client_thumbprint << "\n\n";
+  // Client's DPoP public key (received during authentication; simulated
+  // here by generating one). The server binds the token to it via the
+  // RFC 9679 COSE Key Thumbprint in `cnf.ckt`.
+  const DpopProofSigner client_dpop = DpopProofSigner::generate(ALG_ES256);
+  const Sha256Digest ckt = client_dpop.publicKey().thumbprint();
+  std::cout << "Client key thumbprint (ckt): " << base64UrlEncode(ckt)
+            << "\n\n";
 
-  // Build token for authenticated client. The thumbprint is a hex string; bind
-  // it via `kid` on the confirmation (CTA-5007-B §4.6.9 / RFC 8747 §3.4).
   auto token = CatToken::builder()
                    .issuer("auth.moqt-cdn.example.com")
                    .audience("relay.moqt-cdn.example.com")
@@ -35,22 +35,23 @@ int main() {
                    .build();
   {
     CatConfirmation cnf;
-    cnf.kid = client_thumbprint;
-    token.dpop.cnf = std::move(cnf);
+    cnf.ckt = std::vector<uint8_t>(ckt.begin(), ckt.end());
+    token.withConfirmation(std::move(cnf));
   }
 
-  // Add MOQT-specific permissions
-  MoqtClaims moqt;
-  std::vector<int> publish_actions = {moqt_actions::PUBLISH,
-                                      moqt_actions::PUBLISH_NAMESPACE};
-  moqt.addScope(publish_actions, MoqtBinaryMatch::exact("user-12345-stream"),
-                MoqtBinaryMatch::any());
-  std::vector<int> read_actions = {moqt_actions::SUBSCRIBE,
-                                   moqt_actions::FETCH};
-  moqt.addScope(read_actions, MoqtBinaryMatch::any(),
-                MoqtBinaryMatch::prefix("public-"));
-  moqt.setRevalidationInterval(std::chrono::minutes{30});
-  token.extended.setMoqtClaims(std::move(moqt));
+  // MOQT permissions. Actions not granted by some scope are blocked, so the
+  // session-level SETUP needs its own scope.
+  token.withMoqtActions<moqt_actions::SETUP>();
+  // Publish into the user's own namespace ("example.com", "user-12345"),
+  // any track.
+  token.withMoqtActions<moqt_actions::PUBLISH_NAMESPACE, moqt_actions::PUBLISH>(
+      MoqtNamespaceMatch::exactly({"example.com", "user-12345"}));
+  // Read tracks prefixed "public-" under any namespace starting with
+  // ("example.com", "public").
+  token.withMoqtActions<moqt_actions::SUBSCRIBE, moqt_actions::FETCH>(
+      MoqtNamespaceMatch::startingWith({"example.com", "public"}),
+      MoqtBinaryMatch::prefix("public-"));
+  token.withMoqtRevalidationInterval(std::chrono::minutes{30});
 
   // Create signed CWT
   Cwt cwt(ALG_ES256, token);
@@ -60,9 +61,11 @@ int main() {
   std::cout << "Issued token:\n" << signed_token << "\n\n";
   std::cout << "Token length: " << signed_token.size() << " bytes\n";
   std::cout << "Permissions granted:\n";
-  std::cout << "  - PUBLISH/ANNOUNCE to namespace 'user-12345-stream'\n";
-  std::cout
-      << "  - SUBSCRIBE/FETCH from any namespace, tracks prefixed 'public-'\n";
+  std::cout << "  - SETUP\n";
+  std::cout << "  - PUBLISH_NAMESPACE/PUBLISH in (example.com, user-12345)\n";
+  std::cout << "  - SUBSCRIBE/FETCH under (example.com, public, ...), tracks "
+               "prefixed 'public-'\n";
+  std::cout << "  - revalidate every 30 minutes; DPoP proof required\n";
 
   return 0;
 }

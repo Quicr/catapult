@@ -84,6 +84,12 @@ const std::string* componentValue(const ParsedUri& parsed,
  */
 bool matchesCatu(const CatUriMatchMap& catu, std::string_view uri);
 
+/// Match one value (a URI component or a header value) against a CTA-5007-B
+/// match: exact / prefix / suffix / contains / regex / SHA-256 /
+/// SHA-512/256.
+bool matchesUriComponent(const UriComponentMatch& match,
+                         std::string_view value);
+
 /// @overload
 bool matchesCatu(const CatUriMatchMap& catu, const ParsedUri& parsed);
 

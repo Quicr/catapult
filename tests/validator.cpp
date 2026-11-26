@@ -8,6 +8,18 @@
 
 using namespace catapult;
 
+// Places the client at the token's own `catgeocoord`, so a structurally
+// valid coordinate claim is satisfied by the request.
+[[maybe_unused]] static PolicyContext atTokenLocation(const CatToken& t) {
+    PolicyContext ctx;
+    if (t.cat.catgeocoord) {
+        ctx.client_location =
+            PolicyContext::GeoPoint{t.cat.catgeocoord->lat, t.cat.catgeocoord->lon};
+    }
+    return ctx;
+}
+
+
 namespace {
 // These tests predate the authorization-policy hook. They construct
 // tokens carrying semantic claims (geohash, coordinates) purely to
@@ -36,8 +48,7 @@ static auto createValidToken() {
         .withExpiration(exp)
         .withNotBefore(nbf)
         .withCwtIdString("valid-token")
-        .withVersion(1)
-        .withGeoCoordinate(40.7128, -74.0060, 50.0);
+        .withVersion(1);
 }
 
 TEST_CASE("DefaultValidator") {
@@ -189,16 +200,16 @@ TEST_CASE("GeographicValidationEdgeCases") {
 
     // Test coordinates at the edge of valid ranges
     auto tokenAtNorthPole = CatToken().withGeoCoordinate(90.0, 0.0);
-    REQUIRE_NOTHROW(validator.validate(tokenAtNorthPole));
+    REQUIRE_NOTHROW(validator.validate(tokenAtNorthPole, atTokenLocation(tokenAtNorthPole)));
     
     auto tokenAtSouthPole = CatToken().withGeoCoordinate(-90.0, 0.0);
-    REQUIRE_NOTHROW(validator.validate(tokenAtSouthPole));
+    REQUIRE_NOTHROW(validator.validate(tokenAtSouthPole, atTokenLocation(tokenAtSouthPole)));
     
     auto tokenAtDateLine = CatToken().withGeoCoordinate(0.0, 180.0);
-    REQUIRE_NOTHROW(validator.validate(tokenAtDateLine));
+    REQUIRE_NOTHROW(validator.validate(tokenAtDateLine, atTokenLocation(tokenAtDateLine)));
     
     auto tokenAtAntiMeridian = CatToken().withGeoCoordinate(0.0, -180.0);
-    REQUIRE_NOTHROW(validator.validate(tokenAtAntiMeridian));
+    REQUIRE_NOTHROW(validator.validate(tokenAtAntiMeridian, atTokenLocation(tokenAtAntiMeridian)));
     
     // Test valid geohash lengths
     auto tokenWithShortGeohash = CatToken().withGeohash(GeohashClaimValue{std::string{"u"}});
@@ -232,7 +243,7 @@ TEST_CASE("ValidatorPositiveTests - Basic Functionality") {
             .withGeohash(GeohashClaimValue{std::string{"9q8yy"}});
             
             
-        REQUIRE_NOTHROW(validator.validate(token));
+        REQUIRE_NOTHROW(validator.validate(token, atTokenLocation(token)));
     }
     
     SUBCASE("Token with minimal required claims") {
@@ -287,7 +298,7 @@ TEST_CASE("ValidatorPositiveTests - Geographic Claims") {
             .withGeoCoordinate(35.6762, 139.6503, 10.0)
             .withCwtIdString("tokyo-token");
             
-        REQUIRE_NOTHROW(validator.validate(tokyoToken));
+        REQUIRE_NOTHROW(validator.validate(tokyoToken, atTokenLocation(tokyoToken)));
         
         // London
         auto londonToken = CatToken()
@@ -297,7 +308,7 @@ TEST_CASE("ValidatorPositiveTests - Geographic Claims") {
             .withGeoCoordinate(51.5074, -0.1278, 25.0)
             .withCwtIdString("london-token");
             
-        REQUIRE_NOTHROW(validator.validate(londonToken));
+        REQUIRE_NOTHROW(validator.validate(londonToken, atTokenLocation(londonToken)));
         
         // Sydney
         auto sydneyToken = CatToken()
@@ -307,7 +318,7 @@ TEST_CASE("ValidatorPositiveTests - Geographic Claims") {
             .withGeoCoordinate(-33.8688, 151.2093, 50.0)
             .withCwtIdString("sydney-token");
             
-        REQUIRE_NOTHROW(validator.validate(sydneyToken));
+        REQUIRE_NOTHROW(validator.validate(sydneyToken, atTokenLocation(sydneyToken)));
     }
     
     SUBCASE("Valid geohash variations") {
@@ -321,7 +332,7 @@ TEST_CASE("ValidatorPositiveTests - Geographic Claims") {
                 .withGeohash(GeohashClaimValue{hash})
                 .withCwtIdString(std::string("hash-token-") + hash);
                 
-            REQUIRE_NOTHROW(validator.validate(token));
+            REQUIRE_NOTHROW(validator.validate(token, atTokenLocation(token)));
         }
     }
     
@@ -334,7 +345,7 @@ TEST_CASE("ValidatorPositiveTests - Geographic Claims") {
             .withGeohash(GeohashClaimValue{std::string{"dr5reg"}})
             .withCwtIdString("geo-combo-token");
             
-        REQUIRE_NOTHROW(validator.validate(geoToken));
+        REQUIRE_NOTHROW(validator.validate(geoToken, atTokenLocation(geoToken)));
     }
 }
 
@@ -488,7 +499,7 @@ TEST_CASE("ValidatorNegativeTests - Invalid Issuers and Audiences") {
                 .withExpectedAudiences({"https://valid-service.com"});
         
         // Should still pass since one audience is valid
-        REQUIRE_NOTHROW(validator.validate(token));
+        REQUIRE_NOTHROW(validator.validate(token, atTokenLocation(token)));
         
         // Test with token containing only empty audience
         auto emptyAudToken = CatToken()
@@ -819,7 +830,7 @@ TEST_CASE("ValidatorNegativeTests - Missing Claims") {
             
         CatTokenValidator validator;
         // Current implementation only validates expiration if it's present
-        REQUIRE_NOTHROW(validator.validate(token));
+        REQUIRE_NOTHROW(validator.validate(token, atTokenLocation(token)));
     }
     
     SUBCASE("Missing CWT ID") {
@@ -830,7 +841,7 @@ TEST_CASE("ValidatorNegativeTests - Missing Claims") {
             
         CatTokenValidator validator;
         // Current implementation doesn't require CWT ID
-        REQUIRE_NOTHROW(validator.validate(token));
+        REQUIRE_NOTHROW(validator.validate(token, atTokenLocation(token)));
     }
 }
 
@@ -879,7 +890,7 @@ TEST_CASE("ValidatorNegativeTests - Edge Cases and Error Conditions") {
             CatTokenValidator validator;
             validator.withExpectedIssuers({url});
             // Should pass because validator just does string matching
-            REQUIRE_NOTHROW(validator.validate(token));
+            REQUIRE_NOTHROW(validator.validate(token, atTokenLocation(token)));
         }
     }
     
@@ -897,7 +908,7 @@ TEST_CASE("ValidatorNegativeTests - Edge Cases and Error Conditions") {
         CatTokenValidator validator;
         validator.withAuthorizationPolicy(&sharedPermissivePolicy());
         // Current implementation doesn't validate geohash/coordinate consistency
-        REQUIRE_NOTHROW(validator.validate(conflictingToken));
+        REQUIRE_NOTHROW(validator.validate(conflictingToken, atTokenLocation(conflictingToken)));
     }
 }
 
@@ -941,120 +952,6 @@ TEST_CASE("ValidatedCatToken is move-only") {
                   "ValidatedCatToken must be move-constructible");
     static_assert(std::is_move_assignable_v<ValidatedCatToken>,
                   "ValidatedCatToken must be move-assignable");
-}
-
-// CAT-4-MOQT (draft-ietf-moq-c4m-01): `moqt-reval` bounds how long a
-// relay may cache the authorization decision without re-checking with the
-// issuer. The validator must reject a token once `iat + moqt-reval` is in
-// the past, must require `iat`, and must fold in the clock-skew tolerance
-// consistently with `exp`/`nbf`.
-// A MOQT-scoped token requires the request tuple by default. These
-// reval-focused tests are not exercising scope enforcement so they
-// supply a permissive tuple via `moqtScopeContext()`; the tuple values
-// themselves are irrelevant because scopes use `MoqtBinaryMatch::any()`.
-namespace {
-PolicyContext moqtScopeContext() {
-    static const std::string kNs = "ns";
-    static const std::string kTrack = "tr";
-    PolicyContext ctx;
-    ctx.moqt_action = moqt_actions::PUBLISH;
-    ctx.moqt_namespace = kNs;
-    ctx.moqt_track = kTrack;
-    return ctx;
-}
-}  // namespace
-
-TEST_CASE("MoqtReval - within window accepts token") {
-    auto now_tp = std::chrono::system_clock::now();
-    CatToken token;
-    token.withIssuer("https://issuer.example")
-        .withAudience({"https://relay.example"})
-        .withExpiration(now_tp + std::chrono::hours(1))
-        .withIssuedAt(now_tp - std::chrono::seconds(30));
-    MoqtClaims moqt;
-    std::vector<int> actions = {moqt_actions::PUBLISH};
-    moqt.addScope(actions, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
-    moqt.setRevalidationInterval(std::chrono::seconds(300));
-    token.extended.setMoqtClaims(std::move(moqt));
-
-    CatTokenValidator validator;
-    REQUIRE_NOTHROW(validator.validate(token, moqtScopeContext()));
-}
-
-TEST_CASE("MoqtReval - past deadline rejects with TokenRevalidationRequiredError") {
-    auto now_tp = std::chrono::system_clock::now();
-    CatToken token;
-    token.withIssuer("https://issuer.example")
-        .withAudience({"https://relay.example"})
-        .withExpiration(now_tp + std::chrono::hours(1))
-        .withIssuedAt(now_tp - std::chrono::seconds(600));
-    MoqtClaims moqt;
-    std::vector<int> actions = {moqt_actions::PUBLISH};
-    moqt.addScope(actions, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
-    moqt.setRevalidationInterval(std::chrono::seconds(300));
-    token.extended.setMoqtClaims(std::move(moqt));
-
-    CatTokenValidator validator;
-    CHECK_THROWS_AS(validator.validate(token, moqtScopeContext()),
-                    TokenRevalidationRequiredError);
-}
-
-TEST_CASE("MoqtReval - missing iat is rejected as missing required claim") {
-    auto now_tp = std::chrono::system_clock::now();
-    CatToken token;
-    token.withIssuer("https://issuer.example")
-        .withAudience({"https://relay.example"})
-        .withExpiration(now_tp + std::chrono::hours(1));
-    MoqtClaims moqt;
-    std::vector<int> actions = {moqt_actions::PUBLISH};
-    moqt.addScope(actions, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
-    moqt.setRevalidationInterval(std::chrono::seconds(300));
-    token.extended.setMoqtClaims(std::move(moqt));
-
-    CatTokenValidator validator;
-    CHECK_THROWS_AS(validator.validate(token, moqtScopeContext()),
-                    MissingRequiredClaimError);
-}
-
-TEST_CASE("MoqtReval - clock skew tolerance extends the reval window") {
-    // Deadline is exactly 60s in the past; a 90s tolerance must rescue it.
-    auto now_tp = std::chrono::system_clock::now();
-    CatToken token;
-    token.withIssuer("https://issuer.example")
-        .withAudience({"https://relay.example"})
-        .withExpiration(now_tp + std::chrono::hours(1))
-        .withIssuedAt(now_tp - std::chrono::seconds(360));
-    MoqtClaims moqt;
-    std::vector<int> actions = {moqt_actions::PUBLISH};
-    moqt.addScope(actions, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
-    moqt.setRevalidationInterval(std::chrono::seconds(300));
-    token.extended.setMoqtClaims(std::move(moqt));
-
-    CatTokenValidator strict;
-    CHECK_THROWS_AS(strict.validate(token, moqtScopeContext()),
-                    TokenRevalidationRequiredError);
-
-    CatTokenValidator lenient;
-    lenient.withClockSkewTolerance(90);
-    REQUIRE_NOTHROW(lenient.validate(token, moqtScopeContext()));
-}
-
-TEST_CASE("MoqtReval - claim absent leaves validation untouched") {
-    // Same shape as the passing test but with no reval interval — must
-    // not fabricate a deadline out of `iat` alone.
-    auto now_tp = std::chrono::system_clock::now();
-    CatToken token;
-    token.withIssuer("https://issuer.example")
-        .withAudience({"https://relay.example"})
-        .withExpiration(now_tp + std::chrono::hours(1))
-        .withIssuedAt(now_tp - std::chrono::hours(24));
-    MoqtClaims moqt;
-    std::vector<int> actions = {moqt_actions::PUBLISH};
-    moqt.addScope(actions, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
-    token.extended.setMoqtClaims(std::move(moqt));
-
-    CatTokenValidator validator;
-    REQUIRE_NOTHROW(validator.validate(token, moqtScopeContext()));
 }
 
 TEST_SUITE("tryValidate — non-throwing hot-path surface") {
@@ -1134,24 +1031,23 @@ TEST_SUITE("tryValidate — non-throwing hot-path surface") {
                          .withCwtIdString("scoped");
         MoqtClaims moqt;
         std::vector<int> pub{moqt_actions::PUBLISH};
-        moqt.addScope(pub, MoqtBinaryMatch::exact("live"),
-                      MoqtBinaryMatch::any());
+        moqt.addScope(pub, MoqtNamespaceMatch::exactly({"live"}));
         token.extended.setMoqtClaims(std::move(moqt));
 
         CatTokenValidator validator;
 
         PolicyContext ok;
         ok.moqt_action = moqt_actions::PUBLISH;
-        std::string live_ns = "live";
+        MoqtTrackNamespace live_ns{"live"};
         std::string any_track = "audio";
-        ok.moqt_namespace = live_ns;
-        ok.moqt_track = any_track;
+        ok.moqt_namespace = live_ns.view();
+        ok.moqt_track = moqtBytes(any_track);
         REQUIRE_NOTHROW(auto v = validator.intoValidated(token, ok));
 
         PolicyContext bad;
         bad.moqt_action = moqt_actions::SUBSCRIBE;
-        bad.moqt_namespace = live_ns;
-        bad.moqt_track = any_track;
+        bad.moqt_namespace = live_ns.view();
+        bad.moqt_track = moqtBytes(any_track);
         CHECK_THROWS_AS((void)validator.intoValidated(token, bad),
                         InvalidClaimValueError);
     }
@@ -1165,17 +1061,16 @@ TEST_SUITE("tryValidate — non-throwing hot-path surface") {
                          .withCwtIdString("scoped-try");
         MoqtClaims moqt;
         std::vector<int> pub{moqt_actions::PUBLISH};
-        moqt.addScope(pub, MoqtBinaryMatch::exact("live"),
-                      MoqtBinaryMatch::any());
+        moqt.addScope(pub, MoqtNamespaceMatch::exactly({"live"}));
         token.extended.setMoqtClaims(std::move(moqt));
 
         CatTokenValidator validator;
         PolicyContext bad;
         bad.moqt_action = moqt_actions::SUBSCRIBE;
-        std::string ns = "live";
+        MoqtTrackNamespace ns{"live"};
         std::string tr = "audio";
-        bad.moqt_namespace = ns;
-        bad.moqt_track = tr;
+        bad.moqt_namespace = ns.view();
+        bad.moqt_track = moqtBytes(tr);
         auto result = validator.tryIntoValidated(token, bad);
         REQUIRE(result.isError());
         CHECK(result.error() == CatErrorCode::INVALID_CLAIM_VALUE);
@@ -1191,7 +1086,7 @@ TEST_SUITE("tryValidate — non-throwing hot-path surface") {
                          .withCwtIdString("scoped-nocx");
         MoqtClaims moqt;
         std::vector<int> pub{moqt_actions::PUBLISH};
-        moqt.addScope(pub, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
+        moqt.addScope(pub);
         token.extended.setMoqtClaims(std::move(moqt));
 
         CatTokenValidator validator;
@@ -1205,7 +1100,7 @@ TEST_SUITE("tryValidate — non-throwing hot-path surface") {
         auto token = createValidToken().withReplayProtection(
             CatReplayMode::None);
         CatTokenValidator validator;
-        REQUIRE_NOTHROW(validator.validate(token));
+        REQUIRE_NOTHROW(validator.validate(token, atTokenLocation(token)));
     }
 
     TEST_CASE("catreplay=RejectOnReplay without a hook fails closed") {
@@ -1234,7 +1129,7 @@ TEST_SUITE("tryValidate — non-throwing hot-path surface") {
     }
 
     TEST_CASE(
-        "catreplay=RejectOnReplay admits once and rejects the second use") {
+        "catreplay=1 binds the cti to the first connection") {
         auto now = std::chrono::system_clock::now();
         auto token = CatToken()
                          .withIssuer("iss")
@@ -1245,8 +1140,17 @@ TEST_SUITE("tryValidate — non-throwing hot-path surface") {
         InMemoryUsageState hook;
         CatTokenValidator validator;
         validator.withUsageStateHook(&hook);
-        REQUIRE_NOTHROW(validator.validate(token));
-        CHECK_THROWS_AS(validator.validate(token), ReplayAttackError);
+        PolicyContext conn_a;
+        conn_a.connection_id = "conn-a";
+        PolicyContext conn_b;
+        conn_b.connection_id = "conn-b";
+        // draft-ietf-moq-c4m: the same token is presented for SETUP and
+        // every later action on the connection; only other connections
+        // are rejected.
+        REQUIRE_NOTHROW(validator.validate(token, conn_a));
+        REQUIRE_NOTHROW(validator.validate(token, conn_a));
+        CHECK_THROWS_AS(validator.validate(token, conn_b), ReplayAttackError);
+        CHECK_THROWS_AS(validator.validate(token), MissingRequiredClaimError);
     }
 
     TEST_CASE(
@@ -1262,14 +1166,16 @@ TEST_SUITE("tryValidate — non-throwing hot-path surface") {
         InMemoryUsageState hook;
         CatTokenValidator validator;
         validator.withUsageStateHook(&hook);
-        REQUIRE_NOTHROW(validator.validate(token));
+        REQUIRE_NOTHROW(validator.validate(token, atTokenLocation(token)));
         // Second sighting → Revoked → ReplayAttackError.
         CHECK_THROWS_AS(validator.validate(token), ReplayAttackError);
         // A third presentation is still rejected even after we switch
         // modes on the token, because revocation is sticky in the hook.
         auto rebadged = token;
         rebadged.cat.catreplay = CatReplayMode::RejectOnReplay;
-        CHECK_THROWS_AS(validator.validate(rebadged), ReplayAttackError);
+        PolicyContext conn;
+        conn.connection_id = "conn-a";
+        CHECK_THROWS_AS(validator.validate(rebadged, conn), ReplayAttackError);
     }
 }
 
@@ -1308,7 +1214,9 @@ TEST_SUITE("Authorization ordering — usage admission is deferred") {
         // proving the earlier rejection did not silently consume it.
         PermissivePolicy permissive;
         validator.withAuthorizationPolicy(&permissive);
-        REQUIRE_NOTHROW(validator.validate(token));
+        PolicyContext conn;
+        conn.connection_id = "conn-a";
+        REQUIRE_NOTHROW(validator.validate(token, conn));
         CHECK(hook.size() == 1);
     }
 
@@ -1316,7 +1224,7 @@ TEST_SUITE("Authorization ordering — usage admission is deferred") {
         auto now = std::chrono::system_clock::now();
         MoqtClaims moqt;
         std::vector<int> actions = {moqt_actions::PUBLISH};
-        moqt.addScope(actions, MoqtBinaryMatch::exact("news"),
+        moqt.addScope(actions, MoqtNamespaceMatch::exactly({"news"}),
                       MoqtBinaryMatch::exact("headlines"));
 
         auto token = CatToken()
@@ -1329,11 +1237,12 @@ TEST_SUITE("Authorization ordering — usage admission is deferred") {
 
         PolicyContext context;
         context.moqt_action = moqt_actions::PUBLISH;
-        std::string bad_ns = "weather";  // not authorised
-        std::string good_ns = "news";
+        MoqtTrackNamespace bad_ns{"weather"};  // not authorised
+        MoqtTrackNamespace good_ns{"news"};
         std::string track = "headlines";
-        context.moqt_namespace = bad_ns;
-        context.moqt_track = track;
+        context.moqt_namespace = bad_ns.view();
+        context.moqt_track = moqtBytes(track);
+        context.connection_id = "conn-1";
 
         InMemoryUsageState hook;
         CatTokenValidator validator;
@@ -1344,7 +1253,7 @@ TEST_SUITE("Authorization ordering — usage admission is deferred") {
         CHECK(hook.size() == 0);
 
         // Retry with the authorised namespace — the cti is still fresh.
-        context.moqt_namespace = good_ns;
+        context.moqt_namespace = good_ns.view();
         REQUIRE_NOTHROW(validator.validate(token, context));
         CHECK(hook.size() == 1);
     }

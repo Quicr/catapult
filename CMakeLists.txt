@@ -1,4 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+  message(FATAL_ERROR
+    "In-source builds are not allowed. Configure out-of-source, e.g.:\n"
+    "  cmake -S . -B build && cmake --build build\n"
+    "Remove CMakeCache.txt and CMakeFiles/ from the source tree before retrying.")
+endif()
+
 project(catapult VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -76,12 +84,14 @@ set(CATAPULT_SOURCES
     src/dpop.cpp
     src/error.cpp
     src/key_resolver.cpp
+    src/keyed_hash.cpp
     src/logging.cpp
     src/metrics.cpp
-    src/moqt_claims.cpp
+    src/cose_key.cpp
     src/parse_limits.cpp
     src/policy_cache.cpp
     src/reference_policies.cpp
+    src/request_restrictions.cpp
     src/replay_store.cpp
     src/strict_cbor.cpp
     src/token.cpp
@@ -428,6 +438,8 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         tests/rfc8152_compliance.cpp
         tests/memory_pool.cpp
         tests/moqt_claims.cpp
+        tests/moqt_relay_flow.cpp
+        tests/hardening.cpp
         tests/parse_limits.cpp
         tests/policy_cache.cpp
         tests/reference_policies.cpp
@@ -445,7 +457,8 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
 
     if(CATAPULT_ENABLE_JSON)
         list(APPEND CATAPULT_TEST_SOURCES tests/test_vectors.cpp)
-        list(APPEND CATAPULT_TEST_SOURCES tests/test_vectors_c4m.cpp)
+        list(APPEND CATAPULT_TEST_SOURCES tests/test_vectors_c4m.cpp
+                                          tests/test_vectors_c4m_latest.cpp)
     endif()
 
     add_executable(catapult_tests ${CATAPULT_TEST_SOURCES})
@@ -536,11 +549,10 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
 
     target_link_libraries(moqt_dpop_example catapult)
 
-    # PS256 is demonstrated by the existing examples:
+    # Algorithm coverage:
     #   * cat_cwt_crypto --sign  — signs the same CAT token with ES256 and PS256
-    #   * moqt_dpop_example      — accepts --alg=ES256|PS256 and
-    #                              --encoding=cwt|jwt (or --all for every combo)
-    # No PS256-specific example targets.
+    #   * moqt_dpop_example      — DPoP proofs with --alg=ES256|ES384|EdDSA
+    #                              (or --all)
 
     # Focused scenario examples
     add_executable(server_token_issuance examples/server_token_issuance.cpp)
@@ -563,11 +575,8 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     # under an N-worker workload and emits p50/p95/p99 latency + throughput
     # + a rejection taxonomy. See Gate 8 in the production-readiness plan.
     #
-    # The harness computes JWK thumbprints via `jwk::calculateJWKThumbprint`
-    # and `DpopKeyPair::get_public_key_jwk`, which are only available when
-    # `CATAPULT_ENABLE_JSON` is on. Gate the executable accordingly so
-    # sanitizer / fuzz builds (which disable JSON to keep the crypto
-    # surface small) still configure cleanly.
+    # Built only with CATAPULT_ENABLE_JSON so the minimal sanitizer / fuzz
+    # configurations (which turn JSON off) skip it; it has no JSON dependency.
     if(CATAPULT_ENABLE_JSON)
         add_executable(catapult_load_harness perf/load_harness.cpp)
         target_link_libraries(catapult_load_harness catapult)

@@ -256,7 +256,11 @@ bool matchComponent(UriMatchType type, const std::vector<uint8_t>& value_bytes,
     case UriMatchType::Contains:
       return component.find(value) != std::string::npos;
     case UriMatchType::Regex: {
-      if (!isRegexPatternSafe(value)) {
+      // std::regex matching recurses per input character in common
+      // implementations; bound the input so a long attacker-supplied URI or
+      // header cannot exhaust the stack.
+      constexpr size_t kMaxRegexInput = 2048;
+      if (!isRegexPatternSafe(value) || component.size() > kMaxRegexInput) {
         return false;
       }
       try {
@@ -279,6 +283,11 @@ bool matchComponent(UriMatchType type, const std::vector<uint8_t>& value_bytes,
 }
 
 }  // namespace
+
+bool matchesUriComponent(const UriComponentMatch& match,
+                         std::string_view value) {
+  return matchComponent(match.type, match.value, std::string(value));
+}
 
 bool matchesCatu(const CatUriMatchMap& catu, const ParsedUri& parsed) {
   for (const auto& [label_raw, match] : catu.components) {

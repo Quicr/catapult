@@ -156,10 +156,6 @@ inline constexpr const char* kPolicyIpAllowlistAccept =
     "catapult.policy.ip_allowlist.accept";
 inline constexpr const char* kPolicyIpAllowlistReject =
     "catapult.policy.ip_allowlist.reject";
-inline constexpr const char* kPolicyDpopBindingAccept =
-    "catapult.policy.dpop_binding.accept";
-inline constexpr const char* kPolicyDpopBindingReject =
-    "catapult.policy.dpop_binding.reject";
 
 }  // namespace names
 

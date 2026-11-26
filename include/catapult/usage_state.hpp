@@ -43,6 +43,7 @@
 #include <unordered_set>
 
 #include "claims.hpp"
+#include "internal/keyed_hash.hpp"
 #include "store_capabilities.hpp"
 
 namespace catapult {
@@ -146,6 +147,22 @@ class UsageStateHook {
       std::optional<std::chrono::system_clock::time_point> expiry) = 0;
 
   /**
+   * @brief draft-ietf-moq-c4m §"Replay Protection without DPoP": admit a
+   *        `catreplay` = 1 token on a connection.
+   *
+   * The first admission binds `cti` to `connection_id`. Later admissions
+   * on the same connection succeed; admissions on any other connection
+   * return `Replay`. The binding MUST be retained until `retain_until`
+   * (token `exp` plus the validator's leeway), even after the connection
+   * closes, and MUST be atomic across every relay that accepts the same
+   * tokens.
+   */
+  virtual UsageAdmitResult admitConnection(
+      std::string_view cti, std::string_view connection_id,
+      std::chrono::system_clock::time_point now,
+      std::chrono::system_clock::time_point retain_until) = 0;
+
+  /**
    * @brief Mark `cti` as revoked so future `admit()` calls return
    *        `Revoked`, regardless of `mode`.
    *
@@ -162,6 +179,14 @@ class UsageStateHook {
    *   escalate rather than proceed as if revocation succeeded.
    */
   virtual RevokeResult revoke(std::string_view cti) = 0;
+
+  /**
+   * @brief True when `cti` is currently revoked. Read-only: used when an
+   *        already admitted token is revalidated, which must not record a
+   *        new use.
+   */
+  virtual bool isRevoked(std::string_view cti,
+                         std::chrono::system_clock::time_point now) const = 0;
 
   /**
    * @brief Drop admitted entries whose stored expiry is before `now`.
@@ -288,7 +313,14 @@ class InMemoryUsageState final : public UsageStateHook {
       std::chrono::system_clock::time_point now,
       std::optional<std::chrono::system_clock::time_point> expiry) override;
 
+  UsageAdmitResult admitConnection(
+      std::string_view cti, std::string_view connection_id,
+      std::chrono::system_clock::time_point now,
+      std::chrono::system_clock::time_point retain_until) override;
+
   RevokeResult revoke(std::string_view cti) override;
+  bool isRevoked(std::string_view cti,
+                 std::chrono::system_clock::time_point now) const override;
 
   void purgeExpired(std::chrono::system_clock::time_point now) override;
 
@@ -316,15 +348,26 @@ class InMemoryUsageState final : public UsageStateHook {
     // Absolute expiry; nullopt means "never forget" (RevokeOnReplay or
     // token without exp).
     std::optional<std::chrono::system_clock::time_point> expiry;
+    std::string connection_id;  ///< set for catreplay=1 bindings
   };
 
   static constexpr std::size_t kShardCount = 16;
 
   struct Shard {
     mutable std::mutex mu;
-    std::unordered_map<std::string, Entry> admitted;
-    std::unordered_set<std::string> revoked;
+    std::unordered_map<std::string, Entry, internal::KeyedStringHash,
+                       std::equal_to<>>
+        admitted;
+    // cti -> revocation expiry. nullopt (explicit revoke()) is permanent;
+    // a replay-triggered revocation expires with the token it revoked.
+    std::unordered_map<std::string,
+                       std::optional<std::chrono::system_clock::time_point>,
+                       internal::KeyedStringHash, std::equal_to<>>
+        revoked;
     std::size_t admits_since_cleanup = 0;
+    // See InMemoryReplayStore::Shard::last_full_sweep.
+    std::chrono::system_clock::time_point last_full_sweep{};
+    void reclaimAtCapacityLocked(std::chrono::system_clock::time_point now);
     std::size_t exhaustion_events = 0;
     std::size_t max_entries = 0;
 
@@ -334,9 +377,13 @@ class InMemoryUsageState final : public UsageStateHook {
     // `purgeExpiredLocked`.
     void purgeIncrementalLocked(std::chrono::system_clock::time_point now,
                                 std::size_t budget);
-    RevokeResult insertRevokedLocked(const std::string& key);
+    RevokeResult insertRevokedLocked(
+        const std::string& key,
+        std::optional<std::chrono::system_clock::time_point> until =
+            std::nullopt);
   };
 
+  static constexpr std::size_t kMaxConnectionIdBytes = 256;
   mutable Shard shards_[kShardCount];
   const std::size_t cleanup_interval_;
   // Fewer than `kShardCount` slices are used when `max_entries` is
