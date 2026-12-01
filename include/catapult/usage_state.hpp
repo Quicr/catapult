@@ -36,6 +36,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -260,6 +261,17 @@ class UsageStateHook {
  * re-used here so operator error handling can be uniform) when the
  * reported capabilities are too weak.
  */
+/**
+ * @brief The key `CatTokenValidator` records a token under:
+ *        SHA-256(len(iss) ‖ iss ‖ cti), as 32 raw bytes.
+ *
+ * Scoping by issuer stops one issuer's tokens from pre-binding or revoking
+ * a `cti` another issuer chose. Use this to address a token in `revoke()` /
+ * `isRevoked()`.
+ */
+[[nodiscard]] std::string usageStateKey(std::optional<std::string_view> iss,
+                                        std::span<const uint8_t> cti);
+
 void requireFleetCapableUsageBackend(
     const UsageStateHook& hook,
     FleetRequirements requirements = FleetRequirements{});

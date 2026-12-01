@@ -7,13 +7,17 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <chrono>
+#include <map>
 #include <functional>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "catapult/base64.hpp"
+#include "catapult/cose_key.hpp"
 #include "catapult/crypto.hpp"
 #include "catapult/cwt.hpp"
 #include "catapult/dpop.hpp"
@@ -356,6 +360,172 @@ TEST_SUITE("Usage store bounds") {
   }
 }
 
+namespace {
+struct FleetReplayStore final : ReplayStore {
+  InMemoryReplayStore inner;
+  ReplayAdmitResult admit(std::string_view k, Clock::time_point n,
+                          std::chrono::seconds w) override {
+    return inner.admit(k, n, w);
+  }
+  void purgeExpired(Clock::time_point n, std::chrono::seconds w) override {
+    inner.purgeExpired(n, w);
+  }
+  std::size_t size() const override { return inner.size(); }
+  StoreCapabilities capabilities() const override {
+    return {StoreAtomicity::ClusterWide, StoreDurability::Persistent,
+            StoreScope::FleetWide, "test-shared"};
+  }
+};
+}  // namespace
+
+TEST_SUITE("Fleet deployment gate") {
+  TEST_CASE("forMoqtRelay accepts shared stores and refuses local ones") {
+    MoqtRelayProfile p;
+    p.issuers = {"https://issuer.example"};
+    p.audiences = {"relay"};
+    p.dpop = std::make_shared<DpopProofValidator>(
+        DpopValidatorConfig{}, std::make_shared<FleetReplayStore>());
+    CHECK_NOTHROW(CatTokenValidator::forMoqtRelay(p));
+    p.usage = std::make_shared<InMemoryUsageState>();
+    CHECK_THROWS_AS(CatTokenValidator::forMoqtRelay(p),
+                    InsufficientBackendCapabilitiesError);
+  }
+}
+
+TEST_SUITE("Multi-signature policy") {
+  TEST_CASE("Every configured signer must have signed by default") {
+    CatToken t;
+    t.core.iss = "multi";
+    Es256Algorithm es;
+    auto ps_keys = Ps256Algorithm::generateSecureKeyPair();
+    Ps256Algorithm ps(ps_keys.first, ps_keys.second);
+
+    Cwt only_es(ALG_ES256, t);
+    only_es.addSignature(es);
+    const auto wire = only_es.createCwtBase64(CwtMode::MultiSigned, es);
+
+    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
+        both;
+    both.emplace(ALG_ES256, std::cref(es));
+    both.emplace(ALG_PS256, std::cref(ps));
+    CHECK_THROWS_AS(Cwt::validateMultiSignedCwtBase64(wire, both), CryptoError);
+    CHECK_NOTHROW(Cwt::validateMultiSignedCwtBase64(
+        wire, both, Cwt::MultiSignaturePolicy::RequireAny));
+  }
+
+  TEST_CASE("A verifier registered under the wrong algorithm is refused") {
+    CatToken t;
+    Es256Algorithm es;
+    Cwt cwt(ALG_ES256, t);
+    cwt.addSignature(es);
+    const auto wire = cwt.createCwtBase64(CwtMode::MultiSigned, es);
+    HmacSha256Algorithm hmac(kMacKey);
+    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
+        wrong;
+    wrong.emplace(ALG_ES256, std::cref(hmac));
+    CHECK_THROWS_AS(Cwt::validateMultiSignedCwtBase64(wire, wrong), CryptoError);
+  }
+}
+
+TEST_SUITE("Canonical signatures and encodings") {
+  TEST_CASE("ECDSA signatures are always low-S") {
+    // n/2 for P-256, big-endian.
+    const std::vector<uint8_t> half_n = {
+        0x7f, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00, 0x7f, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xde, 0x73, 0x7d, 0x56, 0xd3, 0x8b,
+        0xcf, 0x42, 0x79, 0xdc, 0xe5, 0x61, 0x7e, 0x31, 0x92, 0xa8};
+    Es256Algorithm token_signer;
+    auto dpop_key = CoseSigningKey::generate(ALG_ES256);
+    const std::vector<uint8_t> msg = {1, 2, 3};
+    for (int i = 0; i < 64; ++i) {
+      for (const auto& sig : {token_signer.sign(msg), dpop_key.sign(msg)}) {
+        REQUIRE(sig.size() == 64);
+        const bool low_s =
+            !std::lexicographical_compare(half_n.begin(), half_n.end(),
+                                          sig.begin() + 32, sig.end());
+        CHECK(low_s);
+      }
+    }
+  }
+
+  TEST_CASE("base64url accepts only the canonical form") {
+    CHECK(base64UrlDecode("QQ") == std::vector<uint8_t>{0x41});
+    CHECK(base64UrlDecode("QQ==") == std::vector<uint8_t>{0x41});
+    CHECK_THROWS_AS(base64UrlDecode("QR"), InvalidBase64Error);   // stray bits
+    CHECK_THROWS_AS(base64UrlDecode("QQ="), InvalidBase64Error);  // short pad
+    CHECK_THROWS_AS(base64UrlDecode("Q"), InvalidBase64Error);    // 1 mod 4
+    CHECK_THROWS_AS(base64UrlDecode("QUJD="), InvalidBase64Error);
+  }
+}
+
+TEST_SUITE("request_time sanity") {
+  TEST_CASE("A stale or future request_time is refused when bounded") {
+    CatToken t;
+    t.core.exp = nowS() + 600;
+    CatTokenValidator v;
+    PolicyContext c;
+    c.request_time = Clock::now() - std::chrono::hours(2);
+    CHECK_NOTHROW(v.validate(t, c));  // unbounded by default
+    v.withRequestTimeTolerance(60s);
+    CHECK_THROWS_AS(v.validate(t, c), InvalidClaimValueError);
+    c.request_time = Clock::now() + std::chrono::hours(2);
+    CHECK_THROWS_AS(v.validate(t, c), InvalidClaimValueError);
+    c.request_time = Clock::now() - 5s;
+    CHECK_NOTHROW(v.validate(t, c));
+  }
+}
+
+TEST_SUITE("Usage state scoping") {
+  CatToken replayToken(const char* iss) {
+    CatToken t;
+    t.core.iss = iss;
+    t.core.exp = nowS() + 600;
+    t.core.cti = std::vector<uint8_t>{1, 2, 3};
+    t.cat.catreplay = CatReplayMode::RejectOnReplay;
+    return t;
+  }
+
+  TEST_CASE("Same cti from different issuers does not collide") {
+    auto usage = std::make_shared<InMemoryUsageState>();
+    CatTokenValidator v;
+    v.withUsageStateHook(usage);
+    PolicyContext c1;
+    c1.connection_id = "c1";
+    PolicyContext c2;
+    c2.connection_id = "c2";
+    CHECK_NOTHROW(v.validate(replayToken("https://a"), c1));
+    // Issuer B's token with the same cti binds its own connection.
+    CHECK_NOTHROW(v.validate(replayToken("https://b"), c2));
+    // Revoking A's token leaves B's alone.
+    const std::vector<uint8_t> cti = {1, 2, 3};
+    REQUIRE(usage->revoke(usageStateKey("https://a", cti)) ==
+            RevokeResult::Accepted);
+    CHECK_THROWS_AS(v.validate(replayToken("https://a"), c1), ReplayAttackError);
+    CHECK_NOTHROW(v.validate(replayToken("https://b"), c2));
+  }
+
+  TEST_CASE("Equal connection ids on two relays are different connections") {
+    auto shared = std::make_shared<InMemoryUsageState>();
+    CatTokenValidator relay_a;
+    relay_a.withUsageStateHook(shared).withRelayInstanceId("relay-a");
+    CatTokenValidator relay_b;
+    relay_b.withUsageStateHook(shared).withRelayInstanceId("relay-b");
+    PolicyContext conn;
+    conn.connection_id = "7";  // relay-local counter
+    auto t = replayToken("https://a");
+    CHECK_NOTHROW(relay_a.validate(t, conn));
+    CHECK_THROWS_AS(relay_b.validate(t, conn), ReplayAttackError);
+    // Validators in one process share the default instance id.
+    CatTokenValidator worker1;
+    worker1.withUsageStateHook(shared);
+    CatTokenValidator worker2;
+    worker2.withUsageStateHook(shared);
+    auto t2 = replayToken("https://c");
+    CHECK_NOTHROW(worker1.validate(t2, conn));
+    CHECK_NOTHROW(worker2.validate(t2, conn));
+  }
+}
+
 TEST_SUITE("revalidate()") {
   TEST_CASE("Single-use and DPoP-bound tokens survive revalidation") {
     auto signer = DpopProofSigner::generate();
@@ -412,7 +582,8 @@ TEST_SUITE("revalidate()") {
           CatErrorCode::INVALID_CLAIM_VALUE);
 
     // Revocation ends the stream at the next revalidation.
-    REQUIRE(usage->revoke(std::string_view("\x07", 1)) == RevokeResult::Accepted);
+    REQUIRE(usage->revoke(usageStateKey(std::nullopt, *t.core.cti)) ==
+            RevokeResult::Accepted);
     CHECK_THROWS_AS(v.revalidate(validated, stream), ReplayAttackError);
   }
 
@@ -455,6 +626,13 @@ TEST_SUITE("Issuer-bound keys and the relay preset") {
     MoqtRelayProfile p;
     p.issuers = {"https://issuer.example"};
     p.audiences = {"relay"};
+    // The default (fleet) refuses in-memory stores.
+    CHECK_THROWS_AS(CatTokenValidator::forMoqtRelay(p),
+                    InsufficientBackendCapabilitiesError);
+    p.dpop = std::make_shared<DpopProofValidator>();
+    CHECK_THROWS_AS(CatTokenValidator::forMoqtRelay(p),
+                    InsufficientBackendCapabilitiesError);
+    p.deployment = MoqtRelayProfile::Deployment::SingleRelay;
     auto v = CatTokenValidator::forMoqtRelay(p);
     CatToken t;
     t.core.iss = "https://issuer.example";

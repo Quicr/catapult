@@ -8,12 +8,11 @@
  * and give operators a starting point rather than forcing them to write
  * the wiring from scratch.
  *
- *   - `IpAllowlistPolicy` — accepts the request iff `ctx.client_ip`
- *     parses to an address inside one of the operator-supplied
- *     IPv4/IPv6 CIDR blocks (or matches a bare-host entry). All other
- *     `accept*()` hooks are pass-through: this policy composes with
- *     other reference policies via `ChainedPolicy` when a deployment
- *     wants more than one dimension of enforcement.
+ *   - `IpAllowlistPolicy` — an IP gate: it accepts a claim only when
+ *     `ctx.client_ip` is inside one of the operator-supplied IPv4/IPv6
+ *     CIDR blocks *and* the `next` policy it wraps accepts the claim.
+ *     Without a `next` policy it rejects every claim, since it evaluates
+ *     none of them itself.
  *
  *   DPoP (`cnf` / `catdpop`) is enforced natively by `CatTokenValidator`
  *   with a `DpopProofValidator`; no policy is needed for it.
@@ -76,13 +75,12 @@ struct IpAllowlistEntry {
  *
  * ## Contract on the accept*() methods
  *
- * Every `accept*()` method is scoped
- * by the allowlist. The policy models a *global request filter*: a
- * request whose `client_ip` is not on the allowlist is rejected no
- * matter which enforcement-gated claim happens to be present. Callers
- * layer additional requirements (e.g. "and a DPoP proof must be
- * presented") by composing with another policy via `ChainedPolicy`,
- * not by expecting this policy to carve out particular claims.
+ * This policy is an IP gate; it evaluates none of the claims it is asked
+ * about. Each `accept*()` returns true only when `client_ip` is on the
+ * allowlist **and** the `next` policy accepts the claim. Without a `next`
+ * policy every claim is rejected: approving a `catgeoiso3166` or `catpor`
+ * claim on the strength of an IP match alone would silently replace the
+ * claim's check with an unrelated one.
  *
  * ## `client_ip` handling
  *
@@ -100,7 +98,8 @@ class IpAllowlistPolicy final : public AuthorizationPolicyHook {
    *        or CIDR blocks. Throws `std::invalid_argument` on any
    *        malformed entry.
    */
-  explicit IpAllowlistPolicy(const std::vector<std::string>& entries);
+  explicit IpAllowlistPolicy(const std::vector<std::string>& entries,
+                             AuthorizationPolicyHook* next = nullptr);
 
   /**
    * @brief Test whether an address string (as it would appear on
@@ -130,6 +129,7 @@ class IpAllowlistPolicy final : public AuthorizationPolicyHook {
   [[nodiscard]] bool matches(const PolicyContext& ctx) const noexcept;
 
   std::vector<IpAllowlistEntry> entries_;
+  AuthorizationPolicyHook* next_;  ///< evaluates the claims; non-owning
 };
 
 // --------------------------------------------------------------------------

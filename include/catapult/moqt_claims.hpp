@@ -104,6 +104,14 @@ constexpr Target target_of(int action) noexcept {
   }
 }
 
+/// Target of a concrete request. REQUEST_UPDATE modifies an earlier request
+/// and addresses whatever that request addressed: the relay passes the
+/// original namespace, and the original track only if there was one.
+constexpr Target target_of(int action, bool has_track) noexcept {
+  if (action == REQUEST_UPDATE && !has_track) return Target::Namespace;
+  return target_of(action);
+}
+
 constexpr std::string_view action_name(int action) noexcept {
   switch (action) {
     case SETUP:
@@ -161,7 +169,10 @@ class MoqtTrackNamespace {
     return *this;
   }
 
-  [[nodiscard]] MoqtNamespace view() const noexcept { return views_; }
+  /// The view refers into this object, so it is only available on lvalues:
+  /// `MoqtTrackNamespace{...}.view()` would dangle and does not compile.
+  [[nodiscard]] MoqtNamespace view() const& noexcept { return views_; }
+  MoqtNamespace view() const&& = delete;
   [[nodiscard]] const std::vector<std::vector<uint8_t>>& fields()
       const noexcept {
     return fields_;
@@ -362,7 +373,7 @@ class MoqtScope {
       std::optional<MoqtBytes> track,
       bool strict_namespace_actions = false) const noexcept {
     if (!allowsAction(action)) return false;
-    const auto target = moqt_actions::target_of(action);
+    const auto target = moqt_actions::target_of(action, track.has_value());
     if (target == moqt_actions::Target::Session) return true;
     if (!ns) return false;
     if (namespace_ && !namespace_->matches(*ns)) return false;

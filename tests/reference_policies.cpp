@@ -104,11 +104,12 @@ TEST_SUITE("IpAllowlistPolicy — parsing") {
 }
 
 TEST_SUITE("IpAllowlistPolicy — validator integration") {
-  TEST_CASE("in-range IP admits a token carrying a gated claim") {
+  TEST_CASE("in-range IP admits when the next policy accepts the claim") {
     auto token = baseToken();
     token.cat.catgeoiso3166 = std::vector<std::string>{"US"};
 
-    IpAllowlistPolicy p({"10.0.0.0/8"});
+    PermissivePolicy evaluator;
+    IpAllowlistPolicy p({"10.0.0.0/8"}, &evaluator);
     CatTokenValidator validator;
     validator.withAuthorizationPolicy(&p);
 
@@ -116,6 +117,24 @@ TEST_SUITE("IpAllowlistPolicy — validator integration") {
     std::string_view ip{"10.1.2.3"};
     ctx.client_ip = ip;
     CHECK_NOTHROW(validator.validate(token, ctx));
+  }
+
+  TEST_CASE("an IP match alone never approves a claim") {
+    // The allowlist is not a geo check; without an evaluator behind it,
+    // a geo-restricted token is rejected even from an allowed IP.
+    auto token = baseToken();
+    token.cat.catgeoiso3166 = std::vector<std::string>{"FR"};
+    IpAllowlistPolicy p({"10.0.0.0/8"});
+    CatTokenValidator validator;
+    validator.withAuthorizationPolicy(&p);
+    PolicyContext ctx;
+    ctx.client_ip = std::string_view{"10.1.2.3"};
+    CHECK_THROWS_AS(validator.validate(token, ctx), GeographicValidationError);
+
+    RejectingPolicy geo_says_no;
+    IpAllowlistPolicy gated({"10.0.0.0/8"}, &geo_says_no);
+    validator.withAuthorizationPolicy(&gated);
+    CHECK_THROWS_AS(validator.validate(token, ctx), GeographicValidationError);
   }
 
   TEST_CASE("out-of-range IP rejects the same token") {
@@ -175,9 +194,10 @@ TEST_SUITE("ChainedPolicy") {
   }
 
   TEST_CASE("compose IpAllowlist + Permissive") {
-    IpAllowlistPolicy ip({"10.0.0.0/8"});
     PermissivePolicy permissive;
-    ChainedPolicy chain({&ip, &permissive});
+    IpAllowlistPolicy ip({"10.0.0.0/8"}, &permissive);
+    PermissivePolicy also;
+    ChainedPolicy chain({&ip, &also});
 
     auto token = baseToken();
     token.cat.catgeoiso3166 = std::vector<std::string>{"US"};

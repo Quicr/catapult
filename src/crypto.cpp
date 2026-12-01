@@ -20,6 +20,7 @@
 #include "catapult/base64.hpp"
 #include "catapult/cwt.hpp"
 #include "catapult/internal/cbor_owned.hpp"
+#include "catapult/internal/ecdsa.hpp"
 #include "catapult/logging.hpp"
 
 namespace catapult {
@@ -113,7 +114,7 @@ std::vector<uint8_t> hashSha512_256(const std::vector<uint8_t>& data) {
 class SigStructureBuilder {
  protected:
   CborItemPtr createArray(size_t size) {
-    auto array = CborItemPtr(cbor_new_definite_array(size));
+    auto array = checkedCborItem(cbor_new_definite_array(size));
     if (!array) {
       throw InvalidCborError("Failed to create Sig_structure array");
     }
@@ -121,7 +122,7 @@ class SigStructureBuilder {
   }
 
   void addString(CborItemPtr& array, const std::string& value) {
-    auto item = CborItemPtr(cbor_build_stringn(value.data(), value.size()));
+    auto item = checkedCborItem(cbor_build_stringn(value.data(), value.size()));
     if (!item || !cbor_array_push(array.get(), item.get())) {
       throw InvalidCborError("Failed to add string to Sig_structure");
     }
@@ -567,6 +568,48 @@ namespace {
 constexpr size_t kEs256ComponentBytes = 32;
 constexpr size_t kEs256RawSignatureBytes = 2 * kEs256ComponentBytes;
 
+}  // namespace
+
+void internal::ecdsaNormalizeLowS(std::span<uint8_t> raw) {
+  const size_t comp = raw.size() / 2;
+  const int nid = comp == 32   ? NID_X9_62_prime256v1
+                  : comp == 48 ? NID_secp384r1
+                               : 0;
+  if (nid == 0 || raw.size() != 2 * comp) {
+    throw CryptoError("unsupported ECDSA signature size");
+  }
+  struct BnFree {
+    void operator()(BIGNUM* b) const noexcept { BN_free(b); }
+  };
+  // Curve orders are constant; build them once per process (thread-safe
+  // static initialisation) rather than an EC_GROUP per signature.
+  static const auto order_of = [](int curve) {
+    EC_GROUP* g = EC_GROUP_new_by_curve_name(curve);
+    if (!g) throw CryptoError("EC group unavailable");
+    BIGNUM* n = BN_dup(EC_GROUP_get0_order(g));
+    EC_GROUP_free(g);
+    if (!n) throw CryptoError("BIGNUM allocation failed");
+    return std::unique_ptr<BIGNUM, BnFree>(n);
+  };
+  static const auto p256 = order_of(NID_X9_62_prime256v1);
+  static const auto p384 = order_of(NID_secp384r1);
+  const BIGNUM* n = nid == NID_X9_62_prime256v1 ? p256.get() : p384.get();
+  std::unique_ptr<BIGNUM, BnFree> s(
+      BN_bin2bn(raw.data() + comp, static_cast<int>(comp), nullptr));
+  std::unique_ptr<BIGNUM, BnFree> half(BN_dup(n));
+  if (!s || !half || !BN_rshift1(half.get(), half.get())) {
+    throw CryptoError("BIGNUM allocation failed");
+  }
+  if (BN_cmp(s.get(), half.get()) <= 0) return;
+  if (!BN_sub(s.get(), n, s.get()) ||
+      BN_bn2binpad(s.get(), raw.data() + comp, static_cast<int>(comp)) !=
+          static_cast<int>(comp)) {
+    throw CryptoError("ECDSA low-S normalisation failed");
+  }
+}
+
+namespace {
+
 std::vector<uint8_t> es256DerToRaw(std::span<const uint8_t> der) {
   const uint8_t* p = der.data();
   ECDSA_SIG* sig = d2i_ECDSA_SIG(nullptr, &p, static_cast<long>(der.size()));
@@ -668,7 +711,9 @@ std::vector<uint8_t> Es256Algorithm::signImpl(
   }
 
   derSignature.resize(sigLen);
-  return es256DerToRaw(derSignature);
+  auto raw = es256DerToRaw(derSignature);
+  internal::ecdsaNormalizeLowS(raw);
+  return raw;
 }
 
 bool Es256Algorithm::verifyImpl(std::span<const uint8_t> data,

@@ -1,5 +1,7 @@
 #include "catapult/usage_state.hpp"
 
+#include <openssl/sha.h>
+
 #include <sstream>
 
 #include "catapult/replay_store.hpp"
@@ -19,6 +21,24 @@ const char* scopeLabel(StoreScope s) {
 }
 
 }  // namespace
+
+std::string usageStateKey(std::optional<std::string_view> iss,
+                          std::span<const uint8_t> cti) {
+  // Length-prefixed so (iss, cti) pairs cannot collide by shifting bytes.
+  std::string input;
+  input.reserve(9 + (iss ? iss->size() : 0) + cti.size());
+  input.push_back(iss ? '\1' : '\0');
+  const uint64_t len = iss ? iss->size() : 0;
+  for (int i = 0; i < 8; ++i) {
+    input.push_back(static_cast<char>((len >> (56 - 8 * i)) & 0xFF));
+  }
+  if (iss) input.append(iss->data(), iss->size());
+  input.append(reinterpret_cast<const char*>(cti.data()), cti.size());
+  std::string out(SHA256_DIGEST_LENGTH, '\0');
+  SHA256(reinterpret_cast<const unsigned char*>(input.data()), input.size(),
+         reinterpret_cast<unsigned char*>(out.data()));
+  return out;
+}
 
 void requireFleetCapableUsageBackend(const UsageStateHook& hook,
                                      FleetRequirements requirements) {

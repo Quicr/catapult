@@ -560,10 +560,10 @@ bool fitsHalfFloat(float f) noexcept {
 CborItemPtr buildPreferredFloat(double value) {
   const auto f = static_cast<float>(value);
   if (!std::isnan(value) && static_cast<double>(f) == value) {
-    return CborItemPtr(fitsHalfFloat(f) ? cbor_build_float2(f)
-                                        : cbor_build_float4(f));
+    return checkedCborItem(fitsHalfFloat(f) ? cbor_build_float2(f)
+                                            : cbor_build_float4(f));
   }
-  return CborItemPtr(cbor_build_float8(value));
+  return checkedCborItem(cbor_build_float8(value));
 }
 
 CborItemPtr loadStrict(std::span<const uint8_t> data,

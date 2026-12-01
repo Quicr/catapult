@@ -280,6 +280,23 @@ TEST_SUITE("MOQT scope dimensions") {
     CHECK(c.isAuthorized(moqt_actions::SUBSCRIBE, ns.view(), moqtBytes("t")));
   }
 
+  TEST_CASE("REQUEST_UPDATE addresses what the updated request addressed") {
+    MoqtClaims c;
+    c.addScope(std::vector<int>{moqt_actions::REQUEST_UPDATE},
+               MoqtNamespaceMatch::startingWith({"a"}),
+               MoqtBinaryMatch::exact("t"));
+    MoqtTrackNamespace ns{"a", "b"};
+    // Update of a track subscription: track checked.
+    CHECK(c.isAuthorized(moqt_actions::REQUEST_UPDATE, ns.view(), moqtBytes("t")));
+    CHECK_FALSE(
+        c.isAuthorized(moqt_actions::REQUEST_UPDATE, ns.view(), moqtBytes("x")));
+    // Update of a namespace subscription: namespace only (and refused in
+    // strict mode under a track-restricted scope).
+    CHECK(c.isAuthorized(moqt_actions::REQUEST_UPDATE, ns.view(), std::nullopt));
+    CHECK_FALSE(c.isAuthorized(moqt_actions::REQUEST_UPDATE, ns.view(),
+                               std::nullopt, true));
+  }
+
   TEST_CASE("Unknown action codes are kept but authorize nothing") {
     MoqtClaims c;
     c.addScope(std::vector<int>{0, 42});

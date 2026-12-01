@@ -110,7 +110,8 @@ struct PolicyContext {
 
   /**
    * @brief Track Name being addressed, byte-exact. Required for
-   *        track-scoped actions.
+   *        track-scoped actions. For REQUEST_UPDATE, set it only when the
+   *        request being updated addressed a track.
    */
   std::optional<MoqtBytes> moqt_track;
 

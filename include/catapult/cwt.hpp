@@ -210,9 +210,20 @@ class Cwt {
                          const class KeyResolver& resolver);
 
   /**
+   * @brief Which configured signers a multi-signed CWT must carry.
+   */
+  enum class MultiSignaturePolicy {
+    RequireAll,  ///< every configured algorithm has a verified signature
+    RequireAny,  ///< at least one; every signature present must verify
+  };
+
+  /**
    * @brief Validate a multi-signed CWT with per-signature algorithms
    * @param cwtBytes Raw CBOR-encoded CWT bytes
-   * @param algorithms Map of algorithm ID to cryptographic algorithm
+   * @param algorithms Map of algorithm ID to verifier. Each verifier's
+   *        `algorithmId()` must equal its key.
+   * @param policy By default every configured signer must have signed;
+   *        a token signed by a subset is rejected.
    * @return Decoded and verified CWT instance
    * @throws CryptoError if validation fails
    */
@@ -220,7 +231,8 @@ class Cwt {
       std::span<const uint8_t> cwtBytes,
       const std::map<
           int64_t, std::reference_wrapper<const class CryptographicAlgorithm>>&
-          algorithms);
+          algorithms,
+      MultiSignaturePolicy policy = MultiSignaturePolicy::RequireAll);
 
   // Base64url convenience helpers
 
@@ -273,7 +285,8 @@ class Cwt {
       const std::string& encodedCwt,
       const std::map<
           int64_t, std::reference_wrapper<const class CryptographicAlgorithm>>&
-          algorithms);
+          algorithms,
+      MultiSignaturePolicy policy = MultiSignaturePolicy::RequireAll);
 
   /**
    * @brief Create COSE header for the CWT

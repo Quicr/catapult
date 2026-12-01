@@ -17,6 +17,7 @@
 #include "catapult/error.hpp"
 #include "catapult/internal/cbor_owned.hpp"
 #include "catapult/internal/cbor_writer.hpp"
+#include "catapult/internal/ecdsa.hpp"
 #include "catapult/internal/strict_cbor.hpp"
 
 namespace catapult {
@@ -87,6 +88,38 @@ size_t coordinateSize(int64_t crv) {
     default:
       return 0;
   }
+}
+
+// RFC 8032 public keys: reject non-canonical encodings (y >= p) and the
+// eight small-order points. A token bound to a small-order key would accept
+// signatures forged without any private key. Compared with the sign bit
+// cleared, the five y values below cover all eight torsion points.
+bool ed25519KeyIsSafe(const std::vector<uint8_t>& x) {
+  if (x.size() != 32) return false;
+  uint8_t y[32];
+  std::copy(x.begin(), x.end(), y);
+  y[31] &= 0x7f;
+  // p = 2^255 - 19, little-endian: ed ff .. ff 7f. y >= p is non-canonical.
+  bool ge_p = y[31] == 0x7f;
+  for (int i = 30; ge_p && i >= 1; --i) ge_p = y[i] == 0xff;
+  if (ge_p && y[0] >= 0xed) return false;
+  static constexpr uint8_t kSmallOrder[5][32] = {
+      {0x01},  // identity
+      {0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+       0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+       0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f},  // order 2
+      {0x00},                                                        // order 4
+      {0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4,
+       0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6,
+       0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05},  // order 8
+      {0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b,
+       0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39,
+       0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a},  // order 8
+  };
+  for (const auto& bad_y : kSmallOrder) {
+    if (std::equal(std::begin(y), std::end(y), std::begin(bad_y))) return false;
+  }
+  return true;
 }
 
 Sha256Digest sha256(std::span<const uint8_t> data) {
@@ -454,6 +487,9 @@ CosePublicKey CosePublicKey::fromItem(const cbor_item_t* item) {
     if (!ec2_ok && !okp_ok) bad("unsupported curve");
     const size_t w = coordinateSize(*key.crv);
     if (!have_x || key.x.size() != w) bad("x has the wrong length");
+    if (key.kty == cose_kty::OKP && !ed25519KeyIsSafe(key.x)) {
+      bad("Ed25519 key is a small-order point or not canonical");
+    }
     if (key.kty == cose_kty::EC2 && (!have_y || key.y.size() != w)) {
       bad("y has the wrong length");
     }
@@ -695,7 +731,9 @@ std::vector<uint8_t> CoseSigningKey::sign(std::span<const uint8_t> data) const {
   }
   sig.resize(len);
   if (alg_ == ALG_ES256 || alg_ == ALG_ES384) {
-    return derToRawEcdsa(sig, ecdsaComponentBytes(alg_));
+    auto raw = derToRawEcdsa(sig, ecdsaComponentBytes(alg_));
+    internal::ecdsaNormalizeLowS(raw);
+    return raw;
   }
   return sig;
 }

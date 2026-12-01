@@ -1,5 +1,7 @@
 #include "catapult/token.hpp"
 
+#include <openssl/rand.h>
+
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -26,7 +28,12 @@ namespace catapult {
 // `exp` and `nbf`. Default tolerance is zero; callers who need a non-zero
 // tolerance must set it explicitly via withClockSkewTolerance() and must
 // document the operational reason.
-CatTokenValidator::CatTokenValidator() : clockSkewTolerance_(0) {}
+namespace {
+const std::string& processRelayInstanceId();
+}  // namespace
+
+CatTokenValidator::CatTokenValidator()
+    : clockSkewTolerance_(0), relay_instance_id_(processRelayInstanceId()) {}
 
 CatTokenValidator& CatTokenValidator::withExpectedIssuers(
     const std::vector<std::string>& issuers) {
@@ -119,6 +126,19 @@ CatTokenValidator CatTokenValidator::forMoqtRelay(MoqtRelayProfile profile) {
     throw InvalidClaimValueError(
         "forMoqtRelay requires expected issuers and audiences");
   }
+  if (profile.deployment == MoqtRelayProfile::Deployment::Fleet) {
+    if (!profile.dpop) {
+      throw InsufficientBackendCapabilitiesError(
+          "forMoqtRelay: a fleet deployment needs a DpopProofValidator built "
+          "on a shared replay store (or Deployment::SingleRelay)");
+    }
+    requireFleetCapableReplayBackend(profile.dpop->replayStore(),
+                                     profile.fleet_requirements);
+    if (profile.usage) {
+      requireFleetCapableUsageBackend(*profile.usage,
+                                      profile.fleet_requirements);
+    }
+  }
   CatTokenValidator v;
   v.withExpectedIssuers(profile.issuers)
       .withExpectedAudiences(profile.audiences)
@@ -131,8 +151,49 @@ CatTokenValidator CatTokenValidator::forMoqtRelay(MoqtRelayProfile profile) {
   if (profile.min_revalidation) {
     v.withMoqtRevalidation(*profile.min_revalidation);
   }
+  if (profile.relay_instance_id) {
+    v.withRelayInstanceId(std::move(*profile.relay_instance_id));
+  }
+  v.withRequestTimeTolerance(profile.request_time_tolerance);
   v.moqt_action_required_ = true;
   return v;
+}
+
+namespace {
+// Random per process: unique across a fleet and across restarts, and shared
+// by every validator in the process so per-worker validators agree on which
+// connection owns a binding.
+const std::string& processRelayInstanceId() {
+  static const std::string id = [] {
+    unsigned char b[12];
+    if (RAND_bytes(b, sizeof(b)) != 1) throw CryptoError("RAND_bytes failed");
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string s;
+    for (unsigned char c : b) {
+      s.push_back(hex[c >> 4]);
+      s.push_back(hex[c & 0xF]);
+    }
+    return s;
+  }();
+  return id;
+}
+}  // namespace
+
+CatTokenValidator& CatTokenValidator::withRequestTimeTolerance(
+    std::chrono::seconds tolerance) {
+  if (tolerance.count() < 0) {
+    throw InvalidClaimValueError("request time tolerance must be >= 0");
+  }
+  request_time_tolerance_ = tolerance;
+  return *this;
+}
+
+CatTokenValidator& CatTokenValidator::withRelayInstanceId(std::string id) {
+  if (id.empty() || id.size() > 64) {
+    throw InvalidClaimValueError("relay instance id must be 1..64 bytes");
+  }
+  relay_instance_id_ = std::move(id);
+  return *this;
 }
 
 CatTokenValidator& CatTokenValidator::withStrictNamespaceActions(bool strict) {
@@ -218,7 +279,8 @@ bool audienceMatches(const std::vector<std::string>& aud,
 MoqtRequest requestFrom(const PolicyContext& ctx) {
   MoqtRequest r;
   r.action = *ctx.moqt_action;
-  const auto target = moqt_actions::target_of(r.action);
+  const auto target =
+      moqt_actions::target_of(r.action, ctx.moqt_track.has_value());
   if (target != moqt_actions::Target::Session) {
     r.track_namespace = ctx.moqt_namespace;
   }
@@ -238,7 +300,8 @@ void requireMoqtTuple(const PolicyContext& ctx, const char* why) {
   if (!moqt_actions::is_valid_action(*ctx.moqt_action)) {
     throw InvalidClaimValueError("policy context: unknown MOQT action");
   }
-  const auto target = moqt_actions::target_of(*ctx.moqt_action);
+  const auto target =
+      moqt_actions::target_of(*ctx.moqt_action, ctx.moqt_track.has_value());
   if (target != moqt_actions::Target::Session && !ctx.moqt_namespace) {
     throw MissingRequiredClaimError(
         std::string("policy context: moqt_namespace (") + why + ")");
@@ -354,6 +417,13 @@ void CatTokenValidator::validateImpl(const CatToken& token,
   if (moqt_action_required_ && !context.moqt_action) {
     throw MissingRequiredClaimError("policy context: moqt_action");
   }
+  if (request_time_tolerance_ && context.request_time) {
+    const auto drift = *context.request_time - std::chrono::system_clock::now();
+    if (std::chrono::abs(drift) > *request_time_tolerance_) {
+      throw InvalidClaimValueError(
+          "policy context: request_time is too far from the system clock");
+    }
+  }
 
   using namespace claim_validation;
   validate_claims<IssuerClaim, AudienceClaim, ExpirationClaim, NotBeforeClaim,
@@ -390,6 +460,9 @@ void CatTokenValidator::validateImpl(const CatToken& token,
     }
   }
 
+  if (token.dpop.catdpop && !token.dpop.cnf) {
+    throw InvalidClaimValueError("'catdpop' requires a 'cnf' claim");
+  }
   validateGeographicRestrictions(token);
   validateMoqtRevalidation(token);
 
@@ -432,10 +505,8 @@ void CatTokenValidator::validateImpl(const CatToken& token,
     if (token.cat.catreplay && *token.cat.catreplay != CatReplayMode::None &&
         token.core.cti) {
       if (usage_state_ == nullptr) throw ReplayAttackError();
-      const std::string_view cti(
-          reinterpret_cast<const char*>(token.core.cti->data()),
-          token.core.cti->size());
-      if (usage_state_->isRevoked(cti, now_tp)) throw ReplayAttackError();
+      const auto key = usageStateKey(token.core.iss, *token.core.cti);
+      if (usage_state_->isRevoked(key, now_tp)) throw ReplayAttackError();
     }
     return;
   }
@@ -629,9 +700,8 @@ void CatTokenValidator::commitUsage(
     // enforcement and silently receive none.
     throw ReplayAttackError();
   }
-  const std::string_view cti(
-      reinterpret_cast<const char*>(token.core.cti->data()),
-      token.core.cti->size());
+  // Scoped by issuer: one issuer's tokens cannot touch another's `cti`.
+  const std::string cti = usageStateKey(token.core.iss, *token.core.cti);
   std::optional<std::chrono::system_clock::time_point> retain_until;
   if (token.core.exp) {
     // The token is accepted while now < exp + leeway; keep the state one
@@ -651,8 +721,15 @@ void CatTokenValidator::commitUsage(
       throw MissingRequiredClaimError(
           "policy context: connection_id (required when 'catreplay' is 1)");
     }
-    result = usage_state_->admitConnection(cti, *ctx.connection_id, now,
-                                           *retain_until);
+    if (ctx.connection_id->size() > kMaxConnectionIdBytes) {
+      throw InvalidClaimValueError("policy context: connection_id too long");
+    }
+    // Relay-local connection ids collide across relays sharing a store;
+    // prefixing the relay instance makes the binding fleet-unique.
+    std::string binding = relay_instance_id_;
+    binding.push_back('/');
+    binding.append(*ctx.connection_id);
+    result = usage_state_->admitConnection(cti, binding, now, *retain_until);
   } else {
     result = usage_state_->admit(cti, mode, now, retain_until);
   }

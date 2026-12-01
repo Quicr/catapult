@@ -119,7 +119,9 @@ bool ipMatches(const std::vector<IpAllowlistEntry>& entries,
 // IpAllowlistPolicy
 // --------------------------------------------------------------------------
 
-IpAllowlistPolicy::IpAllowlistPolicy(const std::vector<std::string>& entries) {
+IpAllowlistPolicy::IpAllowlistPolicy(const std::vector<std::string>& entries,
+                                     AuthorizationPolicyHook* next)
+    : next_(next) {
   entries_.reserve(entries.size());
   for (const auto& e : entries) {
     IpAllowlistEntry parsed;
@@ -144,30 +146,30 @@ bool IpAllowlistPolicy::matches(const PolicyContext& ctx) const noexcept {
   return ok;
 }
 
-bool IpAllowlistPolicy::acceptProofOfPossession(const CatProofOfPossession&,
+bool IpAllowlistPolicy::acceptProofOfPossession(const CatProofOfPossession& p,
                                                 const PolicyContext& ctx) {
-  return matches(ctx);
+  return matches(ctx) && next_ && next_->acceptProofOfPossession(p, ctx);
 }
 
-bool IpAllowlistPolicy::acceptRequestDirective(std::string_view,
-                                               const CatRequestDirective&,
+bool IpAllowlistPolicy::acceptRequestDirective(std::string_view name,
+                                               const CatRequestDirective& d,
                                                const PolicyContext& ctx) {
-  return matches(ctx);
+  return matches(ctx) && next_ && next_->acceptRequestDirective(name, d, ctx);
 }
 
-bool IpAllowlistPolicy::acceptGeoIso3166(const std::vector<std::string>&,
+bool IpAllowlistPolicy::acceptGeoIso3166(const std::vector<std::string>& c,
                                          const PolicyContext& ctx) {
-  return matches(ctx);
+  return matches(ctx) && next_ && next_->acceptGeoIso3166(c, ctx);
 }
 
-bool IpAllowlistPolicy::acceptGeohash(const GeohashClaimValue&,
+bool IpAllowlistPolicy::acceptGeohash(const GeohashClaimValue& g,
                                       const PolicyContext& ctx) {
-  return matches(ctx);
+  return matches(ctx) && next_ && next_->acceptGeohash(g, ctx);
 }
 
-bool IpAllowlistPolicy::acceptGeoAltitude(const GeoAltitude&,
+bool IpAllowlistPolicy::acceptGeoAltitude(const GeoAltitude& a,
                                           const PolicyContext& ctx) {
-  return matches(ctx);
+  return matches(ctx) && next_ && next_->acceptGeoAltitude(a, ctx);
 }
 
 }  // namespace catapult

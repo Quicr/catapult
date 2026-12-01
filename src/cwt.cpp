@@ -17,6 +17,7 @@
 #include "catapult/internal/strict_cbor.hpp"
 #include "catapult/key_resolver.hpp"
 #include "catapult/logging.hpp"
+#include "catapult/metrics.hpp"
 
 namespace catapult {
 
@@ -518,16 +519,17 @@ class CborMapBuilder {
 
   void addClaimImpl(int64_t claim_id, const std::string& value) {
     auto key = cbor_build_uint64_owned(claim_id);
-    auto val = CborItemPtr(cbor_build_stringn(value.data(), value.size()));
+    auto val = checkedCborItem(cbor_build_stringn(value.data(), value.size()));
     addPair(std::move(key), std::move(val));
   }
 
   void addClaimImpl(int64_t claim_id, const std::vector<std::string>& values) {
     auto key = cbor_build_uint64_owned(claim_id);
-    auto array = CborItemPtr(cbor_new_definite_array(values.size()));
+    auto array = checkedCborItem(cbor_new_definite_array(values.size()));
 
     for (const auto& val : values) {
-      auto str_item = CborItemPtr(cbor_build_stringn(val.data(), val.size()));
+      auto str_item =
+          checkedCborItem(cbor_build_stringn(val.data(), val.size()));
       if (!cbor_array_push(array.get(), str_item.get())) {
         throw InvalidCborError("Failed to add string to array");
       }
@@ -566,7 +568,7 @@ class CborMapBuilder {
 
   void addClaimImpl(int64_t claim_id, bool value) {
     auto key = cbor_build_uint64_owned(claim_id);
-    auto val = CborItemPtr(cbor_build_bool(value));
+    auto val = checkedCborItem(cbor_build_bool(value));
     addPair(std::move(key), std::move(val));
   }
 
@@ -599,13 +601,13 @@ class CborMapBuilder {
     auto key = cbor_build_uint64_owned(claim_id);
     const size_t len = alt.deviation.has_value() ? 2 : 1;
     auto arr = cbor_new_definite_array_owned(len);
-    auto alt_val = cbor_build_uint64_owned(
-        static_cast<uint64_t>(alt.altitude < 0 ? -alt.altitude : alt.altitude));
-    // Negative altitudes encode as negints per RFC 8949; use the alg helper.
-    if (alt.altitude < 0) {
-      alt_val = cbor_build_negint64_owned(
-          static_cast<uint64_t>(-(static_cast<int64_t>(alt.altitude) + 1)));
-    }
+    // Negative altitudes encode as negints (RFC 8949): -1 - value, computed
+    // in int64 so INT32_MIN cannot overflow.
+    const int64_t altitude = alt.altitude;
+    auto alt_val =
+        altitude >= 0
+            ? cbor_build_uint64_owned(static_cast<uint64_t>(altitude))
+            : cbor_build_negint64_owned(static_cast<uint64_t>(-(altitude + 1)));
     if (!cbor_array_push(arr.get(), alt_val.get())) {
       throw InvalidCborError("Failed to push catgeoalt altitude");
     }
@@ -625,7 +627,7 @@ class CborMapBuilder {
   void addClaimImpl(int64_t claim_id, const GeohashClaimValue& gh) {
     auto key = cbor_build_uint64_owned(claim_id);
     if (gh.isString()) {
-      auto val = CborItemPtr(
+      auto val = checkedCborItem(
           cbor_build_stringn(gh.asString().data(), gh.asString().size()));
       addPair(std::move(key), std::move(val));
       return;
@@ -633,7 +635,7 @@ class CborMapBuilder {
     const auto& arr_val = gh.asArray();
     auto arr = cbor_new_definite_array_owned(arr_val.size());
     for (const auto& s : arr_val) {
-      auto item = CborItemPtr(cbor_build_stringn(s.data(), s.size()));
+      auto item = checkedCborItem(cbor_build_stringn(s.data(), s.size()));
       if (!cbor_array_push(arr.get(), item.get())) {
         throw InvalidCborError("Failed to push geohash entry");
       }
@@ -717,7 +719,7 @@ class CborMapBuilder {
               throw InvalidCborError("Failed to build catnip prefix");
             }
           }
-          item = CborItemPtr(cbor_new_tag(e.tag));
+          item = checkedCborItem(cbor_new_tag(e.tag));
           if (!item) throw InvalidCborError("Failed to build catnip tag");
           cbor_tag_set_item(item.get(), inner.get());
           break;
@@ -748,7 +750,7 @@ class CborMapBuilder {
         val =
             cbor_build_bytestring_owned(match.value.data(), match.value.size());
       } else {
-        val = CborItemPtr(cbor_build_stringn(
+        val = checkedCborItem(cbor_build_stringn(
             reinterpret_cast<const char*>(match.value.data()),
             match.value.size()));
       }
@@ -778,7 +780,8 @@ class CborMapBuilder {
     auto arr = cbor_new_definite_array_owned(cath.entries.size());
     for (const auto& e : cath.entries) {
       auto pair = cbor_new_definite_array_owned(2);
-      auto name = CborItemPtr(cbor_build_stringn(e.name.data(), e.name.size()));
+      auto name =
+          checkedCborItem(cbor_build_stringn(e.name.data(), e.name.size()));
       if (!cbor_array_push(pair.get(), name.get())) {
         throw InvalidCborError("Failed to push cath header name");
       }
@@ -875,7 +878,7 @@ class CborMapBuilder {
   void addClaimImpl(int64_t claim_id, const CatIfData& v) {
     auto key = cbor_build_uint64_owned(claim_id);
     if (v.isString()) {
-      auto val = CborItemPtr(
+      auto val = checkedCborItem(
           cbor_build_stringn(v.asString().data(), v.asString().size()));
       addPair(std::move(key), std::move(val));
       return;
@@ -883,7 +886,7 @@ class CborMapBuilder {
     const auto& arr_val = v.asArray();
     auto arr = cbor_new_definite_array_owned(arr_val.size());
     for (const auto& s : arr_val) {
-      auto item = CborItemPtr(cbor_build_stringn(s.data(), s.size()));
+      auto item = checkedCborItem(cbor_build_stringn(s.data(), s.size()));
       if (!cbor_array_push(arr.get(), item.get())) {
         throw InvalidCborError("Failed to push catifdata entry");
       }
@@ -913,6 +916,7 @@ class CborMapBuilder {
   }
 
   void addPairToMap(cbor_item_t* map, CborItemPtr key, CborItemPtr value) {
+    if (!map || !key || !value) throw std::bad_alloc();
     struct cbor_pair pair = {key.get(), value.get()};
     if (!cbor_map_add(map, pair)) {
       throw InvalidCborError("Failed to add pair to CBOR map");
@@ -1168,8 +1172,8 @@ Cwt& Cwt::addSignature(const CryptographicAlgorithm& algorithm,
     std::vector<uint8_t> sigHeader = signatureHeader;
     if (sigHeader.empty()) {
       // Create minimal signature header with just algorithm
-      auto headerMap = CborItemPtr(cbor_new_definite_map(1));
-      auto alg_key = CborItemPtr(cbor_build_uint8(1));
+      auto headerMap = checkedCborItem(cbor_new_definite_map(1));
+      auto alg_key = checkedCborItem(cbor_build_uint8(1));
       auto alg_val = buildAlgCborValue(algorithm.algorithmId());
 
       struct cbor_pair alg_pair = {alg_key.get(), alg_val.get()};
@@ -2087,10 +2091,15 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
                 }
                 break;
               default:
-                // Ignore unknown labels — they carry no authorization
-                // value in the current draft; retain forward-compat room.
-                break;
+                // An unknown setting could tighten proof validation in a
+                // way this library would not honour; refuse it.
+                throw InvalidClaimValueError(
+                    "'catdpop' carries an unsupported setting");
             }
+          }
+          if (!settings.window_seconds) {
+            throw InvalidClaimValueError(
+                "'catdpop' requires a window (label 0)");
           }
           token.dpop.catdpop = std::move(settings);
         }
@@ -2163,6 +2172,11 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
     }
   }
 
+  // `catdpop` only parameterises proofs for a `cnf`-bound token; without
+  // `cnf` it binds nothing, which is an issuer error.
+  if (token.dpop.catdpop && !token.dpop.cnf) {
+    throw InvalidClaimValueError("'catdpop' requires a 'cnf' claim");
+  }
   return token;
 }
 
@@ -2175,10 +2189,10 @@ std::vector<uint8_t> Cwt::createCoseHeader() const {
     if (header.kid.has_value()) header_fields++;
     if (header.typ.has_value()) header_fields++;
 
-    auto headerMap = CborItemPtr(cbor_new_definite_map(header_fields));
+    auto headerMap = checkedCborItem(cbor_new_definite_map(header_fields));
 
     // Add algorithm (label 1, required)
-    auto alg_key = CborItemPtr(cbor_build_uint8(1));
+    auto alg_key = checkedCborItem(cbor_build_uint8(1));
     auto alg_val = buildAlgCborValue(header.alg);
 
     struct cbor_pair alg_pair = {alg_key.get(), alg_val.get()};
@@ -2188,8 +2202,8 @@ std::vector<uint8_t> Cwt::createCoseHeader() const {
 
     // Add key ID if present (label 4)
     if (header.kid.has_value()) {
-      auto kid_key = CborItemPtr(cbor_build_uint8(4));
-      auto kid_val = CborItemPtr(
+      auto kid_key = checkedCborItem(cbor_build_uint8(4));
+      auto kid_val = checkedCborItem(
           cbor_build_stringn(header.kid->data(), header.kid->size()));
 
       struct cbor_pair kid_pair = {kid_key.get(), kid_val.get()};
@@ -2200,8 +2214,8 @@ std::vector<uint8_t> Cwt::createCoseHeader() const {
 
     // Add content type if present (label 16)
     if (header.typ.has_value()) {
-      auto typ_key = CborItemPtr(cbor_build_uint8(16));
-      auto typ_val = CborItemPtr(
+      auto typ_key = checkedCborItem(cbor_build_uint8(16));
+      auto typ_val = checkedCborItem(
           cbor_build_stringn(header.typ->data(), header.typ->size()));
 
       struct cbor_pair typ_pair = {typ_key.get(), typ_val.get()};
@@ -2301,10 +2315,10 @@ std::vector<uint8_t> Cwt::createCwt(
     if (mode == CwtMode::MultiSigned) {
       // For COSE_Sign: [protected_header, unprotected_header, payload,
       // signatures_array]
-      coseStructure = CborItemPtr(cbor_new_definite_array(4));
+      coseStructure = checkedCborItem(cbor_new_definite_array(4));
 
       // Add protected header (encoded as bstr)
-      auto protectedHeader = CborItemPtr(
+      auto protectedHeader = checkedCborItem(
           cbor_build_bytestring(coseHeader.data(), coseHeader.size()));
       if (!cbor_array_push(coseStructure.get(), protectedHeader.get())) {
         throw InvalidCborError(
@@ -2312,14 +2326,14 @@ std::vector<uint8_t> Cwt::createCwt(
       }
 
       // Add empty unprotected header (map)
-      auto unprotectedHeader = CborItemPtr(cbor_new_definite_map(0));
+      auto unprotectedHeader = checkedCborItem(cbor_new_definite_map(0));
       if (!cbor_array_push(coseStructure.get(), unprotectedHeader.get())) {
         throw InvalidCborError(
             "Failed to add unprotected header to COSE_Sign structure");
       }
 
       // Add payload (encoded as bstr)
-      auto payloadBstr = CborItemPtr(
+      auto payloadBstr = checkedCborItem(
           cbor_build_bytestring(payloadBytes.data(), payloadBytes.size()));
       if (!cbor_array_push(coseStructure.get(), payloadBstr.get())) {
         throw InvalidCborError("Failed to add payload to COSE_Sign structure");
@@ -2327,26 +2341,26 @@ std::vector<uint8_t> Cwt::createCwt(
 
       // Add signatures array
       auto signaturesArray =
-          CborItemPtr(cbor_new_definite_array(signatures.size()));
+          checkedCborItem(cbor_new_definite_array(signatures.size()));
       for (const auto& sig : signatures) {
         // Each signature is: [protected_header, unprotected_header, signature]
-        auto sigStructure = CborItemPtr(cbor_new_definite_array(3));
+        auto sigStructure = checkedCborItem(cbor_new_definite_array(3));
 
         // Add signature protected header
-        auto sigProtectedHeader = CborItemPtr(cbor_build_bytestring(
+        auto sigProtectedHeader = checkedCborItem(cbor_build_bytestring(
             sig.protectedHeader.data(), sig.protectedHeader.size()));
         if (!cbor_array_push(sigStructure.get(), sigProtectedHeader.get())) {
           throw InvalidCborError("Failed to add signature protected header");
         }
 
         // Add empty signature unprotected header
-        auto sigUnprotectedHeader = CborItemPtr(cbor_new_definite_map(0));
+        auto sigUnprotectedHeader = checkedCborItem(cbor_new_definite_map(0));
         if (!cbor_array_push(sigStructure.get(), sigUnprotectedHeader.get())) {
           throw InvalidCborError("Failed to add signature unprotected header");
         }
 
         // Add signature bytes
-        auto sigBytes = CborItemPtr(
+        auto sigBytes = checkedCborItem(
             cbor_build_bytestring(sig.signature.data(), sig.signature.size()));
         if (!cbor_array_push(sigStructure.get(), sigBytes.get())) {
           throw InvalidCborError("Failed to add signature bytes");
@@ -2365,10 +2379,10 @@ std::vector<uint8_t> Cwt::createCwt(
       }
     } else if (mode == CwtMode::Encrypted) {
       // For COSE_Encrypt0: [protected_header, unprotected_header, ciphertext]
-      coseStructure = CborItemPtr(cbor_new_definite_array(3));
+      coseStructure = checkedCborItem(cbor_new_definite_array(3));
 
       // Add protected header (encoded as bstr)
-      auto protectedHeader = CborItemPtr(
+      auto protectedHeader = checkedCborItem(
           cbor_build_bytestring(coseHeader.data(), coseHeader.size()));
       if (!cbor_array_push(coseStructure.get(), protectedHeader.get())) {
         throw InvalidCborError(
@@ -2376,10 +2390,10 @@ std::vector<uint8_t> Cwt::createCwt(
       }
 
       // Add unprotected header with IV (map)
-      auto unprotectedHeader = CborItemPtr(cbor_new_definite_map(1));
+      auto unprotectedHeader = checkedCborItem(cbor_new_definite_map(1));
       auto ivKey =
-          CborItemPtr(cbor_build_uint8(5));  // COSE header label for IV
-      auto ivVal = CborItemPtr(cbor_build_bytestring(iv.data(), iv.size()));
+          checkedCborItem(cbor_build_uint8(5));  // COSE header label for IV
+      auto ivVal = checkedCborItem(cbor_build_bytestring(iv.data(), iv.size()));
       struct cbor_pair iv_pair = {ivKey.get(), ivVal.get()};
       if (!cbor_map_add(unprotectedHeader.get(), iv_pair)) {
         throw InvalidCborError("Failed to add IV to unprotected header");
@@ -2391,7 +2405,7 @@ std::vector<uint8_t> Cwt::createCwt(
       }
 
       // Add encrypted payload (encoded as bstr)
-      auto ciphertextBstr = CborItemPtr(cbor_build_bytestring(
+      auto ciphertextBstr = checkedCborItem(cbor_build_bytestring(
           encryptedPayload.data(), encryptedPayload.size()));
       if (!cbor_array_push(coseStructure.get(), ciphertextBstr.get())) {
         throw InvalidCborError(
@@ -2400,10 +2414,10 @@ std::vector<uint8_t> Cwt::createCwt(
     } else {
       // For COSE_Sign1/COSE_Mac0: [protected_header, unprotected_header,
       // payload, signature]
-      coseStructure = CborItemPtr(cbor_new_definite_array(4));
+      coseStructure = checkedCborItem(cbor_new_definite_array(4));
 
       // Add protected header (encoded as bstr)
-      auto protectedHeader = CborItemPtr(
+      auto protectedHeader = checkedCborItem(
           cbor_build_bytestring(coseHeader.data(), coseHeader.size()));
       if (!cbor_array_push(coseStructure.get(), protectedHeader.get())) {
         throw InvalidCborError(
@@ -2411,21 +2425,21 @@ std::vector<uint8_t> Cwt::createCwt(
       }
 
       // Add empty unprotected header (map)
-      auto unprotectedHeader = CborItemPtr(cbor_new_definite_map(0));
+      auto unprotectedHeader = checkedCborItem(cbor_new_definite_map(0));
       if (!cbor_array_push(coseStructure.get(), unprotectedHeader.get())) {
         throw InvalidCborError(
             "Failed to add unprotected header to COSE structure");
       }
 
       // Add payload (encoded as bstr)
-      auto payloadBstr = CborItemPtr(
+      auto payloadBstr = checkedCborItem(
           cbor_build_bytestring(payloadBytes.data(), payloadBytes.size()));
       if (!cbor_array_push(coseStructure.get(), payloadBstr.get())) {
         throw InvalidCborError("Failed to add payload to COSE structure");
       }
 
       // Add signature (encoded as bstr)
-      auto signatureBstr = CborItemPtr(
+      auto signatureBstr = checkedCborItem(
           cbor_build_bytestring(signatureBytes.data(), signatureBytes.size()));
       if (!cbor_array_push(coseStructure.get(), signatureBstr.get())) {
         throw InvalidCborError("Failed to add signature to COSE structure");
@@ -2705,8 +2719,9 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
         bool isValid = algorithm.verify(verifyInput, signatureBytes);
 
         if (!isValid) {
-          throw CryptoError(isMac ? "COSE_Mac0 tag verification failed"
-                                  : "COSE_Sign1 signature verification failed");
+          throw SignatureVerificationError(
+              isMac ? "COSE_Mac0 tag verification failed"
+                    : "COSE_Sign1 signature verification failed");
         }
       } else {
         throw InvalidTokenFormatError();
@@ -2780,7 +2795,18 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
     CAT_LOG_DEBUG("CWT validation successful");
     return validatedCwt;
 
+  } catch (const SignatureVerificationError& e) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectSignature);
+    CAT_LOG_WARN("CWT signature verification failed: {}", e.what());
+    throw;
+  } catch (const CatError& e) {
+    // Typed errors keep their class so callers can tell a forged token
+    // from a malformed one.
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
+    CAT_LOG_DEBUG("CWT validation failed: {}", e.what());
+    throw;
   } catch (const std::exception& e) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
     CAT_LOG_ERROR("CWT validation failed: {}", e.what());
     throw CryptoError(std::string("CWT validation failed: ") + e.what());
   }
@@ -2860,7 +2886,8 @@ Cwt Cwt::validateMultiSignedCwt(
     std::span<const uint8_t> cwtBytes,
     const std::map<int64_t,
                    std::reference_wrapper<const CryptographicAlgorithm>>&
-        algorithms) {
+        algorithms,
+    MultiSignaturePolicy policy) {
   try {
     CAT_LOG_DEBUG("Validating multi-signed CWT token of {} bytes",
                   cwtBytes.size());
@@ -3024,18 +3051,40 @@ Cwt Cwt::validateMultiSignedCwt(
                           std::to_string(sigAlgId));
       }
 
+      // A verifier registered under the wrong id would verify a signature
+      // with a different algorithm than its header declares.
+      if (algIt->second.get().algorithmId() != sigAlgId) {
+        throw CryptoError("Configured verifier does not match signature " +
+                          std::to_string(i) + " algorithm");
+      }
+
       auto signingInput = createCoseSignInput(
           protectedHeaderBytes, sigProtectedHeader, {}, payloadBytes);
       bool isValid = algIt->second.get().verify(signingInput, signatureBytes);
 
       if (!isValid) {
-        throw CryptoError(
+        throw SignatureVerificationError(
             "Multi-signed CWT signature verification failed for signature " +
             std::to_string(i));
       }
 
       validatedSignatures.emplace_back(sigProtectedHeader, signatureBytes,
                                        sigAlgId);
+    }
+
+    if (policy == MultiSignaturePolicy::RequireAll) {
+      for (const auto& [alg, verifier] : algorithms) {
+        (void)verifier;
+        const bool signed_by = std::any_of(
+            validatedSignatures.begin(), validatedSignatures.end(),
+            [alg](const CoseSignature& sig) { return sig.algorithmId == alg; });
+        if (!signed_by) {
+          throw CryptoError(
+              "Multi-signed CWT lacks a required signature for "
+              "algorithm " +
+              std::to_string(alg));
+        }
+      }
     }
 
     coseItem.reset();
@@ -3053,7 +3102,17 @@ Cwt Cwt::validateMultiSignedCwt(
                   validatedCwt.signatures.size());
     return validatedCwt;
 
+  } catch (const SignatureVerificationError& e) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectSignature);
+    CAT_LOG_WARN("Multi-signed CWT signature verification failed: {}",
+                 e.what());
+    throw;
+  } catch (const CatError& e) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
+    CAT_LOG_DEBUG("Multi-signed CWT validation failed: {}", e.what());
+    throw;
   } catch (const std::exception& e) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
     CAT_LOG_ERROR("Multi-signed CWT validation failed: {}", e.what());
     throw CryptoError(std::string("Multi-signed CWT validation failed: ") +
                       e.what());
@@ -3064,7 +3123,8 @@ Cwt Cwt::validateMultiSignedCwtBase64(
     const std::string& encodedCwt,
     const std::map<int64_t,
                    std::reference_wrapper<const CryptographicAlgorithm>>&
-        algorithms) {
+        algorithms,
+    MultiSignaturePolicy policy) {
   // Mirror validateCwtBase64: cap encoded and decoded sizes before any
   // CBOR allocation on attacker-controlled input.
   if (encodedCwt.size() > internal::kMaxEncodedTokenBytes) {
@@ -3081,7 +3141,7 @@ Cwt Cwt::validateMultiSignedCwtBase64(
         cwtBytes.size(), internal::kMaxDecodedCborBytes);
     throw InvalidTokenFormatError();
   }
-  return validateMultiSignedCwt(cwtBytes, algorithms);
+  return validateMultiSignedCwt(cwtBytes, algorithms, policy);
 }
 
 }  // namespace catapult

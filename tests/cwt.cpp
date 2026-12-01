@@ -286,6 +286,9 @@ TEST_CASE("CatdpopFailsClosedOnMalformedSubfields") {
     dpop.window_seconds = 60;
     dpop.honor_jti = true;
     token.dpop.catdpop = dpop;
+    CatConfirmation cnf;
+    cnf.ckt = std::vector<uint8_t>(32, 0x11);
+    token.dpop.cnf = cnf;
     Cwt cwt(ALG_HMAC256_256, token);
     auto encoded = cwt.encodePayload();
     auto decoded = Cwt::decodePayload(encoded);
@@ -318,10 +321,25 @@ TEST_CASE("CatdpopFailsClosedOnMalformedSubfields") {
     CHECK_THROWS_AS(Cwt::decodePayload(text), InvalidClaimValueError);
   }
   {
-    // { 321: { 1: 1 } } is the draft's encoding of "detect replays".
-    std::vector<uint8_t> payload = {0xa1, 0x19, 0x01, 0x41, 0xa1, 0x01, 0x01};
+    // { 8: {5: ckt}, 321: {0: 60, 1: 1} }: `1: 1` is the draft's encoding
+    // of "detect replays".
+    std::vector<uint8_t> payload = {0xa2, 0x08, 0xa1, 0x05, 0x58, 0x20};
+    payload.insert(payload.end(), 32, 0x11);
+    for (uint8_t b : {0x19, 0x01, 0x41, 0xa2, 0x00, 0x18, 0x3c, 0x01, 0x01}) {
+      payload.push_back(b);
+    }
     auto token = Cwt::decodePayload(payload);
     REQUIRE(token.dpop.catdpop.has_value());
     CHECK(token.dpop.catdpop->honor_jti == true);
+
+    // Same without cnf, without a window, or with an unknown setting.
+    std::vector<uint8_t> no_cnf = {0xa1, 0x19, 0x01, 0x41, 0xa2,
+                                   0x00, 0x18, 0x3c, 0x01, 0x01};
+    CHECK_THROWS_AS(Cwt::decodePayload(no_cnf), InvalidClaimValueError);
+    std::vector<uint8_t> no_window = {0xa1, 0x19, 0x01, 0x41, 0xa1, 0x01, 0x01};
+    CHECK_THROWS_AS(Cwt::decodePayload(no_window), InvalidClaimValueError);
+    std::vector<uint8_t> unknown = {0xa1, 0x19, 0x01, 0x41, 0xa2,
+                                    0x00, 0x18, 0x3c, 0x07, 0x01};
+    CHECK_THROWS_AS(Cwt::decodePayload(unknown), InvalidClaimValueError);
   }
 }

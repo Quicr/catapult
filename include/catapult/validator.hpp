@@ -108,6 +108,18 @@ struct MoqtRelayProfile {
   /// See `CatTokenValidator::withStrictNamespaceActions()`.
   bool strict_namespace_actions = false;
   int64_t clock_skew_seconds = 0;
+
+  /// `Fleet` (the default) refuses to build unless the DPoP replay store
+  /// and the usage store meet `fleet_requirements`: in-memory stores let a
+  /// token or proof be replayed against a sibling relay. A single relay
+  /// with no peers opts out with `SingleRelay`.
+  enum class Deployment { Fleet, SingleRelay };
+  Deployment deployment = Deployment::Fleet;
+  FleetRequirements fleet_requirements{};
+  /// See `CatTokenValidator::withRelayInstanceId()`.
+  std::optional<std::string> relay_instance_id;
+  /// See `CatTokenValidator::withRequestTimeTolerance()`.
+  std::chrono::seconds request_time_tolerance{60};
 };
 
 class CatTokenValidator {
@@ -162,6 +174,13 @@ class CatTokenValidator {
   bool strict_namespace_actions_ = false;
   ///< See `withStrictNamespaceActions()`.
   bool moqt_action_required_ = false;
+  std::optional<std::chrono::seconds> request_time_tolerance_;
+  ///< When set, `PolicyContext::request_time` must lie within this distance
+  ///< of the system clock.
+  std::string relay_instance_id_;
+  ///< Prefixed to `PolicyContext::connection_id` for `catreplay` = 1
+  ///< bindings. Random per process unless set by `withRelayInstanceId()`.
+  static constexpr size_t kMaxConnectionIdBytes = 128;
   ///< Set by `forMoqtRelay()`: every request must name its MOQT action, so
   ///< the "actions are blocked by default" rule cannot be bypassed by a
   ///< call that leaves the action out (e.g. a SETUP check).
@@ -349,6 +368,27 @@ class CatTokenValidator {
    * enable this. See `MoqtScope::authorizes`.
    */
   CatTokenValidator& withStrictNamespaceActions(bool strict = true);
+
+  /**
+   * @brief Identify this relay in `catreplay` = 1 connection bindings.
+   *
+   * Bindings are stored as `<instance id>/<connection_id>`, so relay-local
+   * connection ids (counters, socket handles) cannot collide across relays
+   * sharing a usage store. The default is random per process. Never derive
+   * `connection_id` from client-chosen values such as the QUIC DCID.
+   */
+  CatTokenValidator& withRelayInstanceId(std::string id);
+
+  /**
+   * @brief Bound how far `PolicyContext::request_time` may be from the
+   *        system clock.
+   *
+   * `request_time` decides `exp`, `nbf` and DPoP freshness. A relay that
+   * passes a stale value (e.g. the connection start time on a later
+   * action) would admit expired tokens and stale proofs. Off by default so
+   * tests and replay tooling can inject historic times.
+   */
+  CatTokenValidator& withRequestTimeTolerance(std::chrono::seconds tolerance);
 
   CatTokenValidator& withMoqtRevalidation(
       std::chrono::milliseconds min_interval);

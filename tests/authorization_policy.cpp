@@ -146,16 +146,16 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     CHECK(policy.por_seen);
   }
 
-  TEST_CASE("catdpop without cnf binds nothing and needs no hook") {
+  TEST_CASE("catdpop without cnf is an issuer error") {
     // `catdpop` only parameterises DPoP proofs for a `cnf`-bound token;
-    // DPoP itself is enforced natively by the validator, not by the hook.
+    // on its own it binds nothing, so the token is rejected.
     auto token = baseToken();
     CatDpopSettings settings;
     settings.window_seconds = 60;
     settings.honor_jti = true;
     token.dpop.catdpop = settings;
     CatTokenValidator no_hook;
-    CHECK_NOTHROW(no_hook.validate(token));
+    CHECK_THROWS_AS(no_hook.validate(token), InvalidClaimValueError);
   }
 
   TEST_CASE("catif and catr are dispatched by claim name") {
@@ -261,9 +261,6 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     token.cat.catpor = por;
     token.cat.catgeoiso3166 = std::vector<std::string>{"US"};
     token.cat.catgeoalt = GeoAltitude{100};
-    CatDpopSettings settings;
-    settings.window_seconds = 30;
-    token.dpop.catdpop = settings;
     CatRequestDirective d;
     d.raw = {0xa0};
     token.request.catif = d;

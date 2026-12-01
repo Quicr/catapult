@@ -240,6 +240,36 @@ TEST_SUITE("COSE_Key") {
     })));
   }
 
+  TEST_CASE("Small-order and non-canonical Ed25519 keys are refused") {
+    auto encode = [](std::vector<uint8_t> x) {
+      CborWriter w;
+      w.map(3);
+      w.integer(1);
+      w.integer(cose_kty::OKP);
+      w.integer(-1);
+      w.integer(cose_crv::ED25519);
+      w.integer(-2);
+      w.bytes(x);
+      return w.take();
+    };
+    std::vector<uint8_t> identity(32, 0);
+    identity[0] = 1;
+    CHECK_THROWS(CosePublicKey::decode(encode(identity)));
+    auto with_sign = identity;
+    with_sign[31] |= 0x80;  // same point class with the sign bit set
+    CHECK_THROWS(CosePublicKey::decode(encode(with_sign)));
+    CHECK_THROWS(CosePublicKey::decode(encode(std::vector<uint8_t>(32, 0))));
+    auto order8 = hex("c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a");
+    CHECK_THROWS(CosePublicKey::decode(encode(order8)));
+    std::vector<uint8_t> p_plus_1(32, 0xff);  // y = p + 1, non-canonical
+    p_plus_1[0] = 0xee;
+    p_plus_1[31] = 0x7f;
+    CHECK_THROWS(CosePublicKey::decode(encode(p_plus_1)));
+    // A real key still parses.
+    auto real = CoseSigningKey::generate(ALG_EDDSA).publicKey();
+    CHECK_NOTHROW(CosePublicKey::decode(real.encode()));
+  }
+
   TEST_CASE("Off-curve point is refused by the verifier") {
     auto pub = specKey().publicKey();
     pub.y.back() ^= 1;
