@@ -305,12 +305,12 @@ TEST_SUITE("Request restriction claims") {
     auto t = base();
     t.withGeoCoordinate(48.8566, 2.3522, 5000.0);  // Paris, 5 km
     CatTokenValidator v;
-    PolicyContext near;
-    near.client_location = PolicyContext::GeoPoint{48.86, 2.34};
-    CHECK_NOTHROW(v.validate(t, near));
-    PolicyContext far;
-    far.client_location = PolicyContext::GeoPoint{51.5074, -0.1278};  // London
-    CHECK_THROWS_AS(v.validate(t, far), GeographicValidationError);
+    PolicyContext inside;
+    inside.client_location = PolicyContext::GeoPoint{48.86, 2.34};
+    CHECK_NOTHROW(v.validate(t, inside));
+    PolicyContext outside;
+    outside.client_location = PolicyContext::GeoPoint{51.5074, -0.1278};  // London
+    CHECK_THROWS_AS(v.validate(t, outside), GeographicValidationError);
   }
 
   TEST_CASE("Restrictions inside or-alternatives") {
