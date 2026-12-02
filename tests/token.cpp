@@ -15,7 +15,7 @@ using namespace catapult;
     PolicyContext ctx;
     if (t.cat.catgeocoord) {
         ctx.client_location =
-            PolicyContext::GeoPoint{t.cat.catgeocoord->lat, t.cat.catgeocoord->lon};
+            PolicyContext::GeoPoint{t.cat.catgeocoord->front().lat, t.cat.catgeocoord->front().lon};
     }
     return ctx;
 }

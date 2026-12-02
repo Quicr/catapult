@@ -448,7 +448,7 @@ inline CatToken create_geo_token(const std::string& issuer,
   if (!coord.has_value()) {
     throw std::invalid_argument("Failed to create valid geographic coordinate");
   }
-  token.cat.catgeocoord = coord.value();
+  token.cat.catgeocoord = std::vector<GeoCoordinate>{coord.value()};
 
   return token;
 }
@@ -476,7 +476,7 @@ CatToken create_geo_token_fixed(const std::string& issuer,
   GeoCoordinate coord;
   coord.lat = lat;
   coord.lon = lon;
-  token.cat.catgeocoord = coord;
+  token.cat.catgeocoord = std::vector<GeoCoordinate>{coord};
 
   return token;
 }
@@ -619,13 +619,14 @@ inline CatTokenBuilder& CatTokenBuilder::subject(const std::string& sub) {
 
 inline CatTokenBuilder& CatTokenBuilder::geoCoordinate(
     double lat, double lon, std::optional<double> radius) {
-  // Builder path uses the validating factory: an out-of-range coord is
-  // silently dropped rather than committed. `CatToken::withGeoCoordinate`
-  // takes the raw ctor for callers that have already validated.
+  // An out-of-range zone is an error: silently dropping it would issue a
+  // token without the restriction the caller asked for.
   auto coord = GeoCoordinate::createSafe(lat, lon, radius);
-  if (coord.has_value()) {
-    token_.cat.catgeocoord = coord.value();
+  if (!coord.has_value()) {
+    throw InvalidClaimValueError("catgeocoord zone out of range");
   }
+  if (!token_.cat.catgeocoord) token_.cat.catgeocoord.emplace();
+  token_.cat.catgeocoord->push_back(*coord);
   return *this;
 }
 

@@ -372,16 +372,20 @@ struct CatConfirmation {
  * @brief CTA-5007-B §4.8 `catdpop` — DPoP proof requirements carried in the
  *        token (draft-ietf-moq-c4m §"Token Binding").
  *
- *        - `0`: window (uint seconds) — proof `iat` freshness window.
+ *        - `-1`: crit — keys the recipient MUST understand.
+ *        - `0`: window (uint seconds, > 0) — proof `iat` freshness window;
+ *          the relay default applies when absent.
  *        - `1`: jti (uint 0/1; a CBOR bool is also accepted) — whether the
  *          relay MUST perform `cti` replay detection on proofs.
  *
- *        Unknown labels are ignored on decode.
+ *        Unknown keys are ignored unless listed in `crit`; a critical key
+ *        this library does not implement rejects the token.
  */
 struct CatDpopSettings {
   std::optional<int64_t> window_seconds;  ///< label 0: DPoP acceptance window
   std::optional<bool> honor_jti;          ///< label 1: replay-detect proof cti
-  std::optional<std::vector<uint8_t>> raw;  ///< opaque residual bytes
+  std::optional<std::vector<int64_t>> crit;  ///< label -1: must-understand keys
+  std::optional<std::vector<uint8_t>> raw;   ///< opaque residual bytes
 };
 
 // ---------------------------------------------------------------------------
@@ -532,7 +536,9 @@ struct CatClaims {
   std::optional<std::vector<std::vector<uint8_t>>> catalpn;  ///< ALPN byte strs
   std::optional<CatHostHeaderMatchList> cath;                ///< header matches
   std::optional<std::vector<std::string>> catgeoiso3166;
-  std::optional<GeoCoordinate> catgeocoord;  ///< [lat, lon, radius]
+  /// CTA-5007-B `catgeocoord`: one or more zones `[lat, lon, ?radius]`; the
+  /// request must fall inside any of them.
+  std::optional<std::vector<GeoCoordinate>> catgeocoord;
   std::optional<GeohashClaimValue> geohash;
   std::optional<GeoAltitude> catgeoalt;        ///< [alt, ?deviation]
   std::optional<std::vector<uint8_t>> cattpk;  ///< pubkey thumbprint

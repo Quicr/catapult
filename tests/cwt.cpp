@@ -203,10 +203,14 @@ TEST_CASE("PayloadValidation") {
           CHECK(cbor_isa_array(value));
           break;
         case CLAIM_CATGEOCOORD:
+          // CTA-5007-B: an array of zones, each [lat, lon, ?radius].
           CHECK(cbor_isa_array(value));
           if (cbor_isa_array(value)) {
-            CHECK(cbor_array_size(value) >= 2);
-            CHECK(cbor_array_size(value) <= 3);
+            REQUIRE(cbor_array_size(value) >= 1);
+            cbor_item_t* zone = cbor_array_handle(value)[0];
+            CHECK(cbor_isa_array(zone));
+            CHECK(cbor_array_size(zone) >= 2);
+            CHECK(cbor_array_size(zone) <= 3);
           }
           break;
       }

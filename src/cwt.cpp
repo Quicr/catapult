@@ -572,11 +572,23 @@ class CborMapBuilder {
     addPair(std::move(key), std::move(val));
   }
 
-  // CTA-5007-B `catgeocoord`: array `[lat, lon, radius?]`. A missing radius
-  // is represented as the two-element form; producers MUST NOT emit a
-  // separate `accuracy` map key (that was the pre-1.3 shape).
-  void addClaimImpl(int64_t claim_id, const GeoCoordinate& coord) {
+  // CTA-5007-B `catgeocoord`: array of zones `[lat, lon, ?radius]`.
+  void addClaimImpl(int64_t claim_id, const std::vector<GeoCoordinate>& zones) {
+    if (zones.empty()) {
+      throw InvalidClaimValueError("'catgeocoord' needs at least one zone");
+    }
     auto key = cbor_build_uint64_owned(claim_id);
+    auto list = cbor_new_definite_array_owned(zones.size());
+    for (const auto& z : zones) {
+      auto item = buildGeoZone(z);
+      if (!cbor_array_push(list.get(), item.get())) {
+        throw InvalidCborError("Failed to push catgeocoord zone");
+      }
+    }
+    addPair(std::move(key), std::move(list));
+  }
+
+  static CborItemPtr buildGeoZone(const GeoCoordinate& coord) {
     const size_t len = coord.radius.has_value() ? 3 : 2;
     auto arr = cbor_new_definite_array_owned(len);
     auto lat_val = catapult::internal::buildPreferredFloat(coord.lat);
@@ -588,12 +600,18 @@ class CborMapBuilder {
       throw InvalidCborError("Failed to push catgeocoord longitude");
     }
     if (coord.radius.has_value()) {
-      auto rad_val = catapult::internal::buildPreferredFloat(*coord.radius);
+      // Radius is metres; whole values are sent as integers, as in the
+      // draft's vectors.
+      const double r = *coord.radius;
+      auto rad_val =
+          (r >= 0 && r <= 4294967295.0 && std::floor(r) == r)
+              ? cbor_build_uint64_owned(static_cast<uint64_t>(r))
+              : catapult::internal::buildPreferredFloat(r);
       if (!cbor_array_push(arr.get(), rad_val.get())) {
         throw InvalidCborError("Failed to push catgeocoord radius");
       }
     }
-    addPair(std::move(key), std::move(arr));
+    return arr;
   }
 
   // CTA-5007-B `catgeoalt`: array `[altitude, deviation?]`.
@@ -841,7 +859,8 @@ class CborMapBuilder {
     // a wire form no compliant recipient can consume; reject rather
     // than round-trip a malformed representation.
     const bool has_typed =
-        d.window_seconds.has_value() || d.honor_jti.has_value();
+        d.window_seconds.has_value() || d.honor_jti.has_value() ||
+        d.crit.has_value();
     if (!has_typed && d.raw.has_value()) {
       auto raw_item = catapult::internal::loadStrict(
           std::span<const uint8_t>(d.raw->data(), d.raw->size()));
@@ -855,7 +874,18 @@ class CborMapBuilder {
     size_t entries = 0;
     if (d.window_seconds.has_value()) ++entries;
     if (d.honor_jti.has_value()) ++entries;
+    if (d.crit.has_value()) ++entries;
     auto m = cbor_new_definite_map_owned(entries);
+    if (d.crit.has_value()) {
+      auto arr = cbor_new_definite_array_owned(d.crit->size());
+      for (int64_t k : *d.crit) {
+        auto item = buildClaimKey(k);
+        if (!cbor_array_push(arr.get(), item.get())) {
+          throw InvalidCborError("Failed to push catdpop crit");
+        }
+      }
+      addPairToMap(m.get(), buildClaimKey(-1), std::move(arr));
+    }
     if (d.window_seconds.has_value()) {
       auto lbl = cbor_build_uint64_owned(0);
       const int64_t v = *d.window_seconds;
@@ -1821,33 +1851,47 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
         break;
 
       case CLAIM_CATGEOCOORD:
-        // CTA-5007-B §4.6.x: CBOR array `[latitude, longitude, radius?]`.
+        // CTA-5007-B: array of zones, each `[latitude, longitude, ?radius]`
+        // with numeric (int or float) components.
         if (!cbor_isa_array(value_item)) {
           throw InvalidClaimValueError("'catgeocoord' must be an array");
         }
         {
-          size_t n = cbor_array_size(value_item);
-          if (n < 2 || n > 3) {
-            throw InvalidClaimValueError(
-                "'catgeocoord' must have 2 or 3 elements");
+          const size_t zones = cbor_array_size(value_item);
+          constexpr size_t kMaxGeoZones = 64;
+          if (zones == 0 || zones > kMaxGeoZones) {
+            throw InvalidClaimValueError("'catgeocoord' zone count out of range");
           }
-          cbor_item_t** arr = cbor_array_handle(value_item);
-          auto read_float = [](cbor_item_t* it) -> double {
-            if (!cbor_isa_float_ctrl(it) || cbor_float_ctrl_is_ctrl(it)) {
-              throw InvalidClaimValueError(
-                  "'catgeocoord' element must be a float");
+          auto read_number = [](cbor_item_t* it) -> double {
+            if (cbor_isa_uint(it)) return static_cast<double>(cbor_get_int(it));
+            if (cbor_isa_negint(it)) {
+              return -1.0 - static_cast<double>(cbor_get_int(it));
             }
-            return cbor_float_get_float(it);
+            if (cbor_isa_float_ctrl(it) && !cbor_float_ctrl_is_ctrl(it)) {
+              return cbor_float_get_float(it);
+            }
+            throw InvalidClaimValueError("'catgeocoord' values must be numbers");
           };
-          double lat = read_float(arr[0]);
-          double lon = read_float(arr[1]);
-          std::optional<double> radius;
-          if (n == 3) radius = read_float(arr[2]);
-          auto coord = GeoCoordinate::createSafe(lat, lon, radius);
-          if (!coord.has_value()) {
-            throw InvalidClaimValueError("'catgeocoord' out of range");
+          std::vector<GeoCoordinate> list;
+          list.reserve(zones);
+          cbor_item_t** zs = cbor_array_handle(value_item);
+          for (size_t z = 0; z < zones; ++z) {
+            if (!cbor_isa_array(zs[z]) || cbor_array_size(zs[z]) < 2 ||
+                cbor_array_size(zs[z]) > 3) {
+              throw InvalidClaimValueError(
+                  "'catgeocoord' zone must be [lat, lon, ?radius]");
+            }
+            cbor_item_t** arr = cbor_array_handle(zs[z]);
+            std::optional<double> radius;
+            if (cbor_array_size(zs[z]) == 3) radius = read_number(arr[2]);
+            auto coord = GeoCoordinate::createSafe(read_number(arr[0]),
+                                                   read_number(arr[1]), radius);
+            if (!coord.has_value()) {
+              throw InvalidClaimValueError("'catgeocoord' out of range");
+            }
+            list.push_back(*coord);
           }
-          token.cat.catgeocoord = *coord;
+          token.cat.catgeocoord = std::move(list);
         }
         break;
 
@@ -2042,64 +2086,70 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
 
       case CLAIM_CATDPOP:
         if (depth > 0) rejectNested("catdpop");
-        // draft-ietf-moq-c4m-01 `catdpop`: CBOR map with integer labels.
-        //   0 -> window-seconds (uint, MUST be present when catdpop is)
-        //   1 -> honor_jti (bool)
-        // Every recognised label carries authorization semantics, so a
-        // malformed subfield must fail the decode rather than be silently
-        // dropped: treating a bogus window-seconds as absent would fall
-        // back to the caller's default acceptance window, which is
-        // precisely the setting the issuer meant to override.
+        // CTA-5007-B §4.8.2 `catdpop`: map with integer keys
+        //   -1 -> crit: keys the recipient MUST understand
+        //    0 -> window (seconds, > 0); the relay default applies if absent
+        //    1 -> jti: 0 = no replay detection, 1 = detect replays
+        // Unknown keys are ignored unless listed in `crit`; a critical key we
+        // do not implement rejects the token. A malformed known key is an
+        // error, never treated as absent.
         if (!cbor_isa_map(value_item)) {
           throw InvalidClaimValueError("'catdpop' must be a CBOR map");
         }
         {
+          constexpr int64_t kCrit = -1;
+          constexpr int64_t kWindow = 0;
+          constexpr int64_t kJti = 1;
           CatDpopSettings settings;
           struct cbor_pair* dp_pairs = cbor_map_handle(value_item);
-          size_t dp_size = cbor_map_size(value_item);
+          const size_t dp_size = cbor_map_size(value_item);
           for (size_t k = 0; k < dp_size; ++k) {
-            cbor_item_t* lbl = dp_pairs[k].key;
+            int64_t label = 0;
+            if (!decodeAlgCborValue(dp_pairs[k].key, label)) {
+              throw InvalidClaimValueError("'catdpop' keys must be integers");
+            }
             cbor_item_t* val = dp_pairs[k].value;
-            if (!cbor_isa_uint(lbl)) {
-              throw InvalidClaimValueError(
-                  "'catdpop' label must be an unsigned integer");
-            }
-            uint64_t label = cbor_get_int(lbl);
-            switch (label) {
-              case 0:  // window-seconds
-                if (!cbor_isa_uint(val)) {
-                  throw InvalidClaimValueError(
-                      "'catdpop' window-seconds must be an unsigned integer");
-                }
-                {
-                  uint64_t w = cbor_get_int(val);
-                  if (w > static_cast<uint64_t>(
-                              std::numeric_limits<int64_t>::max())) {
-                    throw InvalidClaimValueError(
-                        "'catdpop' window-seconds exceeds int64");
-                  }
-                  settings.window_seconds = static_cast<int64_t>(w);
-                }
-                break;
-              case 1:  // jti: 0 = no replay detection, 1 = detect replays
-                if (cbor_isa_uint(val) && cbor_get_int(val) <= 1) {
-                  settings.honor_jti = cbor_get_int(val) == 1;
-                } else if (cbor_isa_float_ctrl(val) && cbor_is_bool(val)) {
-                  settings.honor_jti = cbor_get_bool(val);
-                } else {
-                  throw InvalidClaimValueError("'catdpop' jti must be 0 or 1");
-                }
-                break;
-              default:
-                // An unknown setting could tighten proof validation in a
-                // way this library would not honour; refuse it.
+            if (label == kWindow) {
+              if (!cbor_isa_uint(val) || cbor_get_int(val) == 0 ||
+                  cbor_get_int(val) > static_cast<uint64_t>(
+                                          std::numeric_limits<int64_t>::max())) {
                 throw InvalidClaimValueError(
-                    "'catdpop' carries an unsupported setting");
+                    "'catdpop' window must be a positive integer");
+              }
+              settings.window_seconds = static_cast<int64_t>(cbor_get_int(val));
+            } else if (label == kJti) {
+              if (cbor_isa_uint(val) && cbor_get_int(val) <= 1) {
+                settings.honor_jti = cbor_get_int(val) == 1;
+              } else if (cbor_isa_float_ctrl(val) && cbor_is_bool(val)) {
+                settings.honor_jti = cbor_get_bool(val);
+              } else {
+                throw InvalidClaimValueError("'catdpop' jti must be 0 or 1");
+              }
+            } else if (label == kCrit) {
+              if (!cbor_isa_array(val) || cbor_array_size(val) == 0) {
+                throw InvalidClaimValueError(
+                    "'catdpop' crit must be a non-empty array");
+              }
+              std::vector<int64_t> crit;
+              cbor_item_t** c = cbor_array_handle(val);
+              for (size_t ci = 0; ci < cbor_array_size(val); ++ci) {
+                int64_t ck = 0;
+                if (!decodeAlgCborValue(c[ci], ck) || ck == kCrit ||
+                    ck == kWindow || ck == kJti) {
+                  throw InvalidClaimValueError(
+                      "'catdpop' crit must list extension keys only");
+                }
+                crit.push_back(ck);
+              }
+              settings.crit = std::move(crit);
             }
+            // Any other key: ignored unless critical (checked below).
           }
-          if (!settings.window_seconds) {
+          if (settings.crit && !settings.crit->empty()) {
+            // No catdpop extensions are implemented, so every critical key
+            // is one we do not understand.
             throw InvalidClaimValueError(
-                "'catdpop' requires a window (label 0)");
+                "'catdpop' marks an unsupported setting as critical");
           }
           token.dpop.catdpop = std::move(settings);
         }
@@ -2446,7 +2496,31 @@ std::vector<uint8_t> Cwt::createCwt(
       }
     }
 
-    // Step 6: Serialize COSE structure to raw CBOR bytes (RFC 8392 Section 9.2)
+    // Step 6: Wrap in the COSE message tag (RFC 9052 §2) so the message type
+    // is explicit on the wire; draft-ietf-moq-c4m tokens are tagged COSE_Mac0
+    // and other implementations reject the untagged form.
+    {
+      uint64_t coseTag = 0;
+      switch (mode) {
+        case CwtMode::Signed:
+          coseTag = 18;  // COSE_Sign1
+          break;
+        case CwtMode::MACed:
+          coseTag = 17;  // COSE_Mac0
+          break;
+        case CwtMode::MultiSigned:
+          coseTag = 98;  // COSE_Sign
+          break;
+        case CwtMode::Encrypted:
+          coseTag = 16;  // COSE_Encrypt0
+          break;
+      }
+      auto tagged = checkedCborItem(cbor_new_tag(coseTag));
+      cbor_tag_set_item(tagged.get(), coseStructure.get());
+      coseStructure = std::move(tagged);
+    }
+
+    // Step 7: Serialize COSE structure to raw CBOR bytes (RFC 8392 Section 9.2)
     unsigned char* raw_buffer;
     size_t buffer_size;
     size_t length =

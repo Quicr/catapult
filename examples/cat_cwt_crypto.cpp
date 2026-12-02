@@ -87,7 +87,7 @@ CatToken create_composite_cat_token() {
   auto coord = GeoCoordinate::createSafe(37.7749, -122.4194);  // San Francisco
   if (coord.has_value()) {
     coord->radius = 100.0;
-    token.cat.catgeocoord = coord.value();
+    token.cat.catgeocoord = std::vector<GeoCoordinate>{coord.value()};
   }
   token.cat.geohash = GeohashClaimValue{std::string{"9q8yy"}};
   token.cat.catgeoalt = GeoAltitude{50};

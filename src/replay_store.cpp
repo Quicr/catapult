@@ -1,5 +1,7 @@
 #include "catapult/replay_store.hpp"
 
+#include "catapult/async_store.hpp"
+
 #include <sstream>
 
 namespace catapult {
@@ -33,9 +35,9 @@ std::string capabilitiesMessage(const char* subject,
 
 }  // namespace
 
-void requireFleetCapableReplayBackend(const ReplayStore& store,
-                                      FleetRequirements requirements) {
-  const auto caps = store.capabilities();
+namespace {
+void requireReplayCapabilities(const StoreCapabilities& caps,
+                               FleetRequirements requirements) {
   const bool ok = (!requirements.require_cluster_atomicity ||
                    caps.atomicity == StoreAtomicity::ClusterWide) &&
                   (!requirements.require_persistent ||
@@ -46,6 +48,17 @@ void requireFleetCapableReplayBackend(const ReplayStore& store,
     throw InsufficientBackendCapabilitiesError(
         capabilitiesMessage("Replay", caps));
   }
+}
+}  // namespace
+
+void requireFleetCapableReplayBackend(const ReplayStore& store,
+                                      FleetRequirements requirements) {
+  requireReplayCapabilities(store.capabilities(), requirements);
+}
+
+void requireFleetCapableReplayBackend(const AsyncReplayStore& store,
+                                      FleetRequirements requirements) {
+  requireReplayCapabilities(store.capabilities(), requirements);
 }
 
 InMemoryReplayStore::InMemoryReplayStore(std::size_t max_entries,

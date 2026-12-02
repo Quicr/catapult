@@ -195,14 +195,17 @@ bool requestRestrictionsSatisfied(const CatToken& t, const PolicyContext& ctx,
       if (!ok) return fail("cath");
     }
   }
-  if (c.catgeocoord) {
+  if (c.catgeocoord && !c.catgeocoord->empty()) {
     const auto& at = need(ctx.client_location, "client_location (catgeocoord)");
-    const auto& g = *c.catgeocoord;
-    const double radius = g.radius.value_or(0.0);
-    if (!std::isfinite(at.lat) || !std::isfinite(at.lon) ||
-        distanceMetres(g.lat, g.lon, at.lat, at.lon) > radius) {
+    if (!std::isfinite(at.lat) || !std::isfinite(at.lon)) {
       return fail("catgeocoord");
     }
+    const bool inside = std::any_of(
+        c.catgeocoord->begin(), c.catgeocoord->end(), [&](const auto& g) {
+          return distanceMetres(g.lat, g.lon, at.lat, at.lon) <=
+                 g.radius.value_or(0.0);
+        });
+    if (!inside) return fail("catgeocoord");
   }
   return true;
 }

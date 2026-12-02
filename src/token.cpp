@@ -2,6 +2,7 @@
 
 #include <openssl/rand.h>
 
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -127,14 +128,24 @@ CatTokenValidator CatTokenValidator::forMoqtRelay(MoqtRelayProfile profile) {
         "forMoqtRelay requires expected issuers and audiences");
   }
   if (profile.deployment == MoqtRelayProfile::Deployment::Fleet) {
-    if (!profile.dpop) {
+    // The store that admission actually writes is the one gated: the
+    // asynchronous store when set (synchronous admission then refuses
+    // tokens that need a store), otherwise the synchronous one.
+    if (profile.async_replay) {
+      requireFleetCapableReplayBackend(*profile.async_replay,
+                                       profile.fleet_requirements);
+    } else if (!profile.dpop) {
       throw InsufficientBackendCapabilitiesError(
           "forMoqtRelay: a fleet deployment needs a DpopProofValidator built "
           "on a shared replay store (or Deployment::SingleRelay)");
+    } else {
+      requireFleetCapableReplayBackend(profile.dpop->replayStore(),
+                                       profile.fleet_requirements);
     }
-    requireFleetCapableReplayBackend(profile.dpop->replayStore(),
-                                     profile.fleet_requirements);
-    if (profile.usage) {
+    if (profile.async_usage) {
+      requireFleetCapableUsageBackend(*profile.async_usage,
+                                      profile.fleet_requirements);
+    } else if (profile.usage) {
       requireFleetCapableUsageBackend(*profile.usage,
                                       profile.fleet_requirements);
     }
@@ -147,6 +158,10 @@ CatTokenValidator CatTokenValidator::forMoqtRelay(MoqtRelayProfile profile) {
                                       : std::make_shared<DpopProofValidator>())
       .withStrictNamespaceActions(profile.strict_namespace_actions);
   if (profile.usage) v.withUsageStateHook(std::move(profile.usage));
+  if (profile.async_replay) {
+    v.withAsyncReplayStore(std::move(profile.async_replay));
+  }
+  if (profile.async_usage) v.withAsyncUsageStore(std::move(profile.async_usage));
   if (profile.policy) v.withAuthorizationPolicy(std::move(profile.policy));
   if (profile.min_revalidation) {
     v.withMoqtRevalidation(*profile.min_revalidation);
@@ -410,9 +425,8 @@ CatErrorCode CatTokenValidator::tryRevalidate(
   }
 }
 
-void CatTokenValidator::validateImpl(const CatToken& token,
-                                     const PolicyContext& context,
-                                     Mode mode) const {
+CatTokenValidator::Checked CatTokenValidator::checkAll(
+    const CatToken& token, const PolicyContext& context, Mode mode) const {
   CAT_LOG_DEBUG("Starting token validation");
   if (moqt_action_required_ && !context.moqt_action) {
     throw MissingRequiredClaimError("policy context: moqt_action");
@@ -468,7 +482,7 @@ void CatTokenValidator::validateImpl(const CatToken& token,
 
   // Possession is proven once, when the action is admitted; an ongoing
   // stream has no fresh proof to check.
-  const auto dpop =
+  auto dpop =
       mode == Mode::Admit ? verifyDpop(token, context, now) : std::nullopt;
   PolicyContext ctx = context;
   ctx.dpop_proof = dpop ? &*dpop : nullptr;
@@ -499,34 +513,112 @@ void CatTokenValidator::validateImpl(const CatToken& token,
         "no 'moqt' claim authorizes this action; MOQT actions are blocked by "
         "default");
   }
+  return Checked{std::move(dpop), now_tp};
+}
+
+namespace {
+[[noreturn]] void throwAsyncOnly(const char* store) {
+  throw MissingRequiredClaimError(
+      std::string(store) +
+      " (this validator records state asynchronously; admit with "
+      "prepareAdmission()/commitAdmission() or admitAsync())");
+}
+
+void throwOnDpopCommit(DpopError e) {
+  switch (e) {
+    case DpopError::Ok:
+      return;
+    case DpopError::Replay:
+      throw ReplayAttackError();
+    case DpopError::RateLimited:
+      throw DpopValidationError(to_string(DpopError::RateLimited));
+    default:
+      CAT_LOG_ERROR(
+          "DPoP replay store exhausted — failing closed. Provision a larger "
+          "or distributed replay backend.");
+      throw ReplayAttackError();
+  }
+}
+
+// `throwOnDpopCommit` as an error code, for the asynchronous path.
+CatErrorCode dpopCommitCode(DpopError e) noexcept {
+  switch (e) {
+    case DpopError::Ok:
+      return CatErrorCode::SUCCESS;
+    case DpopError::Replay:
+      return CatErrorCode::REPLAY_ATTACK_DETECTED;
+    case DpopError::RateLimited:
+      return CatErrorCode::DPOP_VALIDATION_FAILED;
+    default:
+      CAT_LOG_ERROR(
+          "DPoP replay store exhausted — failing closed. Provision a larger "
+          "or distributed replay backend.");
+      return CatErrorCode::REPLAY_ATTACK_DETECTED;
+  }
+}
+
+CatErrorCode usageResultCode(UsageAdmitResult r) noexcept {
+  switch (r) {
+    case UsageAdmitResult::Admitted:
+      return CatErrorCode::SUCCESS;
+    case UsageAdmitResult::Replay:
+    case UsageAdmitResult::Revoked:
+      break;
+    case UsageAdmitResult::StoreExhausted:
+      CAT_LOG_ERROR(
+          "UsageStateHook returned StoreExhausted for a well-formed catreplay "
+          "token — replay protection is failing closed under load. This is a "
+          "hard incident: provision a larger or distributed backend.");
+      break;
+  }
+  return CatErrorCode::REPLAY_ATTACK_DETECTED;
+}
+}  // namespace
+
+void CatTokenValidator::validateImpl(const CatToken& token,
+                                     const PolicyContext& context,
+                                     Mode mode) const {
+  const Checked checked = checkAll(token, context, mode);
 
   if (mode == Mode::Revalidate) {
     // Read-only: a revoked token stops here, but nothing is recorded.
-    if (token.cat.catreplay && *token.cat.catreplay != CatReplayMode::None &&
-        token.core.cti) {
+    if (const auto key = revocationKey(token)) {
+      if (async_usage_) throwAsyncOnly("synchronous usage store");
       if (usage_state_ == nullptr) throw ReplayAttackError();
-      const auto key = usageStateKey(token.core.iss, *token.core.cti);
-      if (usage_state_->isRevoked(key, now_tp)) throw ReplayAttackError();
+      if (usage_state_->isRevoked(*key, checked.now)) {
+        throw ReplayAttackError();
+      }
     }
     return;
   }
 
-  if (dpop) {
-    switch (dpop_validator_->commit(*dpop, now_tp)) {
-      case DpopError::Ok:
-        break;
-      case DpopError::Replay:
-        throw ReplayAttackError();
-      case DpopError::RateLimited:
-        throw DpopValidationError(to_string(DpopError::RateLimited));
-      default:
-        CAT_LOG_ERROR(
-            "DPoP replay store exhausted — failing closed. Provision a larger "
-            "or distributed replay backend.");
-        throw ReplayAttackError();
-    }
+  // Every precondition of the writes is checked before the first write, so
+  // a request rejected here consumes neither the proof nor the token.
+  const auto usage = planUsage(token, context, usage_state_ != nullptr);
+  if (checked.dpop && async_replay_) throwAsyncOnly("synchronous replay store");
+  if (usage && async_usage_) throwAsyncOnly("synchronous usage store");
+
+  if (checked.dpop) {
+    throwOnDpopCommit(dpop_validator_->commit(*checked.dpop, checked.now));
   }
-  commitUsage(token, ctx, now_tp);
+  if (usage) {
+    const UsageAdmitResult r =
+        usage->mode == CatReplayMode::RejectOnReplay
+            ? usage_state_->admitConnection(usage->key, usage->binding,
+                                            checked.now, *usage->retain_until)
+            : usage_state_->admit(usage->key, usage->mode, checked.now,
+                                  usage->retain_until);
+    if (usageResultCode(r) != CatErrorCode::SUCCESS) throw ReplayAttackError();
+  }
+}
+
+std::optional<std::string> CatTokenValidator::revocationKey(
+    const CatToken& token) const {
+  if (!token.cat.catreplay || *token.cat.catreplay == CatReplayMode::None ||
+      !token.core.cti) {
+    return std::nullopt;
+  }
+  return usageStateKey(token.core.iss, *token.core.cti);
 }
 
 // draft-ietf-moq-c4m §"moqt-reval claim": the value is how often an ongoing
@@ -591,8 +683,9 @@ std::optional<VerifiedDpopProof> CatTokenValidator::verifyDpop(
 
 void CatTokenValidator::validateGeographicRestrictions(
     const CatToken& token) const {
-  if (token.cat.catgeocoord) {
-    const auto& coords = *token.cat.catgeocoord;
+  for (const auto& coords :
+       token.cat.catgeocoord ? *token.cat.catgeocoord
+                             : std::vector<GeoCoordinate>{}) {
 
     // NaN / ±Inf must be rejected explicitly. Range comparisons against
     // NaN always yield false, so a plain `< -90 || > 90` bounds check
@@ -678,11 +771,11 @@ void CatTokenValidator::validateGeographicRestrictions(
 //   2  implementation-defined: single use, and a replay revokes the `cti`.
 // State is retained until `exp` plus the validator's leeway, so a token
 // cannot be replayed inside the leeway after its binding has aged out.
-void CatTokenValidator::commitUsage(
+std::optional<PendingAdmission::UsagePlan> CatTokenValidator::planUsage(
     const CatToken& token, const PolicyContext& ctx,
-    std::chrono::system_clock::time_point now) const {
+    bool store_available) const {
   if (!token.cat.catreplay || *token.cat.catreplay == CatReplayMode::None) {
-    return;
+    return std::nullopt;
   }
   const CatReplayMode mode = *token.cat.catreplay;
   if (!token.core.cti || token.core.cti->empty()) {
@@ -695,27 +788,24 @@ void CatTokenValidator::commitUsage(
     throw MissingRequiredClaimError(
         "exp (required when 'catreplay' opts into replay enforcement)");
   }
-  if (usage_state_ == nullptr) {
+  if (!store_available && !async_usage_) {
     // Fail closed rather than accept a token that opted into replay
     // enforcement and silently receive none.
     throw ReplayAttackError();
   }
+  PendingAdmission::UsagePlan plan;
+  plan.mode = mode;
   // Scoped by issuer: one issuer's tokens cannot touch another's `cti`.
-  const std::string cti = usageStateKey(token.core.iss, *token.core.cti);
-  std::optional<std::chrono::system_clock::time_point> retain_until;
-  if (token.core.exp) {
-    // The token is accepted while now < exp + leeway; keep the state one
-    // second past that so it outlives every second the token is usable in.
-    int64_t until;
-    if (internal::addOverflow(*token.core.exp, clockSkewTolerance_ + 1,
-                              until)) {
-      throw InvalidClaimValueError("'exp' + leeway overflows int64_t");
-    }
-    retain_until =
-        std::chrono::system_clock::time_point(std::chrono::seconds(until));
+  plan.key = usageStateKey(token.core.iss, *token.core.cti);
+  // The token is accepted while now < exp + leeway; keep the state one
+  // second past that so it outlives every second the token is usable in.
+  int64_t until;
+  if (internal::addOverflow(*token.core.exp, clockSkewTolerance_ + 1, until)) {
+    throw InvalidClaimValueError("'exp' + leeway overflows int64_t");
   }
+  plan.retain_until =
+      std::chrono::system_clock::time_point(std::chrono::seconds(until));
 
-  UsageAdmitResult result;
   if (mode == CatReplayMode::RejectOnReplay) {
     if (!ctx.connection_id || ctx.connection_id->empty()) {
       throw MissingRequiredClaimError(
@@ -726,27 +816,11 @@ void CatTokenValidator::commitUsage(
     }
     // Relay-local connection ids collide across relays sharing a store;
     // prefixing the relay instance makes the binding fleet-unique.
-    std::string binding = relay_instance_id_;
-    binding.push_back('/');
-    binding.append(*ctx.connection_id);
-    result = usage_state_->admitConnection(cti, binding, now, *retain_until);
-  } else {
-    result = usage_state_->admit(cti, mode, now, retain_until);
+    plan.binding = relay_instance_id_;
+    plan.binding.push_back('/');
+    plan.binding.append(*ctx.connection_id);
   }
-  switch (result) {
-    case UsageAdmitResult::Admitted:
-      return;
-    case UsageAdmitResult::Replay:
-    case UsageAdmitResult::Revoked:
-      throw ReplayAttackError();
-    case UsageAdmitResult::StoreExhausted:
-      CAT_LOG_ERROR(
-          "UsageStateHook returned StoreExhausted for a well-formed catreplay "
-          "token — replay protection is failing closed under load. This is a "
-          "hard incident: provision a larger or distributed backend.");
-      throw ReplayAttackError();
-  }
-  throw ReplayAttackError();
+  return plan;
 }
 
 // Claims whose semantics need operator context (`catpor`, `catif`, `catr`,
@@ -1086,6 +1160,233 @@ Result<ValidatedCatToken, CatErrorCode> CatTokenValidator::tryIntoValidated(
   }
   return Result<ValidatedCatToken, CatErrorCode>::success(
       ValidatedCatToken(std::move(token)));
+}
+
+// ---------------------------------------------------------------------------
+// Asynchronous admission. `prepareAdmission` is `validate()` minus the
+// writes; `commitAdmission` performs the writes in the same order (DPoP
+// proof `cti`, then `catreplay`) through completion callbacks.
+// ---------------------------------------------------------------------------
+
+namespace {
+void recordAdmission(CatErrorCode code,
+                     std::chrono::steady_clock::time_point started) {
+  CAT_METRIC_INC(code == CatErrorCode::SUCCESS
+                     ? ::catapult::metrics::names::kAdmissionAllow
+                     : rejectMetricFor(code));
+  CAT_METRIC_OBSERVE_NS(::catapult::metrics::names::kAdmissionLatencyNs,
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - started)
+                            .count());
+  (void)code;
+  (void)started;
+}
+
+// Wraps a store completion so a store that completes twice, or completes
+// and then throws, cannot run the continuation twice.
+template <typename R, typename F>
+std::function<void(R)> once(F next) {
+  auto fired = std::make_shared<std::atomic<bool>>(false);
+  return [fired, next = std::move(next)](R r) mutable {
+    if (fired->exchange(true, std::memory_order_acq_rel)) return;
+    next(r);
+  };
+}
+}  // namespace
+
+CatTokenValidator& CatTokenValidator::withAsyncReplayStore(
+    std::shared_ptr<AsyncReplayStore> store) {
+  async_replay_ = std::move(store);
+  return *this;
+}
+
+CatTokenValidator& CatTokenValidator::withAsyncUsageStore(
+    std::shared_ptr<AsyncUsageStateHook> store) {
+  async_usage_ = std::move(store);
+  return *this;
+}
+
+PendingAdmission CatTokenValidator::prepareAdmission(
+    CatToken token, const PolicyContext& context) const {
+  PendingAdmission pending;
+  pending.started_ = std::chrono::steady_clock::now();
+  try {
+    Checked checked = checkAll(token, context, Mode::Admit);
+    pending.usage_ = planUsage(token, context, usage_state_ != nullptr);
+    pending.dpop_ = std::move(checked.dpop);
+    pending.now_ = checked.now;
+    pending.token_ = std::move(token);
+    pending.armed_ = true;
+  } catch (const CatError& e) {
+    recordAdmission(e.errorCode(), pending.started_);
+    throw;
+  } catch (...) {
+    CAT_METRIC_INC(::catapult::metrics::names::kAdmissionRejectOther);
+    throw;
+  }
+  return pending;
+}
+
+void CatTokenValidator::commitAdmission(PendingAdmission pending,
+                                        AdmissionDone done) const {
+  // Everything the continuations need is owned here, so the validator may
+  // go away while a store round trip is in flight.
+  struct State {
+    PendingAdmission p;
+    AdmissionDone done;
+    std::shared_ptr<DpopProofValidator> dpop;
+    std::shared_ptr<AsyncReplayStore> replay;
+    std::shared_ptr<AsyncUsageStateHook> usage_async;
+    std::shared_ptr<UsageStateHook> usage_sync;
+    std::atomic<bool> finished{false};
+  };
+  struct Flow {
+    static void finish(const std::shared_ptr<State>& st, CatErrorCode code) {
+      if (st->finished.exchange(true, std::memory_order_acq_rel)) return;
+      recordAdmission(code, st->p.started_);
+      AdmissionDone done = std::move(st->done);
+      if (code == CatErrorCode::SUCCESS) {
+        done(Result<ValidatedCatToken, CatErrorCode>::success(
+            ValidatedCatToken(std::move(st->p.token_))));
+      } else {
+        done(Result<ValidatedCatToken, CatErrorCode>::error(code));
+      }
+    }
+
+    static void replay(const std::shared_ptr<State>& st) {
+      if (!st->p.dpop_) return usage(st);
+      if (!st->replay) {
+        const CatErrorCode code =
+            dpopCommitCode(st->dpop->commit(*st->p.dpop_, st->p.now_));
+        if (code != CatErrorCode::SUCCESS) return finish(st, code);
+        return usage(st);
+      }
+      std::optional<DpopProofValidator::ReplayEntry> entry;
+      const DpopError e = st->dpop->prepareCommit(*st->p.dpop_, st->p.now_,
+                                                  entry);
+      if (e != DpopError::Ok) return finish(st, dpopCommitCode(e));
+      if (!entry) return usage(st);
+      auto next = once<ReplayAdmitResult>([st](ReplayAdmitResult r) {
+        const CatErrorCode code =
+            dpopCommitCode(DpopProofValidator::replayOutcome(r));
+        if (code != CatErrorCode::SUCCESS) return finish(st, code);
+        usage(st);
+      });
+      try {
+        st->replay->admitAsync(entry->key, st->p.now_, entry->retention, next);
+      } catch (...) {
+        next(ReplayAdmitResult::StoreExhausted);
+      }
+    }
+
+    static void usage(const std::shared_ptr<State>& st) {
+      if (!st->p.usage_) return finish(st, CatErrorCode::SUCCESS);
+      const auto& u = *st->p.usage_;
+      auto next = once<UsageAdmitResult>([st](UsageAdmitResult r) {
+        finish(st, usageResultCode(r));
+      });
+      const bool connection = u.mode == CatReplayMode::RejectOnReplay;
+      try {
+        if (st->usage_async) {
+          if (connection) {
+            st->usage_async->admitConnectionAsync(
+                u.key, u.binding, st->p.now_, *u.retain_until, next);
+          } else {
+            st->usage_async->admitAsync(u.key, u.mode, st->p.now_,
+                                        u.retain_until, next);
+          }
+        } else if (st->usage_sync) {
+          next(connection
+                   ? st->usage_sync->admitConnection(u.key, u.binding,
+                                                     st->p.now_,
+                                                     *u.retain_until)
+                   : st->usage_sync->admit(u.key, u.mode, st->p.now_,
+                                           u.retain_until));
+        } else {
+          // planUsage() requires a store; reaching here is a bug.
+          next(UsageAdmitResult::StoreExhausted);
+        }
+      } catch (...) {
+        next(UsageAdmitResult::StoreExhausted);
+      }
+    }
+  };
+
+  auto st = std::make_shared<State>();
+  st->p = std::move(pending);
+  st->done = std::move(done);
+  st->dpop = dpop_validator_;
+  st->replay = async_replay_;
+  st->usage_async = async_usage_;
+  st->usage_sync = usage_state_;
+  if (!st->p.armed_) {
+    // Moved-from or never prepared: there is no checked token to admit.
+    return Flow::finish(st, CatErrorCode::INVALID_CLAIM_VALUE);
+  }
+  if (st->p.dpop_ && !st->dpop) {
+    // A proof is only verified with a DPoP validator installed.
+    return Flow::finish(st, CatErrorCode::INVALID_CLAIM_VALUE);
+  }
+  Flow::replay(st);
+}
+
+void CatTokenValidator::admitAsync(CatToken token, const PolicyContext& context,
+                                   AdmissionDone done) const {
+  std::optional<PendingAdmission> pending;
+  try {
+    pending.emplace(prepareAdmission(std::move(token), context));
+  } catch (const CatError& e) {
+    done(Result<ValidatedCatToken, CatErrorCode>::error(e.errorCode()));
+    return;
+  } catch (...) {
+    done(Result<ValidatedCatToken, CatErrorCode>::error(
+        CatErrorCode::INVALID_CLAIM_VALUE));
+    return;
+  }
+  commitAdmission(std::move(*pending), std::move(done));
+}
+
+void CatTokenValidator::revalidateAsync(const ValidatedCatToken& token,
+                                        const PolicyContext& context,
+                                        RevalidationDone done) const {
+  std::optional<std::string> key;
+  std::chrono::system_clock::time_point now;
+  try {
+    now = checkAll(token.token(), context, Mode::Revalidate).now;
+    key = revocationKey(token.token());
+    if (key && !async_usage_ && usage_state_ == nullptr) {
+      throw ReplayAttackError();
+    }
+  } catch (const CatError& e) {
+    done(e.errorCode());
+    return;
+  } catch (...) {
+    done(CatErrorCode::INVALID_CLAIM_VALUE);
+    return;
+  }
+  if (!key) {
+    done(CatErrorCode::SUCCESS);
+    return;
+  }
+  auto next = once<bool>([done = std::move(done)](bool revoked) {
+    done(revoked ? CatErrorCode::REPLAY_ATTACK_DETECTED
+                 : CatErrorCode::SUCCESS);
+  });
+  if (async_usage_) {
+    const auto store = async_usage_;
+    try {
+      store->isRevokedAsync(*key, now, next);
+    } catch (...) {
+      next(true);
+    }
+    return;
+  }
+  bool revoked = true;
+  try {
+    revoked = usage_state_->isRevoked(*key, now);
+  } catch (...) {
+  }
+  next(revoked);
 }
 
 bool CatTokenValidator::validateTypedOrClaim(const OrClaim& orClaim) const {

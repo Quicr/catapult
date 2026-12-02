@@ -592,9 +592,10 @@ DpopError DpopProofValidator::verify(
   }
 }
 
-DpopError DpopProofValidator::commit(
-    const VerifiedDpopProof& proof,
-    std::chrono::system_clock::time_point now) noexcept {
+DpopError DpopProofValidator::prepareCommit(
+    const VerifiedDpopProof& proof, std::chrono::system_clock::time_point now,
+    std::optional<ReplayEntry>& out) noexcept {
+  out.reset();
   try {
     if (!rateAllows(proof.key_thumbprint, now)) {
       CAT_LOG_WARN("DPoP proof rate exceeded for a client key");
@@ -602,10 +603,12 @@ DpopError DpopProofValidator::commit(
     }
     if (!proof.replay_detection) return DpopError::Ok;
     // Namespace the cti by key so one client cannot burn another's ids.
-    std::string key(reinterpret_cast<const char*>(proof.key_thumbprint.data()),
-                    proof.key_thumbprint.size());
-    key.append(reinterpret_cast<const char*>(proof.cti.data()),
-               proof.cti.size());
+    ReplayEntry entry;
+    entry.key.assign(
+        reinterpret_cast<const char*>(proof.key_thumbprint.data()),
+        proof.key_thumbprint.size());
+    entry.key.append(reinterpret_cast<const char*>(proof.cti.data()),
+                     proof.cti.size());
     // A proof stops being acceptable once `iat + window` has passed, so its
     // `cti` only needs retaining until then (plus one second for the
     // inclusive bound). Retaining per proof rather than for the relay's
@@ -615,21 +618,41 @@ DpopError DpopProofValidator::commit(
             .count();
     int64_t remaining = proof.iat - now_s + proof.window.count() + 1;
     remaining = std::clamp<int64_t>(remaining, 1, maxReplayRetention().count());
-    switch (store_->admit(key, now, std::chrono::seconds(remaining))) {
-      case ReplayAdmitResult::Admitted:
-        CAT_METRIC_INC(::catapult::metrics::names::kReplayAdmitted);
-        return DpopError::Ok;
-      case ReplayAdmitResult::Replay:
-        CAT_METRIC_INC(::catapult::metrics::names::kReplayHit);
-        return DpopError::Replay;
-      case ReplayAdmitResult::StoreExhausted:
-        CAT_METRIC_INC(::catapult::metrics::names::kReplayStoreExhausted);
-        CAT_LOG_ERROR("DPoP replay store exhausted; rejecting proof");
-        return DpopError::ReplayStoreExhausted;
-    }
+    entry.retention = std::chrono::seconds(remaining);
+    out = std::move(entry);
+    return DpopError::Ok;
   } catch (...) {
   }
   return DpopError::ReplayStoreExhausted;
+}
+
+DpopError DpopProofValidator::replayOutcome(ReplayAdmitResult r) noexcept {
+  switch (r) {
+    case ReplayAdmitResult::Admitted:
+      CAT_METRIC_INC(::catapult::metrics::names::kReplayAdmitted);
+      return DpopError::Ok;
+    case ReplayAdmitResult::Replay:
+      CAT_METRIC_INC(::catapult::metrics::names::kReplayHit);
+      return DpopError::Replay;
+    case ReplayAdmitResult::StoreExhausted:
+      break;
+  }
+  CAT_METRIC_INC(::catapult::metrics::names::kReplayStoreExhausted);
+  CAT_LOG_ERROR("DPoP replay store exhausted; rejecting proof");
+  return DpopError::ReplayStoreExhausted;
+}
+
+DpopError DpopProofValidator::commit(
+    const VerifiedDpopProof& proof,
+    std::chrono::system_clock::time_point now) noexcept {
+  std::optional<ReplayEntry> entry;
+  const DpopError e = prepareCommit(proof, now, entry);
+  if (e != DpopError::Ok || !entry) return e;
+  try {
+    return replayOutcome(store_->admit(entry->key, now, entry->retention));
+  } catch (...) {
+  }
+  return replayOutcome(ReplayAdmitResult::StoreExhausted);
 }
 
 DpopError DpopProofValidator::validate(

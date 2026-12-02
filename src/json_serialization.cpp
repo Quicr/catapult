@@ -88,10 +88,88 @@ static void to_json(nlohmann::json& j, const CatProofOfPossession& por) {
   }
 }
 
+static const char* nipKindName(CatNipEntry::Kind k) {
+  switch (k) {
+    case CatNipEntry::Kind::Address:
+      return "address";
+    case CatNipEntry::Kind::Prefix:
+      return "prefix";
+    case CatNipEntry::Kind::Asn:
+      return "asn";
+    case CatNipEntry::Kind::AsnRange:
+      return "asn_range";
+  }
+  return "address";
+}
+
 static void to_json(nlohmann::json& j, const CatNipEntry& entry) {
   j = nlohmann::json::object();
-  j["tag"] = entry.tag;
-  j["value_b64"] = bytes_to_b64(entry.value);
+  j["kind"] = nipKindName(entry.kind);
+  switch (entry.kind) {
+    case CatNipEntry::Kind::Prefix:
+      j["prefix_len"] = entry.prefix_len;
+      [[fallthrough]];
+    case CatNipEntry::Kind::Address:
+      j["tag"] = entry.tag;
+      j["value_b64"] = bytes_to_b64(entry.value);
+      break;
+    case CatNipEntry::Kind::Asn:
+      j["asn"] = entry.asn_lo;
+      break;
+    case CatNipEntry::Kind::AsnRange:
+      j["asn_lo"] = entry.asn_lo;
+      j["asn_hi"] = entry.asn_hi;
+      break;
+  }
+}
+
+// Strict: a `catnip` entry that cannot be represented exactly is an error,
+// never a silently different (narrower or broader) restriction.
+static CatNipEntry catNipFromJson(const nlohmann::json& e) {
+  auto bad = [](const char* why) -> InvalidClaimValueError {
+    return InvalidClaimValueError(std::string("JSON 'catnip' entry: ") + why);
+  };
+  if (!e.is_object() || !e.contains("kind") || !e["kind"].is_string()) {
+    throw bad("missing kind");
+  }
+  const auto kind = e["kind"].get<std::string>();
+  auto u32 = [&](const char* name) {
+    if (!e.contains(name) || !e[name].is_number_unsigned() ||
+        e[name].get<uint64_t>() > 0xFFFFFFFFull) {
+      throw bad("ASN must be a 32-bit unsigned number");
+    }
+    return static_cast<uint32_t>(e[name].get<uint64_t>());
+  };
+  if (kind == "asn") return CatNipEntry::asn(u32("asn"));
+  if (kind == "asn_range") {
+    const uint32_t lo = u32("asn_lo");
+    const uint32_t hi = u32("asn_hi");
+    if (lo > hi) throw bad("empty ASN range");
+    return CatNipEntry::asnRange(lo, hi);
+  }
+  if (kind != "address" && kind != "prefix") throw bad("unknown kind");
+  if (!e.contains("tag") || !e["tag"].is_number_unsigned() ||
+      !e.contains("value_b64") || !e["value_b64"].is_string()) {
+    throw bad("IP entry needs tag and value_b64");
+  }
+  const auto tag = e["tag"].get<uint64_t>();
+  const size_t width = tag == kRfc9164IPv4Tag   ? kRfc9164IPv4Bytes
+                       : tag == kRfc9164IPv6Tag ? kRfc9164IPv6Bytes
+                                                : 0;
+  auto value = b64_to_bytes(e["value_b64"].get<std::string>());
+  if (width == 0 || value.size() != width) throw bad("address size or tag");
+  if (kind == "address") return CatNipEntry{tag, std::move(value)};
+  if (!e.contains("prefix_len") || !e["prefix_len"].is_number_unsigned() ||
+      e["prefix_len"].get<uint64_t>() > width * 8) {
+    throw bad("prefix_len out of range");
+  }
+  const auto len = static_cast<uint8_t>(e["prefix_len"].get<uint64_t>());
+  for (size_t bit = len; bit < width * 8; ++bit) {
+    if (value[bit / 8] & (0x80u >> (bit % 8))) {
+      throw bad("bits set past the prefix length");
+    }
+  }
+  return CatNipEntry::prefix(tag, std::move(value), len);
 }
 
 static void to_json(nlohmann::json& j, const GeoAltitude& alt) {
@@ -185,7 +263,13 @@ void to_json(nlohmann::json& j, const CatClaims& claims) {
     to_json(j["catpor"], claims.catpor.value());
   }
   if (claims.catgeocoord.has_value()) {
-    to_json(j["catgeocoord"], claims.catgeocoord.value());
+    auto zones = nlohmann::json::array();
+    for (const auto& z : claims.catgeocoord.value()) {
+      nlohmann::json zj;
+      to_json(zj, z);
+      zones.push_back(std::move(zj));
+    }
+    j["catgeocoord"] = std::move(zones);
   }
   if (claims.geohash.has_value()) {
     to_json(j["geohash"], claims.geohash.value());
@@ -517,21 +601,34 @@ void from_json(const nlohmann::json& j, CatToken& token) {
       }
       token.cat.catpor = std::move(por);
     }
-    if (cat_json.contains("catgeocoord") &&
-        cat_json["catgeocoord"].is_object()) {
-      const auto& coord_json = cat_json["catgeocoord"];
-      if (coord_json.contains("lat") && coord_json.contains("lon")) {
-        double lat = coord_json["lat"].get<double>();
-        double lon = coord_json["lon"].get<double>();
+    if (cat_json.contains("catgeocoord")) {
+      // A zone list; a single zone object is accepted for older documents.
+      // An invalid zone is an error, never a silently dropped restriction.
+      const auto& gj = cat_json["catgeocoord"];
+      const auto zones =
+          gj.is_array() ? gj : nlohmann::json::array({gj});
+      std::vector<GeoCoordinate> list;
+      for (const auto& z : zones) {
+        if (!z.is_object() || !z.contains("lat") || !z["lat"].is_number() ||
+            !z.contains("lon") || !z["lon"].is_number()) {
+          throw InvalidClaimValueError("JSON 'catgeocoord' zone needs lat and lon");
+        }
         std::optional<double> radius;
-        if (coord_json.contains("radius") && coord_json["radius"].is_number()) {
-          radius = coord_json["radius"].get<double>();
+        if (z.contains("radius")) {
+          if (!z["radius"].is_number()) {
+            throw InvalidClaimValueError("JSON 'catgeocoord' radius must be a number");
+          }
+          radius = z["radius"].get<double>();
         }
-        auto coord = GeoCoordinate::createSafe(lat, lon, radius);
-        if (coord.has_value()) {
-          token.cat.catgeocoord = coord.value();
-        }
+        auto coord = GeoCoordinate::createSafe(z["lat"].get<double>(),
+                                               z["lon"].get<double>(), radius);
+        if (!coord) throw InvalidClaimValueError("JSON 'catgeocoord' out of range");
+        list.push_back(*coord);
       }
+      if (list.empty()) {
+        throw InvalidClaimValueError("JSON 'catgeocoord' has no zones");
+      }
+      token.cat.catgeocoord = std::move(list);
     }
     if (cat_json.contains("geohash")) {
       const auto& g = cat_json["geohash"];
@@ -556,14 +653,7 @@ void from_json(const nlohmann::json& j, CatToken& token) {
     if (cat_json.contains("catnip") && cat_json["catnip"].is_array()) {
       std::vector<CatNipEntry> entries;
       for (const auto& e : cat_json["catnip"]) {
-        CatNipEntry entry;
-        if (e.contains("tag") && e["tag"].is_number_unsigned()) {
-          entry.tag = e["tag"].get<uint64_t>();
-        }
-        if (e.contains("value_b64") && e["value_b64"].is_string()) {
-          entry.value = b64_to_bytes(e["value_b64"].get<std::string>());
-        }
-        entries.push_back(std::move(entry));
+        entries.push_back(catNipFromJson(e));
       }
       token.cat.catnip = std::move(entries);
     }

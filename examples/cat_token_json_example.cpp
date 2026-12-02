@@ -53,7 +53,7 @@ CatToken create_sample_token() {
   auto coord = GeoCoordinate::createSafe(37.7749, -122.4194);  // San Francisco
   if (coord.has_value()) {
     coord->radius = 100.0;
-    token.cat.catgeocoord = coord.value();
+    token.cat.catgeocoord = std::vector<GeoCoordinate>{coord.value()};
   }
   token.cat.geohash = GeohashClaimValue{std::string{"9q8yy"}};
   token.cat.catgeoalt = GeoAltitude{50};  // meters
@@ -391,7 +391,7 @@ void show_claim_type_examples() {
   auto coord = GeoCoordinate::createSafe(40.7128, -74.0060);  // NYC
   if (coord.has_value()) {
     coord->radius = 50.0;
-    geo_token.cat.catgeocoord = coord.value();
+    geo_token.cat.catgeocoord = std::vector<GeoCoordinate>{coord.value()};
   }
   geo_token.cat.geohash = GeohashClaimValue{std::string{"dr5reg"}};
   geo_token.cat.catgeoalt = GeoAltitude{10};

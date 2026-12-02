@@ -622,16 +622,22 @@ TEST_SUITE("CWT Signing Integration Tests") {
     // wraps a Sign1-shaped body under tag 17 (Mac0) or 16 (Encrypt0) —
     // whether by bug or by intent — validation must reject it before
     // signature dispatch to prevent envelope-confusion attacks (HN-01).
-    // The current encoder emits untagged CWTs, so tests here synthesize
-    // the tagged variants by prepending the CBOR tag prefix.
+    // The encoder emits tagged CWTs; tests here strip the one-byte tag and
+    // synthesize the other tagged variants by prepending a CBOR tag prefix.
     CatToken token;
     token.core.iss = "tag-binding-test";
 
     Es256Algorithm es256;
     Cwt cwt(ALG_ES256, token);
-    auto sign1Body = cwt.createCwt(CwtMode::Signed, es256);
-    REQUIRE(sign1Body.size() >= 1);
-    REQUIRE(sign1Body[0] == 0x84);  // 4-element definite array, no tag
+    auto emitted = cwt.createCwt(CwtMode::Signed, es256);
+    REQUIRE(emitted.size() >= 2);
+    REQUIRE(emitted[0] == 0xd2);  // tag 18, COSE_Sign1
+    std::vector<uint8_t> sign1Body(emitted.begin() + 1, emitted.end());
+    REQUIRE(sign1Body[0] == 0x84);  // 4-element definite array
+
+    SUBCASE("Untagged Sign1 is still accepted") {
+      CHECK_NOTHROW(Cwt::validateCwt(sign1Body, es256));
+    }
 
     auto withTag = [](uint8_t tag, const std::vector<uint8_t>& body) {
       std::vector<uint8_t> out;
@@ -660,7 +666,9 @@ TEST_SUITE("CWT Signing Integration Tests") {
     SUBCASE("Mac0 body labelled as Sign1 (0xd2) is rejected") {
       HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 0xAB));
       Cwt macCwt(ALG_HMAC256_256, token);
-      auto macBody = macCwt.createCwt(CwtMode::MACed, hmac);
+      auto macTagged = macCwt.createCwt(CwtMode::MACed, hmac);
+      REQUIRE(macTagged[0] == 0xd1);  // tag 17, COSE_Mac0
+      std::vector<uint8_t> macBody(macTagged.begin() + 1, macTagged.end());
       auto tampered = withTag(0xd2, macBody);
       CHECK_THROWS(Cwt::validateCwt(tampered, hmac));
     }
@@ -673,7 +681,11 @@ TEST_SUITE("CWT Signing Integration Tests") {
     Es256Algorithm es256;
     Cwt cwt(ALG_ES256, token);
     cwt.addSignature(es256);
-    auto cwtBytes = cwt.createCwt(CwtMode::MultiSigned, es256);
+    auto emitted = cwt.createCwt(CwtMode::MultiSigned, es256);
+    REQUIRE(emitted.size() > 2);
+    REQUIRE(emitted[0] == 0xd8);  // tag 98, COSE_Sign
+    REQUIRE(emitted[1] == 0x62);
+    std::vector<uint8_t> cwtBytes(emitted.begin() + 2, emitted.end());
 
     std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
         algorithms;

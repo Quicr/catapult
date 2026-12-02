@@ -186,6 +186,61 @@ Bind each issuer key to its issuer with
 `StaticKeyResolver::add(kid, alg, key, {"https://issuer.example"})` so one
 issuer's key cannot mint tokens for another.
 
+## Asynchronous admission (event-loop relays)
+
+`intoValidated()` is synchronous: with a networked replay or usage store,
+the calling thread waits for the round trip. A relay that runs connections
+on an event loop admits in two phases instead:
+
+| Phase | Call | Work | Side effects |
+|---|---|---|---|
+| 1 | `prepareAdmission(token, ctx)` | every check, including the DPoP signature; throws like `validate()` | none |
+| 2 | `commitAdmission(pending, done)` | DPoP proof `cti`, then the `catreplay` binding, through `AsyncReplayStore` / `AsyncUsageStateHook` | the two writes |
+
+`admitAsync(token, ctx, done)` runs both phases. `revalidateAsync()` runs the
+checks inline and the revocation lookup through the async usage store.
+
+```cpp
+MoqtRelayProfile profile;
+// ... issuers, audiences, dpop (for proof verification) ...
+profile.async_replay = my_redis_replay;   // implements AsyncReplayStore
+profile.async_usage  = my_redis_usage;    // implements AsyncUsageStateHook
+auto validator = CatTokenValidator::forMoqtRelay(profile);
+
+// on the event loop
+validator.admitAsync(std::move(token), ctx,
+    [loop, conn](Result<ValidatedCatToken, CatErrorCode> r) {
+      // may run on a store I/O thread: hop back to the loop
+      loop->post([conn, r = std::move(r)]() mutable { conn->onAdmission(std::move(r)); });
+    });
+```
+
+Guarantees:
+
+* `done` runs **exactly once**: inline when nothing needs a store or a check
+  fails, otherwise on the thread that completes the last store operation.
+  A store that completes twice, or throws, cannot run it twice.
+* Nothing is written unless every check passes, and the order of writes is
+  the same as the synchronous path. A dropped `PendingAdmission` records
+  nothing; a moved-from one fails to commit.
+* Store failures, timeouts and exceptions complete as rejections (fail
+  closed).
+* The operation owns what it needs, so the validator may be destroyed while
+  a commit is in flight.
+* When async stores are configured, the fleet gate checks them, and
+  synchronous admission of a token that would need them throws
+  `MissingRequiredClaimError`, so nothing falls back to a store the other
+  relays don't share.
+* Without async stores, `commitAdmission` uses the synchronous stores
+  inline. `InlineAsyncReplayStore` / `InlineAsyncUsageStateHook` adapt a
+  synchronous store to the async interface but do not make it non-blocking.
+
+Store implementations receive `string_view` arguments that are valid only
+during the call, must complete with `StoreExhausted` (or `true` for
+`isRevokedAsync`) on any failure, including a timeout, and must not stay
+silent. Per-operation semantics are the same as the synchronous stores
+(`docs/operations.md` §7).
+
 ## Revalidating ongoing streams
 
 When `ValidatedCatToken::revalidationInterval()` is set, call

@@ -193,8 +193,8 @@ TEST_SUITE("Deterministic CBOR (RFC 8949 §4.2)") {
     t.cat.catpor = CatProofOfPossession{0.5, {1}, std::nullopt};
     auto bytes = Cwt(ALG_HMAC256_256, t).encodePayload();
     auto back = Cwt::decodePayload(bytes);
-    CHECK(back.cat.catgeocoord->lat == 1.5);
-    CHECK(back.cat.catgeocoord->lon == -0.25);
+    CHECK(back.cat.catgeocoord->front().lat == 1.5);
+    CHECK(back.cat.catgeocoord->front().lon == -0.25);
     CHECK(back.cat.catpor->probability == 0.5);
   }
 }
@@ -389,6 +389,65 @@ TEST_SUITE("Fleet deployment gate") {
     p.usage = std::make_shared<InMemoryUsageState>();
     CHECK_THROWS_AS(CatTokenValidator::forMoqtRelay(p),
                     InsufficientBackendCapabilitiesError);
+  }
+}
+
+TEST_SUITE("CTA-5007-B catdpop and catgeocoord") {
+  // { 8: {5: ckt}, 321: <settings> }
+  std::vector<uint8_t> dpopToken(const std::vector<uint8_t>& settings) {
+    std::vector<uint8_t> p = {0xa2, 0x08, 0xa1, 0x05, 0x58, 0x20};
+    p.insert(p.end(), 32, 0x11);
+    p.insert(p.end(), {0x19, 0x01, 0x41});
+    p.insert(p.end(), settings.begin(), settings.end());
+    return p;
+  }
+
+  TEST_CASE("catdpop: window optional, unknown keys ignored unless critical") {
+    // {1: 1}: no window, the relay default applies.
+    auto t = Cwt::decodePayload(dpopToken({0xa1, 0x01, 0x01}));
+    CHECK_FALSE(t.dpop.catdpop->window_seconds.has_value());
+    // {0: 60, 7: 1}: an unknown, non-critical key is ignored.
+    CHECK_NOTHROW(Cwt::decodePayload(dpopToken({0xa2, 0x00, 0x18, 0x3c, 0x07, 0x01})));
+    // {-1: [7], 7: 1}: the unknown key is critical, so the token is rejected.
+    CHECK_THROWS_AS(
+        Cwt::decodePayload(dpopToken({0xa2, 0x07, 0x01, 0x20, 0x81, 0x07})),
+        InvalidClaimValueError);
+    // crit may not list the keys every recipient already understands.
+    CHECK_THROWS(Cwt::decodePayload(dpopToken({0xa1, 0x20, 0x81, 0x00})));
+    // window 0 is meaningless.
+    CHECK_THROWS(Cwt::decodePayload(dpopToken({0xa1, 0x00, 0x00})));
+  }
+
+  TEST_CASE("catgeocoord: the draft's zone-list vector") {
+    // {317: [[37.7749, -122.4194, 100]]} from cbor_geographic_claims.
+    const std::vector<uint8_t> payload = {
+        0xa1, 0x19, 0x01, 0x3d, 0x81, 0x83, 0xfb, 0x40, 0x42, 0xe3, 0x2f,
+        0xec, 0x56, 0xd5, 0xd0, 0xfb, 0xc0, 0x5e, 0x9a, 0xd7, 0x73, 0x18,
+        0xfc, 0x50, 0x18, 0x64};
+    auto t = Cwt::decodePayload(payload);
+    REQUIRE(t.cat.catgeocoord.has_value());
+    REQUIRE(t.cat.catgeocoord->size() == 1);
+    CHECK(t.cat.catgeocoord->front().radius == 100.0);
+    CHECK(Cwt(ALG_HMAC256_256, t).encodePayload() == payload);
+  }
+
+  TEST_CASE("catgeocoord: a request inside any zone is accepted") {
+    CatToken t;
+    t.core.exp = nowS() + 600;
+    t.withGeoCoordinate(48.8566, 2.3522, 5000.0);   // Paris
+    t.withGeoCoordinate(51.5074, -0.1278, 5000.0);  // London
+    CatTokenValidator v;
+    PolicyContext london;
+    london.client_location = PolicyContext::GeoPoint{51.51, -0.13};
+    CHECK_NOTHROW(v.validate(t, london));
+    PolicyContext berlin;
+    berlin.client_location = PolicyContext::GeoPoint{52.52, 13.405};
+    CHECK_THROWS_AS(v.validate(t, berlin), GeographicValidationError);
+  }
+
+  TEST_CASE("Builder refuses an out-of-range zone instead of dropping it") {
+    CHECK_THROWS_AS(CatToken::builder().geoCoordinate(95.0, 0.0, 10.0),
+                    InvalidClaimValueError);
   }
 }
 
@@ -647,3 +706,45 @@ TEST_SUITE("Issuer-bound keys and the relay preset") {
     CHECK_THROWS_AS(v.validate(t, setup), InvalidAudienceError);
   }
 }
+
+#ifdef CATAPULT_ENABLE_JSON
+#include "catapult/json_serialization.hpp"
+
+TEST_SUITE("JSON round-trips keep restrictions exact") {
+  TEST_CASE("Every catnip form and geo zone survives JSON unchanged") {
+    CatToken t;
+    t.core.exp = nowS() + 600;
+    t.cat.catnip = std::vector<CatNipEntry>{
+        CatNipEntry{kRfc9164IPv4Tag, {192, 168, 1, 100}},
+        CatNipEntry::prefix(kRfc9164IPv4Tag, {10, 0, 0, 0}, 8),
+        CatNipEntry::prefix(kRfc9164IPv6Tag,
+                            {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                             0, 0},
+                            32),
+        CatNipEntry::asn(64512), CatNipEntry::asnRange(64512, 64768)};
+    t.withGeoCoordinate(48.8566, 2.3522, 5000.0);
+    t.withGeoCoordinate(51.5074, -0.1278);
+
+    nlohmann::json j;
+    json_serialization::to_json(j, t);
+    CatToken back;
+    json_serialization::from_json(j, back);
+    // The CBOR encodings are identical, so no restriction changed.
+    CHECK(Cwt(ALG_HMAC256_256, back).encodePayload() ==
+          Cwt(ALG_HMAC256_256, t).encodePayload());
+  }
+
+  TEST_CASE("Malformed restriction JSON is rejected, not dropped") {
+    auto load = [](const char* text) {
+      CatToken t;
+      json_serialization::from_json(nlohmann::json::parse(text), t);
+      return t;
+    };
+    CHECK_THROWS(load(R"({"cat":{"catnip":[{"tag":52,"value_b64":"wKgBZA"}]}})"));
+    CHECK_THROWS(load(R"({"cat":{"catnip":[{"kind":"prefix","tag":52,"value_b64":"CgAAAQ","prefix_len":8}]}})"));
+    CHECK_THROWS(load(R"({"cat":{"catnip":[{"kind":"asn_range","asn_lo":9,"asn_hi":1}]}})"));
+    CHECK_THROWS(load(R"({"cat":{"catgeocoord":[{"lat":95,"lon":0}]}})"));
+    CHECK_THROWS(load(R"({"cat":{"catgeocoord":[]}})"));
+  }
+}
+#endif

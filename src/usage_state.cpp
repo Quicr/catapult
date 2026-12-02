@@ -4,6 +4,7 @@
 
 #include <sstream>
 
+#include "catapult/async_store.hpp"
 #include "catapult/replay_store.hpp"
 
 namespace catapult {
@@ -40,9 +41,9 @@ std::string usageStateKey(std::optional<std::string_view> iss,
   return out;
 }
 
-void requireFleetCapableUsageBackend(const UsageStateHook& hook,
-                                     FleetRequirements requirements) {
-  const auto caps = hook.capabilities();
+namespace {
+void requireUsageCapabilities(const StoreCapabilities& caps,
+                              FleetRequirements requirements) {
   const bool ok = (!requirements.require_cluster_atomicity ||
                    caps.atomicity == StoreAtomicity::ClusterWide) &&
                   (!requirements.require_persistent ||
@@ -62,6 +63,17 @@ void requireFleetCapableUsageBackend(const UsageStateHook& hook,
           "requirement — see FC-4 in docs/security-invariants.md.";
     throw InsufficientBackendCapabilitiesError(os.str());
   }
+}
+}  // namespace
+
+void requireFleetCapableUsageBackend(const UsageStateHook& hook,
+                                     FleetRequirements requirements) {
+  requireUsageCapabilities(hook.capabilities(), requirements);
+}
+
+void requireFleetCapableUsageBackend(const AsyncUsageStateHook& hook,
+                                     FleetRequirements requirements) {
+  requireUsageCapabilities(hook.capabilities(), requirements);
 }
 
 InMemoryUsageState::InMemoryUsageState(std::size_t max_entries,

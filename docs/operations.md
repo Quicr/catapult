@@ -86,6 +86,7 @@ and alert at 70% of capacity.
 | `MissingRequiredClaimError` naming a context field | Relay not supplying a request fact that tokens now carry | Populate the field; do not strip the claim |
 | `TokenRevalidationRequiredError` | Issuer started using `moqt-reval` shorter than `min_revalidation` | Lower `min_revalidation` (and the revalidation timer) or ask the issuer to lengthen it |
 | Shared store unavailable | Backend outage | The library fails closed (`StoreExhausted`); admission stops for `catreplay` / DPoP tokens until it recovers. Do not fail open |
+| Admissions pending, never completing | Async adapter without a deadline | Complete every backend call with `StoreExhausted` on timeout (§7) |
 
 ## 6. Rollout and rollback
 
@@ -127,6 +128,15 @@ Keys are `usageStateKey(iss, cti)` (32 raw bytes).
 | `revoke(key)` | Permanent revocation (operator) | `SET rev:key 1` |
 | `isRevoked(key, now)` | Read-only; on backend error answer **true** (fail closed) | `EXISTS rev:key` |
 | errors | `StoreExhausted`, never `Admitted` | — |
+
+### Asynchronous adapters
+
+Event-loop relays implement `AsyncReplayStore` / `AsyncUsageStateHook`
+(`include/catapult/async_store.hpp`) with the same semantics, completing
+through a callback, and admit with `admitAsync()`
+(`docs/moqt_scope_design.md`, "Asynchronous admission"). Give every
+backend call a deadline and complete with `StoreExhausted` when it passes:
+a completion that never arrives leaves the request pending forever.
 
 `examples/fleet_adapter_integration.cpp` shows the adapter shape around a
 `Backend` interface; replace its fake backend with the real one and run its

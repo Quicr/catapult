@@ -7,10 +7,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <ranges>
 #include <unordered_set>
+#include <utility>
 
+#include "async_store.hpp"
 #include "authorization_policy.hpp"
 #include "crypto.hpp"
 #include "dpop.hpp"
@@ -86,6 +89,68 @@ class ValidatedCatToken {
 };
 
 /**
+ * @brief A token that passed every check but whose replay and usage state
+ *        is not yet recorded.
+ *
+ * Produced by `CatTokenValidator::prepareAdmission()` and consumed by
+ * `commitAdmission()`. Move-only; dropping it admits nothing and records
+ * nothing.
+ */
+class PendingAdmission {
+ public:
+  PendingAdmission(const PendingAdmission&) = delete;
+  PendingAdmission& operator=(const PendingAdmission&) = delete;
+  // A moved-from admission is disarmed: committing it fails instead of
+  // admitting its (moved-out, empty) token.
+  PendingAdmission(PendingAdmission&& o) noexcept
+      : token_(std::move(o.token_)),
+        dpop_(std::move(o.dpop_)),
+        usage_(std::move(o.usage_)),
+        now_(o.now_),
+        started_(o.started_),
+        armed_(std::exchange(o.armed_, false)) {}
+  PendingAdmission& operator=(PendingAdmission&& o) noexcept {
+    if (this != &o) {
+      token_ = std::move(o.token_);
+      dpop_ = std::move(o.dpop_);
+      usage_ = std::move(o.usage_);
+      now_ = o.now_;
+      started_ = o.started_;
+      armed_ = std::exchange(o.armed_, false);
+    }
+    return *this;
+  }
+  ~PendingAdmission() = default;
+
+  /// True when commit needs the DPoP replay store or the usage store.
+  [[nodiscard]] bool needsStore() const noexcept {
+    return armed_ && (dpop_.has_value() || usage_.has_value());
+  }
+
+ private:
+  friend class CatTokenValidator;
+  struct UsagePlan {
+    std::string key;      ///< `usageStateKey(iss, cti)`
+    std::string binding;  ///< relay instance + connection id (`catreplay` 1)
+    CatReplayMode mode = CatReplayMode::None;
+    std::optional<std::chrono::system_clock::time_point> retain_until;
+  };
+  PendingAdmission() = default;
+  CatToken token_;
+  std::optional<VerifiedDpopProof> dpop_;
+  std::optional<UsagePlan> usage_;
+  std::chrono::system_clock::time_point now_{};
+  std::chrono::steady_clock::time_point started_{};
+  bool armed_ = false;  ///< set only by a successful prepareAdmission()
+};
+
+/// Completion of an asynchronous admission; called exactly once.
+using AdmissionDone =
+    std::function<void(Result<ValidatedCatToken, CatErrorCode>)>;
+/// Completion of an asynchronous revalidation; `SUCCESS` or the reason.
+using RevalidationDone = std::function<void(CatErrorCode)>;
+
+/**
  * @brief Validator for CAT tokens with configurable validation rules
  */
 /**
@@ -120,6 +185,11 @@ struct MoqtRelayProfile {
   std::optional<std::string> relay_instance_id;
   /// See `CatTokenValidator::withRequestTimeTolerance()`.
   std::chrono::seconds request_time_tolerance{60};
+  /// Asynchronous stores for event-loop relays (`admitAsync()`). When set,
+  /// the fleet gate checks these instead of the synchronous stores, and
+  /// synchronous admission refuses tokens that would need them.
+  std::shared_ptr<AsyncReplayStore> async_replay;
+  std::shared_ptr<AsyncUsageStateHook> async_usage;
 };
 
 class CatTokenValidator {
@@ -167,6 +237,11 @@ class CatTokenValidator {
   std::shared_ptr<DpopProofValidator> dpop_validator_;
   ///< Verifies DPoP proofs for tokens carrying `cnf`. Without one, every
   ///< DPoP-bound token is rejected.
+  std::shared_ptr<AsyncReplayStore> async_replay_;
+  std::shared_ptr<AsyncUsageStateHook> async_usage_;
+  ///< Stores for `commitAdmission()`. When set, they replace the DPoP
+  ///< validator's replay store / `usage_state_` for asynchronous admission,
+  ///< and synchronous admission of a token that needs them fails closed.
   std::optional<std::chrono::milliseconds> min_reval_interval_;
   ///< Shortest `moqt-reval` interval this relay can honour. Unset means
   ///< the relay does not revalidate, so every token with a non-zero
@@ -347,6 +422,57 @@ class CatTokenValidator {
    */
   CatTokenValidator& withDpopValidator(
       std::shared_ptr<DpopProofValidator> validator);
+
+  /**
+   * @brief Record DPoP proof `cti`s through an asynchronous store.
+   *
+   * Used by `commitAdmission()` / `admitAsync()` in place of the DPoP
+   * validator's synchronous replay store; the validator still verifies
+   * proofs and applies the per-key rate limit. Synchronous admission of a
+   * DPoP token then throws, so a relay cannot fall back to a store its
+   * siblings do not share.
+   */
+  CatTokenValidator& withAsyncReplayStore(
+      std::shared_ptr<AsyncReplayStore> store);
+
+  /// Asynchronous `catreplay` store; see `withAsyncReplayStore()`.
+  CatTokenValidator& withAsyncUsageStore(
+      std::shared_ptr<AsyncUsageStateHook> store);
+
+  /**
+   * @brief Phase 1 of asynchronous admission: every check, no side effects.
+   *
+   * Runs exactly the checks of `intoValidated(token, context)`, including
+   * DPoP proof verification, and throws the same errors, but records no
+   * replay or usage state. CPU-only; safe on an event loop. The context is
+   * not retained.
+   */
+  [[nodiscard]] PendingAdmission prepareAdmission(
+      CatToken token, const PolicyContext& context) const;
+
+  /**
+   * @brief Phase 2: record the DPoP proof `cti`, then the `catreplay`
+   *        binding, and complete.
+   *
+   * `done` is called exactly once, on the thread that completes the last
+   * store operation (possibly inline, before this returns). A pending
+   * admission that needs no store completes inline. The validator may be
+   * destroyed before `done` runs; the stores it was configured with are
+   * kept alive by the operation. Without asynchronous stores, the
+   * synchronous ones are used inline.
+   */
+  void commitAdmission(PendingAdmission pending, AdmissionDone done) const;
+
+  /// `prepareAdmission()` then `commitAdmission()`; a check failure
+  /// completes `done` inline with its error code.
+  void admitAsync(CatToken token, const PolicyContext& context,
+                  AdmissionDone done) const;
+
+  /// Asynchronous `revalidate()`: the checks run inline, then the
+  /// revocation lookup goes through the asynchronous usage store.
+  void revalidateAsync(const ValidatedCatToken& token,
+                       const PolicyContext& context,
+                       RevalidationDone done) const;
 
   /**
    * @brief Declare that this relay revalidates tokens with `moqt-reval`.
@@ -575,8 +701,20 @@ class CatTokenValidator {
   std::optional<VerifiedDpopProof> verifyDpop(const CatToken& token,
                                               const PolicyContext& ctx,
                                               int64_t now) const;
-  void commitUsage(const CatToken& token, const PolicyContext& ctx,
-                   std::chrono::system_clock::time_point now) const;
+  // Every check of `validate()` up to, not including, the state writes.
+  // Returns the verified proof (admission only) and the clock reading.
+  struct Checked {
+    std::optional<VerifiedDpopProof> dpop;
+    std::chrono::system_clock::time_point now;
+  };
+  Checked checkAll(const CatToken& token, const PolicyContext& context,
+                   Mode mode) const;
+  // The `catreplay` write admission needs; throws if it cannot be made.
+  std::optional<PendingAdmission::UsagePlan> planUsage(
+      const CatToken& token, const PolicyContext& ctx,
+      bool store_available) const;
+  // Revocation lookup key for revalidation, if the token has one.
+  std::optional<std::string> revocationKey(const CatToken& token) const;
   // Returns false when a hook rejects; throws when `throw_on_reject` or
   // when enforcement is impossible (no hook, missing required context).
   bool applyPolicy(const CatToken& token, const PolicyContext& ctx,

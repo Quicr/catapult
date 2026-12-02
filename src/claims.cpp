@@ -66,7 +66,9 @@ CatToken& CatToken::withProofOfPossession(CatProofOfPossession por) {
 
 CatToken& CatToken::withGeoCoordinate(double lat, double lon,
                                       std::optional<double> radius) {
-  cat.catgeocoord = GeoCoordinate(lat, lon, radius);
+  // Each call adds a zone; the request may be in any of them.
+  if (!cat.catgeocoord) cat.catgeocoord.emplace();
+  cat.catgeocoord->emplace_back(lat, lon, radius);
   return *this;
 }
 

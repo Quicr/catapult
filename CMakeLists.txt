@@ -7,7 +7,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
     "Remove CMakeCache.txt and CMakeFiles/ from the source tree before retrying.")
 endif()
 
-project(catapult VERSION 2.0.0 LANGUAGES C CXX)
+project(catapult VERSION 3.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -424,6 +424,7 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     # Create test executable
     set(CATAPULT_TEST_SOURCES
         tests/main.cpp
+        tests/async_admission.cpp
         tests/authorization_policy.cpp
         tests/base64.cpp
         tests/claims.cpp

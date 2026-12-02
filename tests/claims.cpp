@@ -84,10 +84,10 @@ TEST_CASE("CatToken CAT claims") {
     CHECK(token.cat.cattpk->size() == 4);
 
     REQUIRE(token.cat.catgeocoord.has_value());
-    CHECK(token.cat.catgeocoord->lat == doctest::Approx(37.7749));
-    CHECK(token.cat.catgeocoord->lon == doctest::Approx(-122.4194));
-    REQUIRE(token.cat.catgeocoord->radius.has_value());
-    CHECK(*token.cat.catgeocoord->radius == doctest::Approx(100.0));
+    CHECK(token.cat.catgeocoord->front().lat == doctest::Approx(37.7749));
+    CHECK(token.cat.catgeocoord->front().lon == doctest::Approx(-122.4194));
+    REQUIRE(token.cat.catgeocoord->front().radius.has_value());
+    CHECK(*token.cat.catgeocoord->front().radius == doctest::Approx(100.0));
 
     REQUIRE(token.cat.catnip.has_value());
     CHECK(token.cat.catnip->size() == 2);

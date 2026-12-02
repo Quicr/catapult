@@ -282,6 +282,24 @@ class DpopProofValidator {
       const VerifiedDpopProof& proof,
       std::chrono::system_clock::time_point now) noexcept;
 
+  /// The replay-store write `commit()` would make, for callers that perform
+  /// it themselves (e.g. through an `AsyncReplayStore`).
+  struct ReplayEntry {
+    std::string key;                ///< namespaced by the proof key
+    std::chrono::seconds retention{1};
+  };
+
+  /// First half of `commit()`: applies the per-key rate limit and, when
+  /// the proof needs replay detection, sets `out` to the entry to record.
+  /// The caller then records it and maps the result with
+  /// `replayOutcome()`.
+  [[nodiscard]] DpopError prepareCommit(
+      const VerifiedDpopProof& proof, std::chrono::system_clock::time_point now,
+      std::optional<ReplayEntry>& out) noexcept;
+
+  /// Map a replay-store result to the `commit()` outcome (with metrics).
+  [[nodiscard]] static DpopError replayOutcome(ReplayAdmitResult r) noexcept;
+
   /// `verify` followed by `commit`.
   [[nodiscard]] DpopError validate(
       std::span<const uint8_t> proof_bytes,
