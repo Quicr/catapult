@@ -108,6 +108,9 @@ has no rollback.
 | Backend throws | DPoP: `ReplayStoreExhausted`; usage: admission aborts |
 | `isRevoked()` cannot reach its backend | Must answer `true` |
 | `PolicyCache` hit | Still runs DPoP and `cti` admission (FC-6) |
+| Async store completes with `StoreExhausted`, throws, or completes twice | Rejected; the second completion is ignored |
+| Async store never completes | Request stays pending: adapters must enforce a deadline (§4.5) |
+| Validator has async stores, caller uses synchronous `validate()` on a DPoP / `catreplay` token | Rejected (`MissingRequiredClaimError`); never falls back to a local store |
 
 A store outage therefore stops admission of DPoP and `catreplay` tokens. It
 never lets them through unchecked.
@@ -211,6 +214,64 @@ connection".
 * **Not yet verified.** No shared backend ships in-tree;
   `examples/fleet_adapter_integration.cpp` shows the adapter shape. The
   multi-relay race test on `catreplay` = 1 is part of production gate 8.
+
+### 4.5 Synchronous vs asynchronous stores
+
+The guarantees above do not depend on how the store is called. What changes
+is who waits for the round trip.
+
+| | Synchronous (`ReplayStore`, `UsageStateHook`) | Asynchronous (`AsyncReplayStore`, `AsyncUsageStateHook`) |
+|---|---|---|
+| Entry point | `intoValidated()` / `validate()` | `admitAsync()`, or `prepareAdmission()` + `commitAdmission()` |
+| Calling thread during a store round trip | Blocked | Free; the result arrives through a callback |
+| Fits | Thread-per-request relays, worker pools, in-memory stores | Event-loop relays (one thread, many connections) with a networked store |
+| Store round trips per admission | 0–2 | 0–2, the same |
+| Revalidation | `revalidate()` | `revalidateAsync()` |
+
+**How the async path keeps the same guarantees.** Admission is split at
+the point where the synchronous path starts writing:
+
+1. `prepareAdmission()` runs every check (temporal, issuer and audience,
+   DPoP signature and binding, composites, policy, restrictions, scope, and
+   the `catreplay` preconditions such as `connection_id`) and writes
+   nothing. A request that fails here consumes neither the proof nor the
+   token, exactly as in the synchronous path.
+2. `commitAdmission()` performs only the two writes, in the same order:
+   the DPoP proof `cti` (after the per-key rate limit), then the
+   `catreplay` binding. A failed first write skips the second.
+
+Further properties:
+
+* **Exactly one completion.** The callback runs once: inline when nothing
+  needs a store, otherwise on the thread that completes the last write.
+  Duplicate completions and complete-then-throw are ignored.
+* **Fails closed.** `StoreExhausted`, an exception, or a revocation lookup
+  that answers `true` on error are all rejections.
+* **No silent downgrade.** With async stores configured, the fleet gate
+  checks those stores, and synchronous admission of a token that needs a
+  store throws instead of using the DPoP validator's in-process store.
+* **Lifetime.** The in-flight operation owns the stores and the token, so a
+  validator can be replaced (for example on config reload) while commits
+  are pending.
+* **A moved-from `PendingAdmission` cannot commit**, so an empty token is
+  never admitted.
+
+**What the adapter owns.**
+
+* **A deadline on every backend call.** The library has no timer of its
+  own. A completion that never arrives leaves the request pending, and
+  the client sees a hung SUBSCRIBE rather than an error. Complete with
+  `StoreExhausted` (or `true` for `isRevokedAsync`) when the deadline
+  passes.
+* **Copy the arguments.** `string_view` arguments are valid only during
+  the call.
+* **Hop back to the loop.** Completions can arrive on the client library's
+  I/O threads. Post the result back to the connection's loop before
+  touching connection state.
+
+`examples/async_relay_admission.cpp` is a runnable version: one event-loop
+thread, a simulated networked KV with per-call deadlines, DPoP and
+`catreplay` = 1 admission, revalidation, and a backend stall failing closed.
 
 ## 5. Choosing a configuration
 
@@ -378,6 +439,29 @@ class RedisReplayStore final : public ReplayStore {
 //   every error     -> StoreExhausted, never Admitted
 ```
 
+**Event-loop relays** implement the async interfaces instead. Same Redis
+commands, a callback instead of a return value, and a deadline on each
+call:
+
+```cpp
+class RedisAsyncReplayStore final : public AsyncReplayStore {
+ public:
+  void admitAsync(std::string_view key, Clock::time_point,
+                  std::chrono::seconds window, Done done) override {
+    auto finish = withDeadline(20ms, ReplayAdmitResult::StoreExhausted,
+                               std::move(done));        // exactly-once
+    redis_->setNxPxAsync("dpop:{" + hex(key) + "}", window,  // copies key
+        [finish](std::optional<bool> set) {             // on an I/O thread
+          if (!set) return finish(ReplayAdmitResult::StoreExhausted);
+          finish(*set ? ReplayAdmitResult::Admitted : ReplayAdmitResult::Replay);
+        });
+  }
+  // capabilities() as above
+};
+// RedisAsyncUsageStore : AsyncUsageStateHook, same scripts as RedisUsageStore;
+// isRevokedAsync completes `true` on error or timeout.
+```
+
 Both adapters report `Persistent`. `MoqtRelayProfile` applies one
 `FleetRequirements` to both stores, and its default requires persistence, so
 an ephemeral DPoP store fails the startup gate unless you relax
@@ -446,6 +530,30 @@ std::optional<ValidatedCatToken> Relay::admit(const Connection& conn,
     log_.info("reject: {}", e.what());
   }
   return std::nullopt;  // send the MOQT error for this request
+}
+```
+
+On an event loop, the same admission without blocking the loop thread
+(set `p.async_replay` / `p.async_usage` at startup instead of `p.usage`):
+
+```cpp
+void Relay::admitAsync(ConnectionPtr conn, MoqtMessage msg) {
+  PolicyContext ctx = contextFor(*conn, msg);           // as above
+  CatToken token;
+  try {
+    token = Cwt::validateCwt(conn->token_bytes, issuer_keys_).payload;
+  } catch (const CatError& e) {
+    return conn->reject(msg, e.errorCode());
+  }
+  // Checks run now, on the loop; only the store writes are asynchronous.
+  validator_.admitAsync(std::move(token), ctx,
+      [loop = loop_, conn, msg](Result<ValidatedCatToken, CatErrorCode> r) {
+        auto res = std::make_shared<decltype(r)>(std::move(r));
+        loop->post([conn, msg, res] {                   // back on the loop
+          if (res->isSuccess()) conn->accept(msg, std::move(*res).value());
+          else conn->reject(msg, res->error());
+        });
+      });
 }
 ```
 

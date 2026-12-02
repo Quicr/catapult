@@ -572,6 +572,10 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
             examples/fleet_adapter_integration.cpp)
     target_link_libraries(fleet_adapter_integration catapult)
 
+    # Event-loop relay admitting through asynchronous shared stores.
+    add_executable(async_relay_admission examples/async_relay_admission.cpp)
+    target_link_libraries(async_relay_admission catapult)
+
     # CDN-scale load harness. Runs the full CAT+DPoP admission hot path
     # under an N-worker workload and emits p50/p95/p99 latency + throughput
     # + a rejection taxonomy. See Gate 8 in the production-readiness plan.

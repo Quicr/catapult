@@ -235,6 +235,9 @@ Guarantees:
   inline. `InlineAsyncReplayStore` / `InlineAsyncUsageStateHook` adapt a
   synchronous store to the async interface but do not make it non-blocking.
 
+Runnable example: `examples/async_relay_admission.cpp`. Design and failure
+modes: `docs/replay-protection.md` §4.5.
+
 Store implementations receive `string_view` arguments that are valid only
 during the call, must complete with `StoreExhausted` (or `true` for
 `isRevokedAsync`) on any failure, including a timeout, and must not stay
