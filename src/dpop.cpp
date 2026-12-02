@@ -604,9 +604,8 @@ DpopError DpopProofValidator::prepareCommit(
     if (!proof.replay_detection) return DpopError::Ok;
     // Namespace the cti by key so one client cannot burn another's ids.
     ReplayEntry entry;
-    entry.key.assign(
-        reinterpret_cast<const char*>(proof.key_thumbprint.data()),
-        proof.key_thumbprint.size());
+    entry.key.assign(reinterpret_cast<const char*>(proof.key_thumbprint.data()),
+                     proof.key_thumbprint.size());
     entry.key.append(reinterpret_cast<const char*>(proof.cti.data()),
                      proof.cti.size());
     // A proof stops being acceptable once `iat + window` has passed, so its

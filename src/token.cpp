@@ -161,7 +161,8 @@ CatTokenValidator CatTokenValidator::forMoqtRelay(MoqtRelayProfile profile) {
   if (profile.async_replay) {
     v.withAsyncReplayStore(std::move(profile.async_replay));
   }
-  if (profile.async_usage) v.withAsyncUsageStore(std::move(profile.async_usage));
+  if (profile.async_usage)
+    v.withAsyncUsageStore(std::move(profile.async_usage));
   if (profile.policy) v.withAuthorizationPolicy(std::move(profile.policy));
   if (profile.min_revalidation) {
     v.withMoqtRevalidation(*profile.min_revalidation);
@@ -683,10 +684,9 @@ std::optional<VerifiedDpopProof> CatTokenValidator::verifyDpop(
 
 void CatTokenValidator::validateGeographicRestrictions(
     const CatToken& token) const {
-  for (const auto& coords :
-       token.cat.catgeocoord ? *token.cat.catgeocoord
-                             : std::vector<GeoCoordinate>{}) {
-
+  for (const auto& coords : token.cat.catgeocoord
+                                ? *token.cat.catgeocoord
+                                : std::vector<GeoCoordinate>{}) {
     // NaN / ±Inf must be rejected explicitly. Range comparisons against
     // NaN always yield false, so a plain `< -90 || > 90` bounds check
     // would silently accept a NaN latitude.
@@ -1262,8 +1262,8 @@ void CatTokenValidator::commitAdmission(PendingAdmission pending,
         return usage(st);
       }
       std::optional<DpopProofValidator::ReplayEntry> entry;
-      const DpopError e = st->dpop->prepareCommit(*st->p.dpop_, st->p.now_,
-                                                  entry);
+      const DpopError e =
+          st->dpop->prepareCommit(*st->p.dpop_, st->p.now_, entry);
       if (e != DpopError::Ok) return finish(st, dpopCommitCode(e));
       if (!entry) return usage(st);
       auto next = once<ReplayAdmitResult>([st](ReplayAdmitResult r) {
@@ -1282,26 +1282,23 @@ void CatTokenValidator::commitAdmission(PendingAdmission pending,
     static void usage(const std::shared_ptr<State>& st) {
       if (!st->p.usage_) return finish(st, CatErrorCode::SUCCESS);
       const auto& u = *st->p.usage_;
-      auto next = once<UsageAdmitResult>([st](UsageAdmitResult r) {
-        finish(st, usageResultCode(r));
-      });
+      auto next = once<UsageAdmitResult>(
+          [st](UsageAdmitResult r) { finish(st, usageResultCode(r)); });
       const bool connection = u.mode == CatReplayMode::RejectOnReplay;
       try {
         if (st->usage_async) {
           if (connection) {
-            st->usage_async->admitConnectionAsync(
-                u.key, u.binding, st->p.now_, *u.retain_until, next);
+            st->usage_async->admitConnectionAsync(u.key, u.binding, st->p.now_,
+                                                  *u.retain_until, next);
           } else {
             st->usage_async->admitAsync(u.key, u.mode, st->p.now_,
                                         u.retain_until, next);
           }
         } else if (st->usage_sync) {
-          next(connection
-                   ? st->usage_sync->admitConnection(u.key, u.binding,
-                                                     st->p.now_,
-                                                     *u.retain_until)
-                   : st->usage_sync->admit(u.key, u.mode, st->p.now_,
-                                           u.retain_until));
+          next(connection ? st->usage_sync->admitConnection(
+                                u.key, u.binding, st->p.now_, *u.retain_until)
+                          : st->usage_sync->admit(u.key, u.mode, st->p.now_,
+                                                  u.retain_until));
         } else {
           // planUsage() requires a store; reaching here is a bug.
           next(UsageAdmitResult::StoreExhausted);

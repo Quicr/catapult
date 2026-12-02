@@ -285,7 +285,7 @@ class DpopProofValidator {
   /// The replay-store write `commit()` would make, for callers that perform
   /// it themselves (e.g. through an `AsyncReplayStore`).
   struct ReplayEntry {
-    std::string key;                ///< namespaced by the proof key
+    std::string key;  ///< namespaced by the proof key
     std::chrono::seconds retention{1};
   };
 

@@ -603,10 +603,9 @@ class CborMapBuilder {
       // Radius is metres; whole values are sent as integers, as in the
       // draft's vectors.
       const double r = *coord.radius;
-      auto rad_val =
-          (r >= 0 && r <= 4294967295.0 && std::floor(r) == r)
-              ? cbor_build_uint64_owned(static_cast<uint64_t>(r))
-              : catapult::internal::buildPreferredFloat(r);
+      auto rad_val = (r >= 0 && r <= 4294967295.0 && std::floor(r) == r)
+                         ? cbor_build_uint64_owned(static_cast<uint64_t>(r))
+                         : catapult::internal::buildPreferredFloat(r);
       if (!cbor_array_push(arr.get(), rad_val.get())) {
         throw InvalidCborError("Failed to push catgeocoord radius");
       }
@@ -858,9 +857,8 @@ class CborMapBuilder {
     // with integer labels. Emitting them as a byte string would produce
     // a wire form no compliant recipient can consume; reject rather
     // than round-trip a malformed representation.
-    const bool has_typed =
-        d.window_seconds.has_value() || d.honor_jti.has_value() ||
-        d.crit.has_value();
+    const bool has_typed = d.window_seconds.has_value() ||
+                           d.honor_jti.has_value() || d.crit.has_value();
     if (!has_typed && d.raw.has_value()) {
       auto raw_item = catapult::internal::loadStrict(
           std::span<const uint8_t>(d.raw->data(), d.raw->size()));
@@ -1860,7 +1858,8 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
           const size_t zones = cbor_array_size(value_item);
           constexpr size_t kMaxGeoZones = 64;
           if (zones == 0 || zones > kMaxGeoZones) {
-            throw InvalidClaimValueError("'catgeocoord' zone count out of range");
+            throw InvalidClaimValueError(
+                "'catgeocoord' zone count out of range");
           }
           auto read_number = [](cbor_item_t* it) -> double {
             if (cbor_isa_uint(it)) return static_cast<double>(cbor_get_int(it));
@@ -1870,7 +1869,8 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
             if (cbor_isa_float_ctrl(it) && !cbor_float_ctrl_is_ctrl(it)) {
               return cbor_float_get_float(it);
             }
-            throw InvalidClaimValueError("'catgeocoord' values must be numbers");
+            throw InvalidClaimValueError(
+                "'catgeocoord' values must be numbers");
           };
           std::vector<GeoCoordinate> list;
           list.reserve(zones);
@@ -2111,8 +2111,9 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
             cbor_item_t* val = dp_pairs[k].value;
             if (label == kWindow) {
               if (!cbor_isa_uint(val) || cbor_get_int(val) == 0 ||
-                  cbor_get_int(val) > static_cast<uint64_t>(
-                                          std::numeric_limits<int64_t>::max())) {
+                  cbor_get_int(val) >
+                      static_cast<uint64_t>(
+                          std::numeric_limits<int64_t>::max())) {
                 throw InvalidClaimValueError(
                     "'catdpop' window must be a positive integer");
               }

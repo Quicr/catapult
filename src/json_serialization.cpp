@@ -605,24 +605,26 @@ void from_json(const nlohmann::json& j, CatToken& token) {
       // A zone list; a single zone object is accepted for older documents.
       // An invalid zone is an error, never a silently dropped restriction.
       const auto& gj = cat_json["catgeocoord"];
-      const auto zones =
-          gj.is_array() ? gj : nlohmann::json::array({gj});
+      const auto zones = gj.is_array() ? gj : nlohmann::json::array({gj});
       std::vector<GeoCoordinate> list;
       for (const auto& z : zones) {
         if (!z.is_object() || !z.contains("lat") || !z["lat"].is_number() ||
             !z.contains("lon") || !z["lon"].is_number()) {
-          throw InvalidClaimValueError("JSON 'catgeocoord' zone needs lat and lon");
+          throw InvalidClaimValueError(
+              "JSON 'catgeocoord' zone needs lat and lon");
         }
         std::optional<double> radius;
         if (z.contains("radius")) {
           if (!z["radius"].is_number()) {
-            throw InvalidClaimValueError("JSON 'catgeocoord' radius must be a number");
+            throw InvalidClaimValueError(
+                "JSON 'catgeocoord' radius must be a number");
           }
           radius = z["radius"].get<double>();
         }
         auto coord = GeoCoordinate::createSafe(z["lat"].get<double>(),
                                                z["lon"].get<double>(), radius);
-        if (!coord) throw InvalidClaimValueError("JSON 'catgeocoord' out of range");
+        if (!coord)
+          throw InvalidClaimValueError("JSON 'catgeocoord' out of range");
         list.push_back(*coord);
       }
       if (list.empty()) {

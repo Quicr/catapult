@@ -1,8 +1,8 @@
 #include "catapult/replay_store.hpp"
 
-#include "catapult/async_store.hpp"
-
 #include <sstream>
+
+#include "catapult/async_store.hpp"
 
 namespace catapult {
 
