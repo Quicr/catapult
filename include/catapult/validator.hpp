@@ -175,12 +175,30 @@ struct MoqtRelayProfile {
   int64_t clock_skew_seconds = 0;
 
   /// `Fleet` (the default) refuses to build unless the DPoP replay store
-  /// and the usage store meet `fleet_requirements`: in-memory stores let a
-  /// token or proof be replayed against a sibling relay. A single relay
-  /// with no peers opts out with `SingleRelay`.
+  /// (see `dpop_replay_scope`) and the usage store meet
+  /// `fleet_requirements`: in-memory stores let a token or proof be
+  /// replayed against a sibling relay. A single relay with no peers opts
+  /// out with `SingleRelay`.
   enum class Deployment { Fleet, SingleRelay };
   Deployment deployment = Deployment::Fleet;
   FleetRequirements fleet_requirements{};
+
+  /// Where a DPoP proof `cti` must be unique in a `Fleet` deployment.
+  ///
+  /// `Fleet` (the default) requires the DPoP replay store to meet
+  /// `fleet_requirements`, so a proof accepted by one relay is a replay on
+  /// every relay.
+  ///
+  /// `PerRelay` accepts a per-process replay store: a proof captured in
+  /// flight (from relay logs or a compromised relay) can then be replayed
+  /// for the same action, namespace and track once on each sibling relay
+  /// that accepts the token, within the proof window. This is the usual
+  /// RFC 9449 deployment and what draft-ietf-moq-c4m requires ("the
+  /// relay"); see docs/replay-protection.md §4.6 for the risk and the
+  /// mitigations. It never relaxes the `catreplay` usage store, which
+  /// still has to meet `fleet_requirements`. Logged at startup.
+  enum class DpopReplayScope { Fleet, PerRelay };
+  DpopReplayScope dpop_replay_scope = DpopReplayScope::Fleet;
   /// See `CatTokenValidator::withRelayInstanceId()`.
   std::optional<std::string> relay_instance_id;
   /// See `CatTokenValidator::withRequestTimeTolerance()`.

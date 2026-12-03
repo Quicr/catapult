@@ -182,6 +182,11 @@ profile.min_revalidation = std::chrono::seconds(30);
 auto validator = CatTokenValidator::forMoqtRelay(profile);
 ```
 
+A fleet that does not want a shared store for DPoP proofs sets
+`profile.dpop_replay_scope = MoqtRelayProfile::DpopReplayScope::PerRelay`;
+the `catreplay` store stays fleet-gated. The trade-off is in
+`docs/replay-protection.md` §4.6.
+
 Bind each issuer key to its issuer with
 `StaticKeyResolver::add(kid, alg, key, {"https://issuer.example"})` so one
 issuer's key cannot mint tokens for another.

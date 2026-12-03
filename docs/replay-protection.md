@@ -171,7 +171,8 @@ To stop that configuration from shipping, `forMoqtRelay()` checks the stores
 at startup when `deployment == Fleet`:
 
 * No DPoP validator: `InsufficientBackendCapabilitiesError`.
-* The DPoP `ReplayStore` must pass `requireFleetCapableReplayBackend()`.
+* The DPoP `ReplayStore` must pass `requireFleetCapableReplayBackend()`,
+  unless `dpop_replay_scope = PerRelay` (§4.6).
 * If a usage hook is installed, it must pass
   `requireFleetCapableUsageBackend()`. With no hook, `catreplay` tokens are
   rejected outright, which is safe.
@@ -273,6 +274,63 @@ Further properties:
 thread, a simulated networked KV with per-call deadlines, DPoP and
 `catreplay` = 1 admission, revalidation, and a backend stall failing closed.
 
+### 4.6 DPoP replay scope: fleet or per relay
+
+`MoqtRelayProfile::dpop_replay_scope` decides whether DPoP proof `cti`s are
+unique across the fleet or only within each relay. It does not affect the
+`catreplay` usage store, which a `Fleet` deployment always gates.
+
+| | `Fleet` (default) | `PerRelay` |
+|---|---|---|
+| Proof replay store | Must pass `requireFleetCapableReplayBackend()` | Per process (in-memory is fine) |
+| Cost per DPoP admission | One shared-store round trip | None |
+| Shared-store outage | DPoP admission stops fleet-wide (fail closed) | No effect on DPoP |
+| Residual risk | None beyond using a proof before the real client | One replay of a captured proof per sibling relay (below) |
+| Startup | Silent | Logs a warning |
+
+**Why per relay is a legitimate choice.** draft-ietf-moq-c4m requires the
+`cti` check of "the relay" (Relay Validation step 7) and asks for shared
+state only for `catreplay` bearer tokens ("SHOULD share "cti" bindings ...
+or use DPoP"). RFC 9449 deployments commonly keep `jti` caches per
+instance, with shared stores optional. Token theft alone is already useless
+against DPoP; a per-relay store only weakens protection against a
+**captured proof**.
+
+**The risk you accept with `PerRelay`.**
+
+* *Needs:* the token bytes **and** a proof the client already sent, used
+  within the proof window (`catdpop` window, default 60 s). Proofs only
+  travel inside TLS, so the realistic sources are relay logs or packet
+  captures, a compromised relay, or client-side logs. A fully compromised
+  client holds the key and can mint proofs, so no replay store helps there.
+* *Gets:* the **same** action, namespace and track (bound by `actx`), once on
+  each sibling relay that accepts the token's `aud`.
+* *Lasts:* an admitted subscription persists. `revalidate()` re-checks the
+  token but no proof, so a replayed SUBSCRIBE can run until the token
+  expires or its `cti` is revoked, not just for the proof window.
+
+| Replayed proof for | Severity |
+|---|---|
+| SUBSCRIBE, FETCH, TRACK_STATUS | Medium: an extra viewer of a track the token already grants |
+| PUBLISH, PUBLISH_NAMESPACE | High: publishing into the namespace via another relay |
+| SETUP | Low: every later action still needs its own proof |
+
+**Mitigations when choosing `PerRelay`:**
+
+1. Never log proofs or token bytes on relays.
+2. Keep the `catdpop` window short (30–60 s).
+3. Scope `aud` to a region or relay cluster, so fewer relays accept a
+   replay.
+4. Keep tokens short-lived with `moqt-reval`, which bounds how long a
+   replayed subscription lives.
+5. Keep publishers on `Fleet` scope: put PUBLISH-capable tokens behind a
+   relay group with a shared proof store, or issue them a distinct `aud`
+   served by such a group.
+
+The gap closes completely without shared state once proofs are bound to a
+relay or connection (for example a TLS exporter in `actx`); that is open
+spec issue M-19.
+
 ## 5. Choosing a configuration
 
 | Deployment | DPoP store | Usage store | `deployment` |
@@ -281,6 +339,8 @@ thread, a simulated networked KV with per-call deadlines, DPoP and
 | One relay, short-lived tokens, restart gap acceptable | In-memory | In-memory | `SingleRelay` |
 | One relay, no restart gap allowed | Persistent adapter | Persistent adapter | `SingleRelay` |
 | More than one relay accepting the same tokens | Shared adapter (`ClusterWide`, `FleetWide`, `Persistent`) | Same, if issuers use `catreplay` | `Fleet` |
+| Subscriber fleet on DPoP, shared store not wanted for proofs (§4.6) | In-memory, `dpop_replay_scope = PerRelay` | Shared adapter, if issuers use `catreplay` | `Fleet` |
+| Fleet with `catreplay` bearer tokens | Either of the above | **Shared adapter, required** (otherwise "single connection" becomes "one connection per relay") | `Fleet` |
 
 ## 6. Worked example: a regional relay fleet
 

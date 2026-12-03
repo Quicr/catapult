@@ -11,7 +11,7 @@ API.
 |---|---|
 | Validator | `forMoqtRelay()` with expected issuers and audiences, `Deployment::Fleet` |
 | Issuer keys | ES256 / PS256, each bound to its issuer with `StaticKeyResolver::add(kid, alg, key, {iss})` |
-| DPoP replay store | Shared, atomic `ReplayStore` passing `requireFleetCapableReplayBackend` |
+| DPoP replay store | Shared, atomic `ReplayStore` passing `requireFleetCapableReplayBackend`, or per relay with `dpop_replay_scope = PerRelay` after reviewing `docs/replay-protection.md` §4.6 |
 | Usage store | Shared, atomic `UsageStateHook` passing `requireFleetCapableUsageBackend` (only if issuers use `catreplay`) |
 | Connection ids | Relay-generated, never client-chosen (not the QUIC DCID); `relay_instance_id` set or left to the per-process default |
 | Request facts | `client_ip`, `client_asn`, `alpn`, `request_uri`, `request_method`, `request_headers`, `tls_key_thumbprint` and `client_location` populated wherever issuers use the matching restriction claims |

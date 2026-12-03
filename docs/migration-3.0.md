@@ -83,6 +83,7 @@ Short version:
 | DPoP via policy hook | `withDpopValidator(std::shared_ptr<DpopProofValidator>)` |
 | `moqt-reval` checked against `iat` | `withMoqtRevalidation(std::chrono::milliseconds min_interval)`; `ValidatedCatToken::revalidationInterval()`; `revalidate()` / `tryRevalidate()` for open streams |
 | — | `withStrictNamespaceActions()`, `withRelayInstanceId()`, `withRequestTimeTolerance()` |
+| — | `MoqtRelayProfile::dpop_replay_scope` (`Fleet` default, `PerRelay`): lets a fleet keep DPoP proof replay state per relay; the `catreplay` store stays fleet-gated. See `docs/replay-protection.md` §4.6 |
 | — | Asynchronous admission (additive): `prepareAdmission()` / `commitAdmission()`, `admitAsync()`, `revalidateAsync()`, `withAsyncReplayStore()` / `withAsyncUsageStore()`, `MoqtRelayProfile::async_replay` / `async_usage`. See `docs/moqt_scope_design.md`, "Asynchronous admission" |
 
 ```cpp

@@ -131,13 +131,21 @@ CatTokenValidator CatTokenValidator::forMoqtRelay(MoqtRelayProfile profile) {
     // The store that admission actually writes is the one gated: the
     // asynchronous store when set (synchronous admission then refuses
     // tokens that need a store), otherwise the synchronous one.
-    if (profile.async_replay) {
+    if (profile.dpop_replay_scope ==
+        MoqtRelayProfile::DpopReplayScope::PerRelay) {
+      CAT_LOG_WARN(
+          "forMoqtRelay: DPoP proof replay is detected per relay "
+          "(dpop_replay_scope = PerRelay); a captured proof can be replayed "
+          "once on each sibling relay within its window. catreplay state "
+          "is still required to be fleet-wide.");
+    } else if (profile.async_replay) {
       requireFleetCapableReplayBackend(*profile.async_replay,
                                        profile.fleet_requirements);
     } else if (!profile.dpop) {
       throw InsufficientBackendCapabilitiesError(
           "forMoqtRelay: a fleet deployment needs a DpopProofValidator built "
-          "on a shared replay store (or Deployment::SingleRelay)");
+          "on a shared replay store (or DpopReplayScope::PerRelay, or "
+          "Deployment::SingleRelay)");
     } else {
       requireFleetCapableReplayBackend(profile.dpop->replayStore(),
                                        profile.fleet_requirements);

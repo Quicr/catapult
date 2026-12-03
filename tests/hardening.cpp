@@ -390,6 +390,26 @@ TEST_SUITE("Fleet deployment gate") {
     CHECK_THROWS_AS(CatTokenValidator::forMoqtRelay(p),
                     InsufficientBackendCapabilitiesError);
   }
+
+  TEST_CASE("PerRelay DPoP scope relaxes only the proof store") {
+    MoqtRelayProfile p;
+    p.issuers = {"https://issuer.example"};
+    p.audiences = {"relay"};
+    // Default scope: an in-memory proof store (or none) is refused.
+    p.dpop = std::make_shared<DpopProofValidator>();
+    CHECK_THROWS_AS(CatTokenValidator::forMoqtRelay(p),
+                    InsufficientBackendCapabilitiesError);
+
+    p.dpop_replay_scope = MoqtRelayProfile::DpopReplayScope::PerRelay;
+    CHECK_NOTHROW(CatTokenValidator::forMoqtRelay(p));
+    p.dpop = nullptr;  // the default in-memory validator is fine too
+    CHECK_NOTHROW(CatTokenValidator::forMoqtRelay(p));
+
+    // The catreplay store must still be fleet-wide.
+    p.usage = std::make_shared<InMemoryUsageState>();
+    CHECK_THROWS_AS(CatTokenValidator::forMoqtRelay(p),
+                    InsufficientBackendCapabilitiesError);
+  }
 }
 
 TEST_SUITE("CTA-5007-B catdpop and catgeocoord") {
