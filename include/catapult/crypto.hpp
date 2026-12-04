@@ -256,34 +256,31 @@ struct HmacCtxPool;
 
 class HmacSha256Algorithm : public CryptographicAlgorithm {
  private:
-  SecureVector<uint8_t> key_;  ///< HMAC key with secure allocator
-  /// OpenSSL MAC contexts keyed once and reused across calls. Shared by
-  /// copies, which hold the same key; freed with the last of them.
+  /// The key (in secure memory) and OpenSSL MAC contexts keyed with it,
+  /// reused across calls. Shared by copies; freed with the last of them.
   std::shared_ptr<HmacCtxPool> pool_;
-  void initPool();
+  void initPool(SecureVector<uint8_t> key);
 
  public:
   /**
    * @brief Construct with existing key
    * @param key HMAC key bytes
    */
-  explicit HmacSha256Algorithm(const std::vector<uint8_t>& key)
-      : key_(key.begin(), key.end()) {
+  explicit HmacSha256Algorithm(const std::vector<uint8_t>& key) {
     if (!crypto_constants::is_valid_hmac_key_size(key.size())) {
       throw CryptoError("Invalid HMAC key size");
     }
-    initPool();
+    initPool(SecureVector<uint8_t>(key.begin(), key.end()));
   }
 
   /**
    * @brief Construct with secure key vector
    */
-  explicit HmacSha256Algorithm(SecureVector<uint8_t> key)
-      : key_(std::move(key)) {
-    if (!crypto_constants::is_valid_hmac_key_size(key_.size())) {
+  explicit HmacSha256Algorithm(SecureVector<uint8_t> key) {
+    if (!crypto_constants::is_valid_hmac_key_size(key.size())) {
       throw CryptoError("Invalid HMAC key size");
     }
-    initPool();
+    initPool(std::move(key));
   }
 
   /**

@@ -524,8 +524,7 @@ class PkeyVerifyPool : public CtxPool<EVP_PKEY_CTX, EVP_PKEY_CTX_free> {
 
 // HMAC contexts keyed once with the algorithm's key.
 struct HmacCtxPool : CtxPool<EVP_MAC_CTX, EVP_MAC_CTX_free> {
-  explicit HmacCtxPool(std::span<const uint8_t> key)
-      : key_(key.begin(), key.end()) {}
+  explicit HmacCtxPool(SecureVector<uint8_t> key) : key_(std::move(key)) {}
 
   EVP_MAC_CTX* make() const {
     static EVP_MAC* mac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
@@ -574,8 +573,8 @@ struct HmacCtxPool : CtxPool<EVP_MAC_CTX, EVP_MAC_CTX_free> {
   SecureVector<uint8_t> key_;
 };
 
-void HmacSha256Algorithm::initPool() {
-  pool_ = std::make_shared<HmacCtxPool>(key_);
+void HmacSha256Algorithm::initPool(SecureVector<uint8_t> key) {
+  pool_ = std::make_shared<HmacCtxPool>(std::move(key));
 }
 
 std::vector<uint8_t> HmacSha256Algorithm::signImpl(
