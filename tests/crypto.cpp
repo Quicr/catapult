@@ -2,7 +2,11 @@
 
 #include <doctest/doctest.h>
 
+#include <atomic>
+#include <memory>
 #include <random>
+#include <thread>
+#include <vector>
 
 using namespace catapult;
 
@@ -292,4 +296,51 @@ TEST_CASE("verifyParts matches verify, for every split") {
   check(es256, 3000);
   check(ps256, 20);
   check(hmac, 200);
+}
+
+TEST_CASE("One key object verifies from many threads at once") {
+  // Each key object reuses its OpenSSL contexts; concurrent callers must
+  // each get a context of their own. Run under TSan in CI.
+  auto [priv, pub] = Es256Algorithm::generateSecureKeyPair();
+  Es256Algorithm es256(priv, pub);
+  HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 9));
+  const std::vector<uint8_t> msg(200, 0x5a);
+  const auto esSig = es256.sign(msg);
+  const auto macSig = hmac.sign(msg);
+  auto esBad = esSig;
+  esBad[10] ^= 1;
+  auto macBad = macSig;
+  macBad[10] ^= 1;
+
+  std::atomic<int> failures{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&] {
+      for (int i = 0; i < 200; ++i) {
+        if (!es256.verify(msg, esSig) || es256.verify(msg, esBad) ||
+            !hmac.verify(msg, macSig) || hmac.verify(msg, macBad)) {
+          ++failures;
+        }
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  CHECK(failures.load() == 0);
+}
+
+TEST_CASE("A copied HMAC key outlives the original") {
+  // Copies share the original's context pool.
+  const std::vector<uint8_t> msg(16, 1);
+  std::vector<uint8_t> sig;
+  std::unique_ptr<HmacSha256Algorithm> copy;
+  {
+    HmacSha256Algorithm a(std::vector<uint8_t>(32, 4));
+    sig = a.sign(msg);
+    copy = std::make_unique<HmacSha256Algorithm>(a);
+    CHECK(a.verify(msg, sig));
+  }
+  CHECK(copy->verify(msg, sig));
+  CHECK(copy->sign(msg) == sig);
+  CHECK_FALSE(
+      HmacSha256Algorithm(std::vector<uint8_t>(32, 5)).verify(msg, sig));
 }

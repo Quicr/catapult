@@ -252,9 +252,15 @@ class CryptographicAlgorithm {
 /**
  * @brief HMAC-SHA256 algorithm implementation with secure memory handling
  */
+struct HmacCtxPool;
+
 class HmacSha256Algorithm : public CryptographicAlgorithm {
  private:
   SecureVector<uint8_t> key_;  ///< HMAC key with secure allocator
+  /// OpenSSL MAC contexts keyed once and reused across calls. Shared by
+  /// copies, which hold the same key; freed with the last of them.
+  std::shared_ptr<HmacCtxPool> pool_;
+  void initPool();
 
  public:
   /**
@@ -266,6 +272,7 @@ class HmacSha256Algorithm : public CryptographicAlgorithm {
     if (!crypto_constants::is_valid_hmac_key_size(key.size())) {
       throw CryptoError("Invalid HMAC key size");
     }
+    initPool();
   }
 
   /**
@@ -276,6 +283,7 @@ class HmacSha256Algorithm : public CryptographicAlgorithm {
     if (!crypto_constants::is_valid_hmac_key_size(key_.size())) {
       throw CryptoError("Invalid HMAC key size");
     }
+    initPool();
   }
 
   /**
@@ -287,6 +295,8 @@ class HmacSha256Algorithm : public CryptographicAlgorithm {
   std::vector<uint8_t> signImpl(std::span<const uint8_t> data) const override;
   bool verifyImpl(std::span<const uint8_t> data,
                   std::span<const uint8_t> signature) const override;
+  bool verifyPartsImpl(std::span<const std::span<const uint8_t>> parts,
+                       std::span<const uint8_t> signature) const override;
   int64_t algorithmId() const override;
 
   /**

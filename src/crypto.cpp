@@ -2,6 +2,7 @@
 
 #include <cbor.h>
 #include <openssl/bn.h>
+#include <openssl/core_names.h>
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
 #include <openssl/err.h>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 
 #include "catapult/base64.hpp"
 #include "catapult/cwt.hpp"
@@ -383,32 +385,205 @@ SecureVector<uint8_t> HmacSha256Algorithm::generateSecureKey() {
   return key;
 }
 
+// ---------------------------------------------------------------------------
+// Reusable OpenSSL contexts
+//
+// Creating and freeing OpenSSL contexts on every call cost 10 heap
+// allocations per HMAC and about 48 per ES256 verification. Contexts are
+// prepared once per key and reused. OpenSSL contexts are not thread-safe,
+// so each call leases one from a small pool owned by the key object and
+// returns it; the pool frees them (and the key material they hold) when
+// the key object goes away, rather than leaving copies in per-thread
+// caches.
+// ---------------------------------------------------------------------------
+
 namespace {
 
-// HMAC-SHA256 of `data` into a stack buffer. The output is not secret (it
-// is the tag sent on the wire), so it needs no locked memory; locking a
-// buffer per call cost an mlock/munlock pair on every verify. Callers wipe
-// the buffer when done.
-unsigned int hmacSha256Into(std::span<const uint8_t> key,
-                            std::span<const uint8_t> data,
-                            std::array<uint8_t, EVP_MAX_MD_SIZE>& out) {
-  unsigned int len = 0;
-  // HMAC(3) takes `int` for key_len but `size_t` for the data length `n`,
-  // so only the key size is narrowed here — the data span passes through
-  // unmodified.
-  if (!HMAC(EVP_sha256(), key.data(), toOpenSslInt(key.size(), "HMAC key"),
-            data.data(), data.size(), out.data(), &len)) {
-    throw CryptoError("HMAC signing failed");
-  }
-  return len;
+constexpr size_t kMaxPooledContexts = 64;
+
+const EVP_MD* sha256Md() {
+  static const EVP_MD* md = EVP_MD_fetch(nullptr, "SHA256", nullptr);
+  return md;
 }
 
+// SHA-256 of the concatenated parts with a per-thread digest context. The
+// context holds no key material, so a thread-local one is safe.
+bool sha256Parts(std::span<const std::span<const uint8_t>> parts,
+                 std::array<uint8_t, 32>& out) {
+  struct Holder {
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    ~Holder() { EVP_MD_CTX_free(ctx); }
+  };
+  thread_local Holder holder;
+  const EVP_MD* md = sha256Md();
+  if (!holder.ctx || !md || EVP_DigestInit_ex2(holder.ctx, md, nullptr) != 1) {
+    return false;
+  }
+  for (const auto& part : parts) {
+    if (EVP_DigestUpdate(holder.ctx, part.data(), part.size()) != 1) {
+      return false;
+    }
+  }
+  unsigned int len = 0;
+  return EVP_DigestFinal_ex(holder.ctx, out.data(), &len) == 1 && len == 32;
+}
+
+// A pool of contexts of one kind; `Free` releases one.
+template <typename Ctx, void (*Free)(Ctx*)>
+class CtxPool {
+ public:
+  ~CtxPool() {
+    for (Ctx* c : free_) Free(c);
+  }
+  /// A pooled context, or nullptr when the pool is empty.
+  Ctx* take() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (free_.empty()) return nullptr;
+    Ctx* c = free_.back();
+    free_.pop_back();
+    return c;
+  }
+  void give(Ctx* c) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (free_.size() < kMaxPooledContexts) {
+        free_.push_back(c);
+        return;
+      }
+    }
+    Free(c);
+  }
+
+ private:
+  std::mutex mu_;
+  std::vector<Ctx*> free_;
+};
+
+// Returns a leased context to its pool when it goes out of scope; a
+// context that hit an error is freed instead of reused.
+template <typename Pool, typename Ctx, void (*Free)(Ctx*)>
+struct Lease {
+  Pool& pool;
+  Ctx* ctx;
+  bool ok = true;
+  ~Lease() {
+    if (!ctx) return;
+    if (ok) {
+      pool.give(ctx);
+    } else {
+      Free(ctx);
+    }
+  }
+};
+
+// Verify-initialised EVP_PKEY_CTXs for one public key (ES256 / PS256).
+class PkeyVerifyPool : public CtxPool<EVP_PKEY_CTX, EVP_PKEY_CTX_free> {
+ public:
+  PkeyVerifyPool(const EvpKeyPtr* key, bool pss) : key_(key), pss_(pss) {}
+
+  EVP_PKEY_CTX* make() const {
+    EVP_PKEY_CTX* c = EVP_PKEY_CTX_new_from_pkey(nullptr, key_->get(), nullptr);
+    if (!c) return nullptr;
+    bool ok = EVP_PKEY_verify_init(c) == 1 &&
+              EVP_PKEY_CTX_set_signature_md(c, sha256Md()) == 1;
+    if (ok && pss_) {
+      try {
+        configurePs256PssCtxPublic(c);
+      } catch (const CryptoError&) {
+        ok = false;
+      }
+    }
+    if (!ok) {
+      EVP_PKEY_CTX_free(c);
+      return nullptr;
+    }
+    return c;
+  }
+
+  /// Verify a DER (ES256) or raw (PS256) signature over a SHA-256 digest.
+  bool verifyDigest(const std::array<uint8_t, 32>& digest,
+                    std::span<const uint8_t> sig) {
+    EVP_PKEY_CTX* c = take();
+    if (!c) c = make();
+    if (!c) return false;
+    Lease<PkeyVerifyPool, EVP_PKEY_CTX, EVP_PKEY_CTX_free> lease{*this, c};
+    const int r = EVP_PKEY_verify(c, sig.data(), sig.size(), digest.data(),
+                                  digest.size());
+    if (r < 0) lease.ok = false;  // an error, not just a bad signature
+    return r == 1;
+  }
+
+  static void configurePs256PssCtxPublic(EVP_PKEY_CTX* pctx);
+
+ private:
+  const EvpKeyPtr* key_;
+  bool pss_;
+};
+
 }  // namespace
+
+// HMAC contexts keyed once with the algorithm's key.
+struct HmacCtxPool : CtxPool<EVP_MAC_CTX, EVP_MAC_CTX_free> {
+  explicit HmacCtxPool(std::span<const uint8_t> key)
+      : key_(key.begin(), key.end()) {}
+
+  EVP_MAC_CTX* make() const {
+    static EVP_MAC* mac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+    if (!mac) return nullptr;
+    EVP_MAC_CTX* c = EVP_MAC_CTX_new(mac);
+    if (!c) return nullptr;
+    char digest[] = "SHA256";
+    const OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0),
+        OSSL_PARAM_construct_end()};
+    if (EVP_MAC_init(c, key_.data(), key_.size(), params) != 1) {
+      EVP_MAC_CTX_free(c);
+      return nullptr;
+    }
+    return c;
+  }
+
+  /// HMAC-SHA256 of the concatenated parts into `out`; returns its length,
+  /// 0 on failure.
+  size_t mac(std::span<const std::span<const uint8_t>> parts,
+             std::array<uint8_t, EVP_MAX_MD_SIZE>& out) {
+    EVP_MAC_CTX* c = take();
+    // A reused context is re-armed with the key it already holds.
+    if (c && EVP_MAC_init(c, nullptr, 0, nullptr) != 1) {
+      EVP_MAC_CTX_free(c);
+      c = nullptr;
+    }
+    if (!c) c = make();
+    if (!c) return 0;
+    Lease<HmacCtxPool, EVP_MAC_CTX, EVP_MAC_CTX_free> lease{*this, c};
+    for (const auto& part : parts) {
+      if (EVP_MAC_update(c, part.data(), part.size()) != 1) {
+        lease.ok = false;
+        return 0;
+      }
+    }
+    size_t len = 0;
+    if (EVP_MAC_final(c, out.data(), &len, out.size()) != 1) {
+      lease.ok = false;
+      return 0;
+    }
+    return len;
+  }
+
+ private:
+  SecureVector<uint8_t> key_;
+};
+
+void HmacSha256Algorithm::initPool() {
+  pool_ = std::make_shared<HmacCtxPool>(key_);
+}
 
 std::vector<uint8_t> HmacSha256Algorithm::signImpl(
     std::span<const uint8_t> data) const {
   std::array<uint8_t, EVP_MAX_MD_SIZE> mac;
-  const unsigned int len = hmacSha256Into(key_, data, mac);
+  const std::span<const uint8_t> parts[] = {data};
+  const size_t len = pool_ ? pool_->mac(parts, mac) : 0;  // null if moved from
+  if (len == 0) throw CryptoError("HMAC signing failed");
   std::vector<uint8_t> result(mac.begin(), mac.begin() + len);
   OPENSSL_cleanse(mac.data(), mac.size());
   return result;
@@ -416,16 +591,19 @@ std::vector<uint8_t> HmacSha256Algorithm::signImpl(
 
 bool HmacSha256Algorithm::verifyImpl(std::span<const uint8_t> data,
                                      std::span<const uint8_t> signature) const {
+  const std::span<const uint8_t> parts[] = {data};
+  return verifyPartsImpl(parts, signature);
+}
+
+bool HmacSha256Algorithm::verifyPartsImpl(
+    std::span<const std::span<const uint8_t>> parts,
+    std::span<const uint8_t> signature) const {
   std::array<uint8_t, EVP_MAX_MD_SIZE> mac;
-  bool ok = false;
-  try {
-    const unsigned int len = hmacSha256Into(key_, data, mac);
-    // Use constant-time comparison to prevent timing attacks
-    ok = secure_utils::constantTimeEqual(
-        std::span<const uint8_t>(mac.data(), len), signature);
-  } catch (const CryptoError&) {
-    ok = false;
-  }
+  const size_t len = pool_ ? pool_->mac(parts, mac) : 0;  // null if moved from
+  // Use constant-time comparison to prevent timing attacks
+  const bool ok =
+      len != 0 && secure_utils::constantTimeEqual(
+                      std::span<const uint8_t>(mac.data(), len), signature);
   OPENSSL_cleanse(mac.data(), mac.size());
   return ok;
 }
@@ -453,6 +631,8 @@ std::vector<uint8_t> CryptographicAlgorithm::decryptImpl(
 struct Es256Algorithm::Impl {
   EvpKeyPtr privateKey;
   EvpKeyPtr publicKey;
+  // Declared after the key, so it is destroyed first.
+  PkeyVerifyPool verifyPool{&publicKey, /*pss=*/false};
   Impl() = default;
 };
 
@@ -763,20 +943,9 @@ bool Es256Algorithm::verifyPartsImpl(
 
   std::array<uint8_t, 72> der;
   const size_t der_len = es256RawToDer(signature, der);
-
-  auto mdctx = EvpMdCtxWrapper(EVP_MD_CTX_new());
-  if (!mdctx.get()) return false;
-
-  if (EVP_DigestVerifyInit(mdctx.get(), nullptr, EVP_sha256(), nullptr,
-                           pImpl_->publicKey.get()) <= 0) {
-    return false;
-  }
-  for (const auto& part : parts) {
-    if (EVP_DigestVerifyUpdate(mdctx.get(), part.data(), part.size()) <= 0) {
-      return false;
-    }
-  }
-  return EVP_DigestVerifyFinal(mdctx.get(), der.data(), der_len) == 1;
+  std::array<uint8_t, 32> digest;
+  if (!sha256Parts(parts, digest)) return false;
+  return pImpl_->verifyPool.verifyDigest(digest, {der.data(), der_len});
 }
 
 int64_t Es256Algorithm::algorithmId() const { return ALG_ES256; }
@@ -788,6 +957,8 @@ int64_t Es256Algorithm::algorithmId() const { return ALG_ES256; }
 struct Ps256Algorithm::Impl {
   EvpKeyPtr privateKey;
   EvpKeyPtr publicKey;
+  // Declared after the key, so it is destroyed first.
+  PkeyVerifyPool verifyPool{&publicKey, /*pss=*/true};
   Impl() = default;
 };
 
@@ -829,6 +1000,10 @@ void configurePs256PssCtx(EVP_PKEY_CTX* pctx) {
 }
 
 }  // namespace
+
+void PkeyVerifyPool::configurePs256PssCtxPublic(EVP_PKEY_CTX* pctx) {
+  configurePs256PssCtx(pctx);
+}
 
 void Ps256Algorithm::initializeImpl() {
   try {
@@ -1010,26 +1185,9 @@ bool Ps256Algorithm::verifyPartsImpl(
       (static_cast<size_t>(EVP_PKEY_bits(pImpl_->publicKey.get())) + 7U) / 8U;
   if (signature.size() != modBytes) return false;
 
-  auto mdctx = EvpMdCtxWrapper(EVP_MD_CTX_new());
-  if (!mdctx.get()) return false;
-
-  EVP_PKEY_CTX* pctx = nullptr;
-  if (EVP_DigestVerifyInit(mdctx.get(), &pctx, EVP_sha256(), nullptr,
-                           pImpl_->publicKey.get()) <= 0) {
-    return false;
-  }
-  try {
-    configurePs256PssCtx(pctx);
-  } catch (const CryptoError&) {
-    return false;
-  }
-  for (const auto& part : parts) {
-    if (EVP_DigestVerifyUpdate(mdctx.get(), part.data(), part.size()) <= 0) {
-      return false;
-    }
-  }
-  return EVP_DigestVerifyFinal(mdctx.get(), signature.data(),
-                               signature.size()) == 1;
+  std::array<uint8_t, 32> digest;
+  if (!sha256Parts(parts, digest)) return false;
+  return pImpl_->verifyPool.verifyDigest(digest, signature);
 }
 
 int64_t Ps256Algorithm::algorithmId() const { return ALG_PS256; }
