@@ -1603,7 +1603,11 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
           CatUriMatchMap catu;
           struct cbor_pair* u_pairs = cbor_map_handle(value_item);
           size_t u_size = cbor_map_size(value_item);
-          if (!u_pairs && u_size > 0) {
+          // An empty match map is malformed, not "any URI".
+          if (u_size == 0) {
+            throw InvalidClaimValueError("'catu' must not be empty");
+          }
+          if (!u_pairs) {
             throw InvalidCborError("Invalid 'catu' map handle");
           }
           for (size_t k = 0; k < u_size; ++k) {
@@ -1679,6 +1683,10 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
         {
           size_t n = cbor_array_size(value_item);
           constexpr size_t MAX_METHODS = 32;
+          // An empty restriction list is malformed, not "no restriction".
+          if (n == 0) {
+            throw InvalidClaimValueError("'catm' must not be empty");
+          }
           if (n > MAX_METHODS) {
             throw InvalidClaimValueError("Too many 'catm' entries");
           }
@@ -1703,6 +1711,10 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
         {
           size_t n = cbor_array_size(value_item);
           constexpr size_t MAX_ALPN = 32;
+          // An empty restriction list is malformed, not "no restriction".
+          if (n == 0) {
+            throw InvalidClaimValueError("'catalpn' must not be empty");
+          }
           if (n > MAX_ALPN) {
             throw InvalidClaimValueError("Too many 'catalpn' entries");
           }
@@ -1729,6 +1741,10 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
         {
           size_t n = cbor_array_size(value_item);
           constexpr size_t MAX_HDRS = 32;
+          // An empty restriction list is malformed, not "no restriction".
+          if (n == 0) {
+            throw InvalidClaimValueError("'cath' must not be empty");
+          }
           if (n > MAX_HDRS) {
             throw InvalidClaimValueError("Too many 'cath' entries");
           }
@@ -1780,6 +1796,10 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
         {
           size_t n = cbor_array_size(value_item);
           constexpr size_t MAX_NIPS = 32;
+          // An empty restriction list is malformed, not "no restriction".
+          if (n == 0) {
+            throw InvalidClaimValueError("'catnip' must not be empty");
+          }
           if (n > MAX_NIPS) {
             throw InvalidClaimValueError("Too many 'catnip' entries");
           }
@@ -1806,6 +1826,10 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
         {
           size_t n = cbor_array_size(value_item);
           constexpr size_t MAX_ISO = 250;
+          // An empty restriction list is malformed, not "no restriction".
+          if (n == 0) {
+            throw InvalidClaimValueError("'catgeoiso3166' must not be empty");
+          }
           if (n > MAX_ISO) {
             throw InvalidClaimValueError("Too many 'catgeoiso3166' entries");
           }

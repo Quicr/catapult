@@ -840,8 +840,16 @@ bool CatTokenValidator::applyPolicy(const CatToken& token,
   const bool has_por = token.cat.catpor.has_value();
   const bool has_catif = token.request.catif.has_value();
   const bool has_catr = token.request.catr.has_value();
-  const bool has_geoiso =
-      token.cat.catgeoiso3166.has_value() && !token.cat.catgeoiso3166->empty();
+  // A present but empty country list matches no location; it never means
+  // "anywhere". The decoder already rejects one; this covers tokens built
+  // in memory.
+  if (token.cat.catgeoiso3166 && token.cat.catgeoiso3166->empty()) {
+    if (throw_on_reject) {
+      throw GeographicValidationError("catgeoiso3166 is empty");
+    }
+    return false;
+  }
+  const bool has_geoiso = token.cat.catgeoiso3166.has_value();
   const bool has_geohash = token.cat.geohash.has_value();
   const bool has_geoalt = token.cat.catgeoalt.has_value();
   if (!(has_por || has_catif || has_catr || has_geoiso || has_geohash ||

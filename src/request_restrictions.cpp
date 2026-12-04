@@ -158,32 +158,41 @@ bool requestRestrictionsSatisfied(const CatToken& t, const PolicyContext& ctx,
     failed_claim = claim;
     return false;
   };
-  if (c.catnip && !c.catnip->empty() && !catnipSatisfied(*c.catnip, ctx)) {
+  // A present but empty restriction matches nothing; it never means "no
+  // restriction". The decoder already rejects these; this covers tokens
+  // built in memory.
+  if (c.catnip && c.catnip->empty()) return fail("catnip");
+  if (c.catalpn && c.catalpn->empty()) return fail("catalpn");
+  if (c.catm && c.catm->empty()) return fail("catm");
+  if (c.catu && c.catu->empty()) return fail("catu");
+  if (c.cath && c.cath->empty()) return fail("cath");
+  if (c.catgeocoord && c.catgeocoord->empty()) return fail("catgeocoord");
+  if (c.catnip && !catnipSatisfied(*c.catnip, ctx)) {
     return fail("catnip");
   }
   if (c.cattpk) {
     const auto tp = need(ctx.tls_key_thumbprint, "tls_key_thumbprint (cattpk)");
     if (!equalBytes(*c.cattpk, tp)) return fail("cattpk");
   }
-  if (c.catalpn && !c.catalpn->empty()) {
+  if (c.catalpn) {
     const auto alpn = need(ctx.alpn, "alpn (catalpn)");
     if (std::none_of(c.catalpn->begin(), c.catalpn->end(),
                      [&](const auto& p) { return equalBytes(p, alpn); })) {
       return fail("catalpn");
     }
   }
-  if (c.catm && !c.catm->empty()) {
+  if (c.catm) {
     const auto method = need(ctx.request_method, "request_method (catm)");
     if (std::none_of(c.catm->begin(), c.catm->end(),
                      [&](const std::string& m) { return m == method; })) {
       return fail("catm");
     }
   }
-  if (c.catu && !c.catu->empty()) {
+  if (c.catu) {
     const auto uri = need(ctx.request_uri, "request_uri (catu)");
     if (!matchesCatu(*c.catu, uri)) return fail("catu");
   }
-  if (c.cath && !c.cath->empty()) {
+  if (c.cath) {
     const auto headers = need(ctx.request_headers, "request_headers (cath)");
     for (const auto& want : c.cath->entries) {
       // Every entry must hold; a missing header does not match.
@@ -195,7 +204,7 @@ bool requestRestrictionsSatisfied(const CatToken& t, const PolicyContext& ctx,
       if (!ok) return fail("cath");
     }
   }
-  if (c.catgeocoord && !c.catgeocoord->empty()) {
+  if (c.catgeocoord) {
     const auto& at = need(ctx.client_location, "client_location (catgeocoord)");
     if (!std::isfinite(at.lat) || !std::isfinite(at.lon)) {
       return fail("catgeocoord");

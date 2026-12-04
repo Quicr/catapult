@@ -329,6 +329,64 @@ TEST_SUITE("Request restriction claims") {
     c.client_ip = std::string_view("192.0.2.1");
     CHECK_THROWS(v.validate(t, c));
   }
+
+  TEST_CASE("An empty restriction is malformed on the wire") {
+    // {label: []} for each list claim, and {312: {}} for catu.
+    auto payload = [](uint8_t label_lo, uint8_t empty) {
+      return std::vector<uint8_t>{0xa1, 0x19, 0x01, label_lo, empty};
+    };
+    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x37, 0x80)),
+                    InvalidClaimValueError);  // catnip
+    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x38, 0xa0)),
+                    InvalidClaimValueError);  // catu
+    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x39, 0x80)),
+                    InvalidClaimValueError);  // catm
+    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x3a, 0x80)),
+                    InvalidClaimValueError);  // catalpn
+    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x3b, 0x80)),
+                    InvalidClaimValueError);  // cath
+    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x3c, 0x80)),
+                    InvalidClaimValueError);  // catgeoiso3166
+  }
+
+  TEST_CASE("An empty restriction built in memory matches nothing") {
+    // Every request fact is present, so only the empty list can refuse.
+    const std::vector<uint8_t> moq = {'m', 'o', 'q'};
+    const std::vector<std::pair<std::string_view, std::string_view>> headers = {
+        {"x-tenant", "acme"}};
+    PolicyContext c;
+    c.client_ip = std::string_view("192.0.2.1");
+    c.client_asn = 64512;
+    c.alpn = std::span<const uint8_t>(moq);
+    c.request_method = std::string_view("GET");
+    c.request_uri = std::string_view("https://relay.ex/moq");
+    c.request_headers = std::span(headers);
+    c.client_location = PolicyContext::GeoPoint{48.86, 2.34};
+    CatTokenValidator v;
+    CHECK_NOTHROW(v.validate(base(), c));
+
+    auto t = base();
+    t.cat.catnip = std::vector<CatNipEntry>{};
+    CHECK_THROWS_AS(v.validate(t, c), InvalidClaimValueError);
+    t = base();
+    t.cat.catalpn = std::vector<std::vector<uint8_t>>{};
+    CHECK_THROWS_AS(v.validate(t, c), InvalidClaimValueError);
+    t = base();
+    t.cat.catm = std::vector<std::string>{};
+    CHECK_THROWS_AS(v.validate(t, c), InvalidClaimValueError);
+    t = base();
+    t.cat.catu = CatUriMatchMap{};
+    CHECK_THROWS_AS(v.validate(t, c), InvalidClaimValueError);
+    t = base();
+    t.cat.cath = CatHostHeaderMatchList{};
+    CHECK_THROWS_AS(v.validate(t, c), InvalidClaimValueError);
+    t = base();
+    t.cat.catgeocoord = std::vector<GeoCoordinate>{};
+    CHECK_THROWS_AS(v.validate(t, c), GeographicValidationError);
+    t = base();
+    t.cat.catgeoiso3166 = std::vector<std::string>{};
+    CHECK_THROWS_AS(v.validate(t, c), GeographicValidationError);
+  }
 }
 
 TEST_SUITE("Usage store bounds") {
