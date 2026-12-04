@@ -4,15 +4,17 @@
  * authorization
  *
  * This example demonstrates the typical relay flow:
- * 1. Token bytes are received from the network (as CWT)
- * 2. Bytes are validated and deserialized into a CatToken
- * 3. MOQT authorization checks are performed
- * 4. DPoP proof is validated
+ * 1. Token and DPoP proof bytes are received with an MOQT message
+ * 2. The token's CWT signature is verified and its claims decoded
+ * 3. CatTokenValidator checks the claims, the DPoP proof and the MOQT
+ *    scopes against the action / namespace / track in the MOQT message
  */
 
 #include <chrono>
 #include <iostream>
+#include <memory>
 #include <span>
+#include <string>
 #include <vector>
 
 #include "catapult/catapult.hpp"
@@ -31,39 +33,49 @@ struct AuthorizationResult {
 };
 
 /**
- * @brief Validate CWT bytes received from the network
+ * @brief Authorize one MOQT action from bytes received on the network
  *
- * In a typical MOQT flow, the relay receives the CAT token as CWT bytes
- * over the network. This function validates the cryptographic signature,
- * deserializes the token, and runs the semantic validator, returning an
- * immutable ValidatedCatToken on success.
- *
- * @param cwt_bytes Raw CWT bytes from the network
- * @param verifier Algorithm with issuer's public key for signature verification
- * @param validator Configured CatTokenValidator (expected issuers, audiences,
- *                  clock-skew tolerance)
+ * @param cwt_bytes   CAT token exactly as received (the DPoP proof's `ath`
+ *                    is computed over these bytes)
+ * @param proof_bytes DPoP proof that accompanied the MOQT message
+ * @param request     action / namespace / track taken from the MOQT message
+ * @param verifier    Algorithm with issuer's public key for signature
+ *                    verification
+ * @param validator   Configured CatTokenValidator (expected issuers,
+ *                    audiences, DPoP validator)
  * @return AuthorizationResult with an immutable ValidatedCatToken on success
  */
-AuthorizationResult validate_cwt_from_network(
-    std::span<const uint8_t> cwt_bytes,
-    const CryptographicAlgorithm& verifier,
-    const CatTokenValidator& validator) {
+AuthorizationResult authorize_moqt(std::span<const uint8_t> cwt_bytes,
+                                   std::span<const uint8_t> proof_bytes,
+                                   const MoqtRequest& request,
+                                   const CryptographicAlgorithm& verifier,
+                                   const CatTokenValidator& validator) {
   AuthorizationResult result;
 
   try {
     // Validate signature and deserialize directly from raw CBOR bytes
     Cwt cwt = Cwt::validateCwt(cwt_bytes, verifier);
+
+    PolicyContext ctx;
+    ctx.presented_token = cwt_bytes;
+    ctx.dpop_proof_bytes = proof_bytes;
+    ctx.moqt_action = request.action;
+    ctx.moqt_namespace = request.track_namespace;
+    ctx.moqt_track = request.track_name;
+
     // Consume the parsed CatToken into a ValidatedCatToken; on failure
     // intoValidated throws and no ValidatedCatToken is produced.
-    result.token.emplace(validator.intoValidated(std::move(cwt.payload)));
+    result.token.emplace(validator.intoValidated(std::move(cwt.payload), ctx));
     result.authorized = true;
-    result.reason = "CWT signature valid";
+    result.reason = "All validations passed";
   } catch (const SignatureVerificationError& e) {
     result.reason = std::string("CWT signature invalid: ") + e.what();
   } catch (const InvalidTokenFormatError& e) {
     result.reason = std::string("Invalid CWT format: ") + e.what();
   } catch (const CryptoError& e) {
     result.reason = std::string("CWT validation failed: ") + e.what();
+  } catch (const DpopValidationError& e) {
+    result.reason = std::string("DPoP proof rejected: ") + e.what();
   } catch (const CatError& e) {
     result.reason = std::string("Token validation failed: ") + e.what();
   } catch (const std::exception& e) {
@@ -73,107 +85,11 @@ AuthorizationResult validate_cwt_from_network(
   return result;
 }
 
-/**
- * @brief Validate MOQT authorization after CWT validation
- */
-bool authorize_moqt(const ValidatedCatToken& token,
-                    const std::vector<uint8_t>& dpop_proof_bytes,
-                    int requested_action,
-                    const std::string& requested_namespace,
-                    const std::string& requested_track,
-                    const std::string& relay_endpoint,
-                    const CryptographicAlgorithm& client_public_verifier,
-                    std::string& reason) {
-  // Step 1: exp/nbf/moqt-reval have already been checked by
-  // CatTokenValidator::intoValidated. Audience match is issuer/relay-policy
-  // specific, so re-check it here against the relay's own identifier.
-  if (token.core().aud.has_value()) {
-    bool aud_match = false;
-    for (const auto& aud : *token.core().aud) {
-      if (aud.find("relay") != std::string::npos) {
-        aud_match = true;
-        break;
-      }
-    }
-    if (!aud_match) {
-      reason = "Token not intended for this relay";
-      return false;
-    }
-  }
-
-  // Step 2: Check MOQT authorization
-  if (!token.extended().hasMoqtClaims()) {
-    reason = "No MOQT claims in token";
-    return false;
-  }
-
-  const auto* moqt = token.extended().getMoqtClaimsReadOnly();
-  if (!moqt->isAuthorized(requested_action, requested_namespace,
-                          requested_track)) {
-    reason = "MOQT action not authorized";
-    return false;
-  }
-
-  // Step 3: Validate DPoP proof (also received as bytes from network).
-  //
-  // CAT-4-MOQT DPoP binds the token to the client key via `cnf.jkt`
-  // — the SHA-256 thumbprint of the client's public key. On the wire
-  // this is a raw byte string (RFC 8747 §3.1); DpopProofValidator
-  // compares against the base64url-encoded form, so re-encode here.
-  //
-  // Some issuer profiles also emit `cnf.kid` — the previous form of
-  // this example fell back to `cnf.kid` without a `jkt` present, which
-  // conflates key identity with a key-material-derived binding.
-  // Prefer `cnf.jkt` explicitly.
-  if (!token.dpop().cnf.has_value() ||
-      !token.dpop().cnf->jkt.has_value()) {
-    reason = "Token missing DPoP `cnf.jkt` binding";
-    return false;
-  }
-  std::string expected_thumbprint =
-      base64UrlEncode(token.dpop().cnf->jkt.value());
-
-  // Convert DPoP proof bytes to string for deserialization.
-  std::string dpop_proof_str(dpop_proof_bytes.begin(), dpop_proof_bytes.end());
-  DpopProof proof = DpopProof::deserialize(dpop_proof_str);
-
-  DpopValidationSettings dpop_settings;
-  dpop_settings.set_window(std::chrono::seconds{300});
-  DpopProofValidator validator(dpop_settings);
-
-  // CWT-encoded proofs carry a COSE_Key but no signing algorithm
-  // instance; the relay must supply a verifier built from the client
-  // public key that CWT_Sign1 will verify against. Without this,
-  // `DpopProofValidator::validate_proof` correctly fails closed — that
-  // is the audit's L-03 objection: the previous example never
-  // configured `set_cwt_verifier`, so a CWT proof would always be
-  // rejected regardless of validity. JWT proofs self-resolve their
-  // algorithm from the embedded JWK, so they do not need this hook.
-  if (proof.encoding() == DpopEncoding::CWT) {
-    validator.set_cwt_verifier(&client_public_verifier);
-  }
-
-  auto expected_uri = moqt_dpop::construct_moqt_uri(
-      relay_endpoint, requested_namespace, requested_track);
-
-  if (!validator.validate_proof(proof, requested_action, expected_uri,
-                                expected_thumbprint)) {
-    reason = "DPoP proof validation failed";
-    return false;
-  }
-
-  reason = "All validations passed";
-  return true;
-}
-
 int main() {
   std::cout << "=== MOQT Relay: Token Validation from Network Bytes ===\n\n";
 
-  // Relay configuration
-  const std::string relay_endpoint = "relay.moqt-cdn.example.com:4433";
-
   // ========================================
-  // SETUP: Simulate what the auth server does
+  // SETUP: Simulate what the auth server and client do
   // ========================================
 
   // Issuer's key pair (auth server has private key, relay has public key)
@@ -183,20 +99,12 @@ int main() {
   Es256Algorithm issuer_verifier(issuer_public);  // Relay only has public key
 
   // Client's DPoP key pair
-  auto client_algo = std::make_unique<Es256Algorithm>();
-  DpopKeyPair client_keys(std::move(client_algo));
+  const DpopProofSigner client_keys = DpopProofSigner::generate(ALG_ES256);
 
   // Auth server creates the token. Bind the client's public key via
-  // `cnf.jkt` — the SHA-256 thumbprint of the key — per CTA-5007-B
-  // §4.6.9, RFC 8747 §3.1, and CAT-4-MOQT DPoP §3. `cnf.kid` names a
-  // key by identity but does not commit to its material; `cnf.jkt` is
-  // the proof-of-possession binding the relay actually needs.
-  //
-  // On the wire `cnf.jkt` is a raw byte string (32 bytes for SHA-256);
-  // catapult's DpopKeyPair exposes the same value pre-encoded as
-  // base64url in `get_public_key_thumbprint()`. The relay-side check
-  // below re-decodes the token's `jkt` bytes to reconstruct that
-  // string before comparing.
+  // `cnf.ckt` — the RFC 9679 COSE Key Thumbprint — per draft-ietf-moq-c4m
+  // §"Token Binding". The relay accepts an action only with a DPoP proof
+  // signed by that key.
   auto token = CatToken::builder()
                    .issuer("auth.moqt-cdn.example.com")
                    .audience("relay.moqt-cdn.example.com")
@@ -204,16 +112,13 @@ int main() {
                    .build();
   {
     CatConfirmation cnf;
-    // Decode base64url form back to raw bytes to populate the wire field.
-    cnf.jkt = base64UrlDecode(client_keys.get_public_key_thumbprint());
-    token.dpop.cnf = std::move(cnf);
+    const Sha256Digest ckt = client_keys.ckt();
+    cnf.ckt = std::vector<uint8_t>(ckt.begin(), ckt.end());
+    token.withConfirmation(std::move(cnf));
   }
-
-  MoqtClaims moqt;
-  std::vector<int> publish_actions = {moqt_actions::PUBLISH};
-  moqt.addScope(publish_actions, MoqtBinaryMatch::exact("live"),
-                MoqtBinaryMatch::any());
-  token.extended.setMoqtClaims(std::move(moqt));
+  // PUBLISH any track in namespace ("live").
+  token.withMoqtActions<moqt_actions::PUBLISH>(
+      MoqtNamespaceMatch::exactly({"live"}));
 
   // ========================================
   // SERIALIZE: Auth server creates CWT bytes
@@ -226,97 +131,80 @@ int main() {
   std::cout << "  CWT size: " << cwt_bytes.size() << " bytes\n\n";
 
   // ========================================
-  // RELAY: Receives bytes from network
+  // RELAY: configured once at startup
   // ========================================
 
-  std::cout << "Step 2: Relay receives CWT bytes from network\n";
-  std::cout << "  (simulating network receive of " << cwt_bytes.size()
-            << " bytes)\n\n";
-
-  // Configure the semantic validator. The example uses the issuer and
-  // audience the auth server just embedded.
+  std::cout << "Step 2: Relay configures its validators\n\n";
+  // One DPoP validator (and replay store) shared by every connection.
+  auto dpop_validator = std::make_shared<DpopProofValidator>();
   CatTokenValidator cat_validator;
-  cat_validator
-      .withExpectedIssuers({"auth.moqt-cdn.example.com"})
-      .withExpectedAudiences({"relay.moqt-cdn.example.com"});
-
-  // Validate CWT signature and deserialize
-  std::cout << "Step 3: Validate CWT signature and semantics\n";
-  auto cwt_result =
-      validate_cwt_from_network(cwt_bytes, issuer_verifier, cat_validator);
-  if (!cwt_result.authorized || !cwt_result.token.has_value()) {
-    std::cout << "  FAILED: " << cwt_result.reason << "\n";
-    return 1;
-  }
-  std::cout << "  " << cwt_result.reason << "\n";
-  std::cout << "  Token issuer: "
-            << cwt_result.token->core().iss.value_or("unknown") << "\n\n";
+  cat_validator.withExpectedIssuers({"auth.moqt-cdn.example.com"})
+      .withExpectedAudiences({"relay.moqt-cdn.example.com"})
+      .withDpopValidator(dpop_validator);
 
   // ========================================
   // TEST SCENARIOS
   // ========================================
 
-  // Client generates a DPoP proof for the PUBLISH request. The
-  // encoding follows the pinned CAT-4-MOQT DPoP profile — CWT here.
-  // The relay must therefore supply a verifier built from the client
-  // public key, because CWT proofs do not embed the algorithm the way
-  // JWTs (via JWK) do.
-  const auto& client_public_verifier = client_keys.get_algorithm();
-  auto jti = moqt_dpop::generate_jti();
-  auto proof = client_keys.generate_proof(moqt_actions::PUBLISH, "live",
-                                          "video", relay_endpoint, jti);
-  std::string proof_str = proof.serialize();
-  std::vector<uint8_t> proof_bytes(proof_str.begin(), proof_str.end());
-
-  const ValidatedCatToken& validated = *cwt_result.token;
+  const MoqtTrackNamespace live{"live"};
+  const MoqtTrackNamespace other{"other"};
+  auto print = [](const AuthorizationResult& r) {
+    std::cout << "  Result: " << (r.authorized ? "AUTHORIZED" : "DENIED")
+              << " - " << r.reason << "\n\n";
+  };
 
   // Test 1: Valid request
   std::cout << "Test 1: Valid PUBLISH to live/video\n";
-  std::string reason1;
-  bool ok1 = authorize_moqt(validated, proof_bytes, moqt_actions::PUBLISH,
-                            "live", "video", relay_endpoint,
-                            client_public_verifier, reason1);
-  std::cout << "  Result: " << (ok1 ? "AUTHORIZED" : "DENIED") << " - "
-            << reason1 << "\n\n";
+  const MoqtRequest req1{moqt_actions::PUBLISH, live.view(),
+                         moqtBytes("video")};
+  auto result1 =
+      authorize_moqt(cwt_bytes, client_keys.createProof(req1, cwt_bytes), req1,
+                     issuer_verifier, cat_validator);
+  print(result1);
+  if (result1.token) {
+    std::cout << "  Token issuer: "
+              << result1.token->core().iss.value_or("unknown") << "\n\n";
+  }
 
   // Test 2: Unauthorized action
   std::cout << "Test 2: SUBSCRIBE (not permitted)\n";
-  auto proof2 =
-      client_keys.generate_proof(moqt_actions::SUBSCRIBE, "live", "video",
-                                 relay_endpoint, moqt_dpop::generate_jti());
-  std::string proof2_str = proof2.serialize();
-  std::vector<uint8_t> proof2_bytes(proof2_str.begin(), proof2_str.end());
-  std::string reason2;
-  bool ok2 = authorize_moqt(validated, proof2_bytes, moqt_actions::SUBSCRIBE,
-                            "live", "video", relay_endpoint,
-                            client_public_verifier, reason2);
-  std::cout << "  Result: " << (ok2 ? "AUTHORIZED" : "DENIED") << " - "
-            << reason2 << "\n\n";
+  const MoqtRequest req2{moqt_actions::SUBSCRIBE, live.view(),
+                         moqtBytes("video")};
+  auto result2 =
+      authorize_moqt(cwt_bytes, client_keys.createProof(req2, cwt_bytes), req2,
+                     issuer_verifier, cat_validator);
+  print(result2);
 
   // Test 3: Wrong namespace
   std::cout << "Test 3: PUBLISH to wrong namespace\n";
-  auto proof3 =
-      client_keys.generate_proof(moqt_actions::PUBLISH, "other", "video",
-                                 relay_endpoint, moqt_dpop::generate_jti());
-  std::string proof3_str = proof3.serialize();
-  std::vector<uint8_t> proof3_bytes(proof3_str.begin(), proof3_str.end());
-  std::string reason3;
-  bool ok3 = authorize_moqt(validated, proof3_bytes, moqt_actions::PUBLISH,
-                            "other", "video", relay_endpoint,
-                            client_public_verifier, reason3);
-  std::cout << "  Result: " << (ok3 ? "AUTHORIZED" : "DENIED") << " - "
-            << reason3 << "\n\n";
+  const MoqtRequest req3{moqt_actions::PUBLISH, other.view(),
+                         moqtBytes("video")};
+  auto result3 =
+      authorize_moqt(cwt_bytes, client_keys.createProof(req3, cwt_bytes), req3,
+                     issuer_verifier, cat_validator);
+  print(result3);
 
-  // Test 4: Invalid CWT signature
-  std::cout << "Test 4: Invalid CWT signature (tampered bytes)\n";
+  // Test 4: Missing DPoP proof for a bound token
+  std::cout << "Test 4: PUBLISH to live/video without a DPoP proof\n";
+  auto result4 =
+      authorize_moqt(cwt_bytes, {}, req1, issuer_verifier, cat_validator);
+  print(result4);
+
+  // Test 5: Invalid CWT signature
+  std::cout << "Test 5: Invalid CWT signature (tampered bytes)\n";
   std::vector<uint8_t> tampered_bytes = cwt_bytes;
   if (!tampered_bytes.empty()) {
     tampered_bytes.back() ^= 0xFF;  // Flip bits in last byte
   }
-  auto result4 =
-      validate_cwt_from_network(tampered_bytes, issuer_verifier, cat_validator);
-  std::cout << "  Result: " << (result4.authorized ? "AUTHORIZED" : "DENIED")
-            << " - " << result4.reason << "\n";
+  auto result5 = authorize_moqt(tampered_bytes,
+                                client_keys.createProof(req1, tampered_bytes),
+                                req1, issuer_verifier, cat_validator);
+  print(result5);
 
-  return 0;
+  const bool as_expected = result1.authorized && !result2.authorized &&
+                           !result3.authorized && !result4.authorized &&
+                           !result5.authorized;
+  std::cout << (as_expected ? "All scenarios behaved as expected.\n"
+                            : "Some scenarios did NOT behave as expected.\n");
+  return as_expected ? 0 : 1;
 }

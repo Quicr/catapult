@@ -39,6 +39,9 @@ constexpr bool is_valid_operator() {
          Op == CompositeOperator::AND;
 }
 
+/// Three-valued result of evaluating a composite with a generic validator.
+enum class CompositeVerdict : uint8_t { NotAcceptable, Acceptable, Unknown };
+
 // Forward declarations - TypedCompositeClaim templates
 template <CompositeOperator Op>
   requires(is_valid_operator<Op>())
@@ -116,8 +119,10 @@ constexpr size_t MAX_CLAIM_SETS_PER_COMPOSITE = 100;
 /**
  * @brief Compile-time validation of claim identifier
  */
+// RFC 8392 §9.1: registered labels are 1..65535; labels below -65536 are
+// Private Use (used by draft-ietf-moq-c4m for its unassigned claims).
 consteval bool is_valid_claim_id(int64_t claim_id) noexcept {
-  return claim_id >= 1 && claim_id <= 65535;
+  return (claim_id >= 1 && claim_id <= 65535) || claim_id < -65536;
 }
 
 /**
@@ -226,20 +231,53 @@ class TypedCompositeClaim {
       : claims(init_claims) {}
 
   /**
-   * @brief Compile-time evaluation
+   * @brief Evaluate with a generic `TokenValidator`.
+   *
+   * A generic validator only reports "valid" or "threw", and a throw can
+   * mean "not acceptable" or "could not be evaluated". The result is
+   * therefore three-valued (Kleene logic): a throw is `Unknown`, and only
+   * `Acceptable` counts as true. Under `nor` an unknown claim set can never
+   * make the composite pass. `CatTokenValidator` uses its own
+   * context-aware evaluator instead of this one.
    */
   template <TokenValidator Validator>
   bool evaluate(const Validator& validator) const {
-    auto evaluator = [this, &validator](const ClaimSet& claimSet) -> bool {
-      return evaluateClaimSet(claimSet, validator);
-    };
+    return evaluateVerdict(validator) == CompositeVerdict::Acceptable;
+  }
 
-    if constexpr (Op == CompositeOperator::OR) {
-      return std::ranges::any_of(claims, evaluator);
-    } else if constexpr (Op == CompositeOperator::NOR) {
-      return !std::ranges::any_of(claims, evaluator);
-    } else if constexpr (Op == CompositeOperator::AND) {
-      return std::ranges::all_of(claims, evaluator);
+  template <TokenValidator Validator>
+  CompositeVerdict evaluateVerdict(const Validator& validator) const {
+    bool unknown = false;
+    if constexpr (Op == CompositeOperator::AND) {
+      for (const auto& cs : claims) {
+        const auto v = evaluateClaimSet(cs, validator);
+        if (v == CompositeVerdict::NotAcceptable) {
+          return CompositeVerdict::NotAcceptable;
+        }
+        unknown |= v == CompositeVerdict::Unknown;
+      }
+      return unknown ? CompositeVerdict::Unknown : CompositeVerdict::Acceptable;
+    } else {
+      CompositeVerdict any = CompositeVerdict::NotAcceptable;
+      for (const auto& cs : claims) {
+        const auto v = evaluateClaimSet(cs, validator);
+        if (v == CompositeVerdict::Acceptable) {
+          any = CompositeVerdict::Acceptable;
+          break;
+        }
+        unknown |= v == CompositeVerdict::Unknown;
+      }
+      if (any != CompositeVerdict::Acceptable && unknown) {
+        any = CompositeVerdict::Unknown;
+      }
+      if constexpr (Op == CompositeOperator::OR) {
+        return any;
+      } else {
+        return any == CompositeVerdict::Unknown ? CompositeVerdict::Unknown
+               : any == CompositeVerdict::Acceptable
+                   ? CompositeVerdict::NotAcceptable
+                   : CompositeVerdict::Acceptable;
+      }
     }
   }
 
@@ -331,8 +369,8 @@ class TypedCompositeClaim {
 
  private:
   template <typename Validator>
-  bool evaluateClaimSet(const ClaimSet& claimSet,
-                        const Validator& validator) const;
+  CompositeVerdict evaluateClaimSet(const ClaimSet& claimSet,
+                                    const Validator& validator) const;
 };
 
 /**

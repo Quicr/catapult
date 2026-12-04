@@ -166,7 +166,9 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
         std::string tamperedCwt = signedCwt;
         if (!tamperedCwt.empty()) {
-            size_t pos = std::min(size_t(10), tamperedCwt.size() - 1);
+            // Flip a character inside the signature (not the final one,
+            // whose low bits may be base64url padding).
+            size_t pos = tamperedCwt.size() > 5 ? tamperedCwt.size() - 5 : 0;
             tamperedCwt[pos] = (tamperedCwt[pos] == 'A') ? 'B' : 'A';
         }
         
@@ -605,7 +607,9 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         tampered[pos] = (tampered[pos] == 'A') ? 'B' : 'A';
 
         Ps256Algorithm verifyAlg(kp.second);
-        CHECK_THROWS_AS(Cwt::validateCwtBase64(tampered, verifyAlg), CryptoError);
+        // Depending on which byte changed this is a signature failure or a
+        // structural one; either way the token is rejected.
+        CHECK_THROWS_AS(Cwt::validateCwtBase64(tampered, verifyAlg), CatError);
     }
 
     TEST_CASE("PS256 - Verifier algorithm mismatch is rejected") {

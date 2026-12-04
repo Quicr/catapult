@@ -260,3 +260,15 @@ TEST_CASE("strict COSE envelope accepts untagged COSE array") {
   CHECK_FALSE(env.tag.has_value());
   CHECK(cbor_typeof(env.item.get()) == CBOR_TYPE_ARRAY);
 }
+
+TEST_CASE("Duplicate keys are detected by value, whatever the integer width") {
+  // {1: 0, 1 (as uint16): 0} and {-1: 0, -1 (as negint64): 0}
+  const std::vector<uint8_t> wide = {0xa2, 0x01, 0x00, 0x19, 0x00, 0x01, 0x00};
+  const std::vector<uint8_t> wide_neg = {0xa2, 0x20, 0x00, 0x3b, 0, 0, 0,
+                                         0,    0,    0,    0,    0, 0x00};
+  catapult::internal::StrictCborOptions relaxed;
+  relaxed.require_canonical_map_order = false;
+  relaxed.require_shortest_integer = false;
+  CHECK_THROWS(catapult::internal::loadStrict(wide, relaxed));
+  CHECK_THROWS(catapult::internal::loadStrict(wide_neg, relaxed));
+}

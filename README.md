@@ -10,187 +10,140 @@
 [![License](https://img.shields.io/badge/License-BSD_2--Clause-blue.svg)](BSD-2-Clause.txt)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-blue.svg)](https://en.cppreference.com/w/cpp/20)
 
-CI covers Linux x86_64, Linux ARM64, macOS ARM64 (Apple Silicon), and Windows x86_64 (MSVC v143 on Server 2022).
+Catapult is a C++20 library for Common Access Tokens (CAT, CTA-5007-B). Its
+main use is authorizing Media over QUIC (MOQT) through CAT-4-MOQT
+(draft-ietf-moq-c4m): issuers sign tokens that grant MOQT actions on
+namespaces and tracks, clients bind them to a key with DPoP proofs, and
+relays validate both before admitting a request. It works for any other
+token-based access control too.
 
-Catapult is a modern C++ library that provides secure, high-performance implementation
-for Common Access Token. One of the primary application goals for Catapult is 
-supporting authorization for Media Over QUIC applications. However, the 
-library is designed to be flexible and can be used in various other contexts
-where secure token-based access control is required.
+CI covers Linux x86_64 and ARM64, macOS ARM64 and Windows x86_64 (MSVC).
 
-## Build Process
+## Get started
 
-### Prerequisites
+There are three ways in, depending on what you need.
 
-- C++ Compiler: GCC-12+ or Clang-17+ with full C++20 support
-- CMake: 3.16 or later
-- Git: For cloning and submodule management
-- Just: `cargo install just` or `brew install just` (optional, for justfile support)
-- Dependencies: OpenSSL, libcbor, nlohmann-json, spdlog
-
-### Clone and Setup
+### 1. Use the library
 
 ```bash
-# Clone the repository
-git clone <repository-url>
-cd catapult
-
-# Initialize and update submodules
+git clone https://github.com/Quicr/catapult.git && cd catapult
 git submodule update --init --recursive
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j && ctest --test-dir build
 ```
 
-### Local Build
+Issue a token, prove possession on the client, and admit the request on a
+relay:
 
-#### Using Just (Recommended)
+```cpp
+#include "catapult/catapult.hpp"
+using namespace catapult;
+
+// Issuer key (relays hold only the public half) and the client's DPoP key.
+auto [issuer_private, issuer_public] = Es256Algorithm::generateSecureKeyPair();
+Es256Algorithm issuer(issuer_private, issuer_public);
+const DpopProofSigner client = DpopProofSigner::generate(ALG_ES256);
+
+// 1. Issuer: a token that may PUBLISH in namespace ("live"), bound to the
+//    client key through cnf.ckt.
+auto token = CatToken::builder()
+                 .issuer("auth.example")
+                 .audience("relay.example")
+                 .expiresIn(std::chrono::hours{1})
+                 .build();
+CatConfirmation cnf;
+const Sha256Digest ckt = client.ckt();
+cnf.ckt = std::vector<uint8_t>(ckt.begin(), ckt.end());
+token.withConfirmation(std::move(cnf));
+token.withMoqtActions<moqt_actions::PUBLISH>(MoqtNamespaceMatch::exactly({"live"}));
+std::vector<uint8_t> cwt = Cwt(ALG_ES256, token).createCwt(CwtMode::Signed, issuer);
+
+// 2. Client: one DPoP proof per MOQT request.
+const MoqtTrackNamespace live{"live"};
+const MoqtRequest request{moqt_actions::PUBLISH, live.view(), moqtBytes("video")};
+std::vector<uint8_t> proof = client.createProof(request, cwt);
+
+// 3. Relay: configure once, then admit each request.
+CatTokenValidator validator;
+validator.withExpectedIssuers({"auth.example"})
+    .withExpectedAudiences({"relay.example"})
+    .withDpopValidator(std::make_shared<DpopProofValidator>());
+Es256Algorithm verifier(issuer_public);
+
+PolicyContext ctx;
+ctx.presented_token = cwt;
+ctx.dpop_proof_bytes = proof;
+ctx.moqt_action = request.action;
+ctx.moqt_namespace = request.track_namespace;
+ctx.moqt_track = request.track_name;
+
+// Throws a CatError subclass if the signature, a claim, the scope or the
+// proof fails. Presenting the same proof again throws ReplayAttackError.
+ValidatedCatToken admitted =
+    validator.intoValidated(Cwt::validateCwt(cwt, verifier).payload, ctx);
+```
+
+Next: [Examples](#examples) for complete programs, and
+[docs/replay-protection.md](docs/replay-protection.md) before running more
+than one relay.
+
+### 2. Use the command-line tools
+
+`c4m_generate` makes keys, tokens and DPoP proofs; `c4m_validate` checks a
+token blob exactly as a relay would.
 
 ```bash
-# Build the project (using make internally)
-just build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCATAPULT_INSTALL=OFF
+cmake --build build --target c4m_generate c4m_validate
 
-# Build using cmake directly
-just build-cmake
-
-# Run tests
-just test
-
-# Run specific test suites (doctest filters use wildcards)
-./build/catapult_tests --test-suite="*MOQT*"   # MOQT-related suites
-./build/catapult_tests --test-suite="*DPoP*"   # DPoP-related suites
-./build/catapult_tests --list-test-suites      # See all suites
-
-# Clean build directory
-just clean
-
-# Show all available commands
-just help
+./build/c4m_generate keygen --alg ES256 --out issuer
+./build/c4m_generate token --key issuer.key --iss auth.example \
+    --aud relay.example --scope 'publish:live/*:video' --out token.b64
+./build/c4m_validate --token token.b64 --key issuer.pub \
+    --action publish --namespace live/sports --track video
 ```
 
-#### Using Make (Traditional)
+Full reference, DPoP proofs and scripting: [docs/tools.md](docs/tools.md).
 
-```bash
-# Build the project
-make
+### 3. Use it in a browser
 
-# Run tests  
-make test
+The web tool runs the same two programs, compiled to WebAssembly, in your
+browser: <https://quicr.github.io/catapult/>. Keys and tokens never leave
+the page. To run it locally, see [docs/tools.md](docs/tools.md#web-tool).
 
-# Show all available commands
-make help
-```
+## Examples
 
-#### Using CMake Directly
+All are built with the project (`build/<name>`).
 
-```bash
-# Create build directory
-mkdir build && cd build
+| Example | Shows |
+|---------|-------|
+| [relay_token_validation](examples/relay_token_validation.cpp) | Relay admission: signature, claims, MOQT scope and DPoP proof, with rejected cases |
+| [moqt_dpop_example](examples/moqt_dpop_example.cpp) | End-to-end issuer → client DPoP proof → relay, for ES256, ES384 and EdDSA client keys |
+| [server_token_issuance](examples/server_token_issuance.cpp) | Issuing CAT tokens for MOQT clients |
+| [client_token_usage](examples/client_token_usage.cpp) | Client side: presenting tokens with DPoP proofs |
+| [async_relay_admission](examples/async_relay_admission.cpp) | Event-loop relay using asynchronous shared replay and usage stores (`admitAsync`, `revalidateAsync`) |
+| [fleet_adapter_integration](examples/fleet_adapter_integration.cpp) | Wiring a shared `ReplayStore`, `UsageStateHook` and `PolicyCache` for a relay fleet |
+| [cat_cwt_crypto](examples/cat_cwt_crypto.cpp) | CWT MAC, signature and encryption with composite claims |
+| [cat_cwt_per_signature_example](examples/cat_cwt_per_signature_example.cpp) | COSE_Sign with a different algorithm per signature |
+| [cat_token_json_example](examples/cat_token_json_example.cpp) | JSON form of CAT tokens |
 
-# Configure with CMake
-cmake .. -DCMAKE_BUILD_TYPE=Release -DENABLE_LOGGING=ON
+## Documentation
 
-# Build the project
-make -j$(nproc)
+| Guide | Read it for |
+|-------|-------------|
+| [MOQT authorization](docs/moqt_scope_design.md) | The `moqt`, `moqt-reval` and DPoP claims, validation order, relay setup, asynchronous admission |
+| [Replay protection](docs/replay-protection.md) | DPoP proof replay and `catreplay`, single relay vs fleet, synchronous vs asynchronous stores, DPoP replay scope |
+| [Operations](docs/operations.md) | Running a relay fleet: deployment checklist, key rotation, clocks, metrics, shared-store contracts |
+| [CWT usage](docs/cwt_usage.md) | Creating and validating CWTs: MAC, encryption, single and multi signature |
+| [Migrating to 3.0](docs/migration-3.0.md) | API changes from 2.x |
+| [Tools and web tool](docs/tools.md) | `c4m_generate`, `c4m_validate`, the web tool, and the cross-implementation vector checks |
+| [Building and testing](docs/building.md) | Prerequisites, build options, Docker, sanitizers, fuzzing, benchmarks |
 
-# Run tests
-./catapult_tests
+Metrics: install a `MetricsSink` with `catapult::metrics::setMetricsSink(...)`
+(`include/catapult/metrics.hpp`) to receive counters and observations for
+parser decisions, policy outcomes, DPoP results and cache hits. With no sink
+installed this costs nothing.
 
-# Run a specific test suite (doctest filters use wildcards)
-./catapult_tests --test-suite="*MOQT*"
+## License
 
-# List all suites, or query the doctest options
-./catapult_tests --list-test-suites
-./catapult_tests --help
-```
-
-## Docker Build and Test
-
-### Quick Start with Docker Scripts
-
-Build the project:
-```bash
-# Build for Alpine 
-./docker-build.sh
-
-# Build for Alpine x86_64 (explicit)
-./docker-build.sh alpine
-
-# Build for Raspberry Pi ARM64
-./docker-build.sh raspberrypi
-
-# Clean build
-CLEAN=true ./docker-build.sh alpine
-```
-
-Run tests:
-```bash
-
-# Run basic tests on specific platform
-./docker-test.sh alpine
-./docker-test.sh raspberrypi
-
-# Run all test types (basic, memory, performance, analysis)
-./docker-test.sh alpine all
-./docker-test.sh raspberrypi all
-
-```
-
-## Build Options
-
-| Option | Default | Purpose |
-|--------|---------|---------|
-| `ENABLE_LOGGING` | ON | Compile in spdlog-based logging |
-| `CATAPULT_ENABLE_JSON` | ON | JSON serialization (requires nlohmann_json) |
-| `CATAPULT_ENABLE_SANITIZERS` | OFF | ASan + UBSan |
-| `CATAPULT_ENABLE_TSAN` | OFF | ThreadSanitizer (mutually exclusive with ASan) |
-| `CATAPULT_ENABLE_WERROR` | OFF | Treat compiler warnings as errors |
-| `CATAPULT_ENABLE_LTO` | OFF | Link-time optimization for library targets |
-| `CATAPULT_ENABLE_FUZZERS` | OFF | Build libFuzzer harnesses (Clang only) |
-
-## Sanitizer Testing (ASan/UBSan)
-
-```bash
-cmake -S . -B build-san \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DCATAPULT_ENABLE_SANITIZERS=ON \
-  -DENABLE_LOGGING=OFF
-
-cmake --build build-san -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
-
-# Run tests under sanitizers
-ASAN_OPTIONS="detect_leaks=1:halt_on_error=1" \
-UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1" \
-ctest --test-dir build-san --output-on-failure --timeout 600
-```
-
-On macOS, remove `detect_leaks=1` as it is not supported.
-
-## Fuzzing (Clang + libFuzzer)
-
-```bash
-CC=clang CXX=clang++ cmake -S . -B build-fuzz \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DCATAPULT_ENABLE_FUZZERS=ON
-
-cmake --build build-fuzz -j$(nproc 2>/dev/null || sysctl -n hw.ncpu)
-
-# Fuzz targets live under build-fuzz/fuzz/. Corpora are under fuzz/corpus/.
-./build-fuzz/fuzz/fuzz_base64url fuzz/corpus/fuzz_base64url -runs=100000
-```
-
-## Observability
-
-Applications inject a `MetricsSink` implementation via
-`catapult::metrics::setMetricsSink(...)` (from `include/catapult/metrics.hpp`)
-to receive counter, observation, and gauge samples for parser decisions,
-policy accept/reject events, DPoP proof outcomes, and cache hits. When no
-sink is installed the observability path is zero-cost.
-
-## Benchmarks
-
-### Local Benchmarks
-
-```bash
-# Google Benchmark executable (if available)
-./build/catapult_benchmarks
-```
-
-
+BSD 2-Clause; see [BSD-2-Clause.txt](BSD-2-Clause.txt).

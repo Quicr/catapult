@@ -7,12 +7,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
 #include <memory>
 #include <ranges>
 #include <unordered_set>
+#include <utility>
 
+#include "async_store.hpp"
 #include "authorization_policy.hpp"
 #include "crypto.hpp"
+#include "dpop.hpp"
 #include "error.hpp"
 #include "revalidation_callback.hpp"
 #include "token.hpp"
@@ -70,6 +74,13 @@ class ValidatedCatToken {
    */
   const CatToken& token() const noexcept { return token_; }
 
+  /// `moqt-reval` interval the relay must revalidate within, or nullopt
+  /// when the token must not be revalidated.
+  std::optional<std::chrono::milliseconds> revalidationInterval()
+      const noexcept {
+    return token_.extended.revalidationInterval();
+  }
+
  private:
   friend class CatTokenValidator;
   explicit ValidatedCatToken(CatToken token) noexcept
@@ -78,8 +89,127 @@ class ValidatedCatToken {
 };
 
 /**
+ * @brief A token that passed every check but whose replay and usage state
+ *        is not yet recorded.
+ *
+ * Produced by `CatTokenValidator::prepareAdmission()` and consumed by
+ * `commitAdmission()`. Move-only; dropping it admits nothing and records
+ * nothing.
+ */
+class PendingAdmission {
+ public:
+  PendingAdmission(const PendingAdmission&) = delete;
+  PendingAdmission& operator=(const PendingAdmission&) = delete;
+  // A moved-from admission is disarmed: committing it fails instead of
+  // admitting its (moved-out, empty) token.
+  PendingAdmission(PendingAdmission&& o) noexcept
+      : token_(std::move(o.token_)),
+        dpop_(std::move(o.dpop_)),
+        usage_(std::move(o.usage_)),
+        now_(o.now_),
+        started_(o.started_),
+        armed_(std::exchange(o.armed_, false)) {}
+  PendingAdmission& operator=(PendingAdmission&& o) noexcept {
+    if (this != &o) {
+      token_ = std::move(o.token_);
+      dpop_ = std::move(o.dpop_);
+      usage_ = std::move(o.usage_);
+      now_ = o.now_;
+      started_ = o.started_;
+      armed_ = std::exchange(o.armed_, false);
+    }
+    return *this;
+  }
+  ~PendingAdmission() = default;
+
+  /// True when commit needs the DPoP replay store or the usage store.
+  [[nodiscard]] bool needsStore() const noexcept {
+    return armed_ && (dpop_.has_value() || usage_.has_value());
+  }
+
+ private:
+  friend class CatTokenValidator;
+  struct UsagePlan {
+    std::string key;      ///< `usageStateKey(iss, cti)`
+    std::string binding;  ///< relay instance + connection id (`catreplay` 1)
+    CatReplayMode mode = CatReplayMode::None;
+    std::optional<std::chrono::system_clock::time_point> retain_until;
+  };
+  PendingAdmission() = default;
+  CatToken token_;
+  std::optional<VerifiedDpopProof> dpop_;
+  std::optional<UsagePlan> usage_;
+  std::chrono::system_clock::time_point now_{};
+  std::chrono::steady_clock::time_point started_{};
+  bool armed_ = false;  ///< set only by a successful prepareAdmission()
+};
+
+/// Completion of an asynchronous admission; called exactly once.
+using AdmissionDone =
+    std::function<void(Result<ValidatedCatToken, CatErrorCode>)>;
+/// Completion of an asynchronous revalidation; `SUCCESS` or the reason.
+using RevalidationDone = std::function<void(CatErrorCode)>;
+
+/**
  * @brief Validator for CAT tokens with configurable validation rules
  */
+/**
+ * @brief Settings for `CatTokenValidator::forMoqtRelay()`.
+ */
+struct MoqtRelayProfile {
+  std::vector<std::string> issuers;    ///< required, non-empty
+  std::vector<std::string> audiences;  ///< required, non-empty
+  /// DPoP validator shared by every connection; one is created when null.
+  std::shared_ptr<DpopProofValidator> dpop;
+  /// Replay / usage backend for `catreplay`. Without one, `catreplay`
+  /// tokens are rejected.
+  std::shared_ptr<UsageStateHook> usage;
+  /// Policy hook for `catpor`, `catif`, `catr` and the ISO / geohash /
+  /// altitude claims. Without one, tokens carrying them are rejected.
+  std::shared_ptr<AuthorizationPolicyHook> policy;
+  /// Shortest `moqt-reval` the relay re-runs `revalidate()` at; unset means
+  /// the relay does not revalidate and such tokens are rejected.
+  std::optional<std::chrono::milliseconds> min_revalidation;
+  /// See `CatTokenValidator::withStrictNamespaceActions()`.
+  bool strict_namespace_actions = false;
+  int64_t clock_skew_seconds = 0;
+
+  /// `Fleet` (the default) refuses to build unless the DPoP replay store
+  /// (see `dpop_replay_scope`) and the usage store meet
+  /// `fleet_requirements`: in-memory stores let a token or proof be
+  /// replayed against a sibling relay. A single relay with no peers opts
+  /// out with `SingleRelay`.
+  enum class Deployment { Fleet, SingleRelay };
+  Deployment deployment = Deployment::Fleet;
+  FleetRequirements fleet_requirements{};
+
+  /// Where a DPoP proof `cti` must be unique in a `Fleet` deployment.
+  ///
+  /// `Fleet` (the default) requires the DPoP replay store to meet
+  /// `fleet_requirements`, so a proof accepted by one relay is a replay on
+  /// every relay.
+  ///
+  /// `PerRelay` accepts a per-process replay store: a proof captured in
+  /// flight (from relay logs or a compromised relay) can then be replayed
+  /// for the same action, namespace and track once on each sibling relay
+  /// that accepts the token, within the proof window. This is the usual
+  /// RFC 9449 deployment and what draft-ietf-moq-c4m requires ("the
+  /// relay"); see docs/replay-protection.md §4.6 for the risk and the
+  /// mitigations. It never relaxes the `catreplay` usage store, which
+  /// still has to meet `fleet_requirements`. Logged at startup.
+  enum class DpopReplayScope { Fleet, PerRelay };
+  DpopReplayScope dpop_replay_scope = DpopReplayScope::Fleet;
+  /// See `CatTokenValidator::withRelayInstanceId()`.
+  std::optional<std::string> relay_instance_id;
+  /// See `CatTokenValidator::withRequestTimeTolerance()`.
+  std::chrono::seconds request_time_tolerance{60};
+  /// Asynchronous stores for event-loop relays (`admitAsync()`). When set,
+  /// the fleet gate checks these instead of the synchronous stores, and
+  /// synchronous admission refuses tokens that would need them.
+  std::shared_ptr<AsyncReplayStore> async_replay;
+  std::shared_ptr<AsyncUsageStateHook> async_usage;
+};
+
 class CatTokenValidator {
  private:
   std::optional<std::unordered_set<std::string>>
@@ -106,7 +236,7 @@ class CatTokenValidator {
   ///< was not.
   std::shared_ptr<AuthorizationPolicyHook> authz_policy_;
   ///< Enforcement hook for semantic claims the library cannot decide
-  ///< from token state alone: `catpor`, `catdpop`, `catif`, `catr`,
+  ///< from token state alone: `catpor`, `catif`, `catr`,
   ///< `catgeoiso3166`, `geohash`, `catgeoalt`. Ownership as above.
   ///< `nullptr` means "no policy" — when a token carries any of these
   ///< claims and no hook is installed, validation fails closed with a
@@ -122,6 +252,32 @@ class CatTokenValidator {
   ///< `MissingRequiredClaimError` *before* any policy callback fires,
   ///< so a forgetful caller cannot silently succeed against a hook
   ///< that fails to check its own inputs.
+  std::shared_ptr<DpopProofValidator> dpop_validator_;
+  ///< Verifies DPoP proofs for tokens carrying `cnf`. Without one, every
+  ///< DPoP-bound token is rejected.
+  std::shared_ptr<AsyncReplayStore> async_replay_;
+  std::shared_ptr<AsyncUsageStateHook> async_usage_;
+  ///< Stores for `commitAdmission()`. When set, they replace the DPoP
+  ///< validator's replay store / `usage_state_` for asynchronous admission,
+  ///< and synchronous admission of a token that needs them fails closed.
+  std::optional<std::chrono::milliseconds> min_reval_interval_;
+  ///< Shortest `moqt-reval` interval this relay can honour. Unset means
+  ///< the relay does not revalidate, so every token with a non-zero
+  ///< `moqt-reval` is rejected (draft-ietf-moq-c4m §"moqt-reval claim").
+  bool strict_namespace_actions_ = false;
+  ///< See `withStrictNamespaceActions()`.
+  bool moqt_action_required_ = false;
+  std::optional<std::chrono::seconds> request_time_tolerance_;
+  ///< When set, `PolicyContext::request_time` must lie within this distance
+  ///< of the system clock.
+  std::string relay_instance_id_;
+  ///< Prefixed to `PolicyContext::connection_id` for `catreplay` = 1
+  ///< bindings. Random per process unless set by `withRelayInstanceId()`.
+  static constexpr size_t kMaxConnectionIdBytes = 128;
+  ///< Set by `forMoqtRelay()`: every request must name its MOQT action, so
+  ///< the "actions are blocked by default" rule cannot be bypassed by a
+  ///< call that leaves the action out (e.g. a SETUP check).
+  ///< See `withStrictNamespaceActions()`.
   bool moqt_scope_context_optional_ = false;
   ///< When false (the default) a token carrying MOQT scope claims is
   ///< rejected unless the caller supplied a complete
@@ -140,6 +296,18 @@ class CatTokenValidator {
    * @brief Construct a validator with default settings
    */
   CatTokenValidator();
+
+  /**
+   * @brief A validator configured for a MOQT relay.
+   *
+   * Requires expected issuers and audiences, installs DPoP (a new
+   * `DpopProofValidator` unless one is supplied) and requires every
+   * request to name its MOQT action (`PolicyContext::moqt_action`; SETUP is
+   * `moqt_actions::SETUP`). Throws `InvalidClaimValueError` if issuers or
+   * audiences are empty. Prefer this over a bare `CatTokenValidator`, whose
+   * defaults check neither issuer nor audience.
+   */
+  static CatTokenValidator forMoqtRelay(MoqtRelayProfile profile);
 
   /**
    * @brief Set expected token issuers
@@ -205,7 +373,7 @@ class CatTokenValidator {
   /**
    * @brief Install a semantic authorization-policy hook.
    *
-   * Consulted when a token carries any of `catpor`, `catdpop`, `catif`,
+   * Consulted when a token carries any of `catpor`, `catif`,
    * `catr`, `catgeoiso3166`, `geohash`, or `catgeoalt`. Without a hook
    * installed the validator MUST fail closed on these claims — the
    * library cannot decide their semantics from token state alone, and
@@ -263,6 +431,113 @@ class CatTokenValidator {
   CatTokenValidator& withMoqtScopeContextOptional(bool optional = true);
 
   /**
+   * @brief Enable DPoP (draft-ietf-moq-c4m §"DPoP for MOQT").
+   *
+   * Tokens carrying `cnf` are admitted only with a valid proof in
+   * `PolicyContext::dpop_proof_bytes`, the presented token bytes in
+   * `PolicyContext::presented_token` and the MOQT action tuple. Proof
+   * replay state is committed only after every other check passes.
+   */
+  CatTokenValidator& withDpopValidator(
+      std::shared_ptr<DpopProofValidator> validator);
+
+  /**
+   * @brief Record DPoP proof `cti`s through an asynchronous store.
+   *
+   * Used by `commitAdmission()` / `admitAsync()` in place of the DPoP
+   * validator's synchronous replay store; the validator still verifies
+   * proofs and applies the per-key rate limit. Synchronous admission of a
+   * DPoP token then throws, so a relay cannot fall back to a store its
+   * siblings do not share.
+   */
+  CatTokenValidator& withAsyncReplayStore(
+      std::shared_ptr<AsyncReplayStore> store);
+
+  /// Asynchronous `catreplay` store; see `withAsyncReplayStore()`.
+  CatTokenValidator& withAsyncUsageStore(
+      std::shared_ptr<AsyncUsageStateHook> store);
+
+  /**
+   * @brief Phase 1 of asynchronous admission: every check, no side effects.
+   *
+   * Runs exactly the checks of `intoValidated(token, context)`, including
+   * DPoP proof verification, and throws the same errors, but records no
+   * replay or usage state. CPU-only; safe on an event loop. The context is
+   * not retained.
+   */
+  [[nodiscard]] PendingAdmission prepareAdmission(
+      CatToken token, const PolicyContext& context) const;
+
+  /**
+   * @brief Phase 2: record the DPoP proof `cti`, then the `catreplay`
+   *        binding, and complete.
+   *
+   * `done` is called exactly once, on the thread that completes the last
+   * store operation (possibly inline, before this returns). A pending
+   * admission that needs no store completes inline. The validator may be
+   * destroyed before `done` runs; the stores it was configured with are
+   * kept alive by the operation. Without asynchronous stores, the
+   * synchronous ones are used inline.
+   */
+  void commitAdmission(PendingAdmission pending, AdmissionDone done) const;
+
+  /// `prepareAdmission()` then `commitAdmission()`; a check failure
+  /// completes `done` inline with its error code.
+  void admitAsync(CatToken token, const PolicyContext& context,
+                  AdmissionDone done) const;
+
+  /// Asynchronous `revalidate()`: the checks run inline, then the
+  /// revocation lookup goes through the asynchronous usage store.
+  void revalidateAsync(const ValidatedCatToken& token,
+                       const PolicyContext& context,
+                       RevalidationDone done) const;
+
+  /**
+   * @brief Declare that this relay revalidates tokens with `moqt-reval`.
+   *
+   * @param min_interval the shortest interval the relay can revalidate
+   *        at; tokens asking for a shorter interval are rejected. The
+   *        relay is responsible for re-running `validate()` on ongoing
+   *        streams within `ValidatedCatToken::revalidationInterval()`.
+   */
+  /**
+   * @brief Refuse namespace-scoped actions (PUBLISH_NAMESPACE,
+   *        SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS) under scopes that restrict
+   *        the track name, and prefix subscriptions under scopes that pin
+   *        the namespace length.
+   *
+   * The draft matches those actions on the namespace alone, which lets a
+   * track-restricted token announce or subscribe to the whole namespace.
+   * Relays that cannot authorize every forwarded track individually should
+   * enable this. See `MoqtScope::authorizes`.
+   */
+  CatTokenValidator& withStrictNamespaceActions(bool strict = true);
+
+  /**
+   * @brief Identify this relay in `catreplay` = 1 connection bindings.
+   *
+   * Bindings are stored as `<instance id>/<connection_id>`, so relay-local
+   * connection ids (counters, socket handles) cannot collide across relays
+   * sharing a usage store. The default is random per process. Never derive
+   * `connection_id` from client-chosen values such as the QUIC DCID.
+   */
+  CatTokenValidator& withRelayInstanceId(std::string id);
+
+  /**
+   * @brief Bound how far `PolicyContext::request_time` may be from the
+   *        system clock.
+   *
+   * `request_time` decides `exp`, `nbf` and DPoP freshness. A relay that
+   * passes a stale value (e.g. the connection start time on a later
+   * action) would admit expired tokens and stale proofs. Off by default so
+   * tests and replay tooling can inject historic times.
+   */
+  CatTokenValidator& withRequestTimeTolerance(std::chrono::seconds tolerance);
+
+  CatTokenValidator& withMoqtRevalidation(
+      std::chrono::milliseconds min_interval);
+
+  /**
    * @brief Validate a CAT token
    * @param token Token to validate
    * @throws Various CatError subclasses on validation failure
@@ -289,6 +564,31 @@ class CatTokenValidator {
    * @throws Various CatError subclasses on validation failure
    */
   void validate(const CatToken& token, const PolicyContext& context) const;
+
+  /**
+   * @brief Revalidate an admitted token for an ongoing stream
+   *        (draft-ietf-moq-c4m §"moqt-reval claim").
+   *
+   * Re-runs every check whose outcome can change while a stream is open:
+   * `exp` / `nbf`, the expected issuer / audience lists, `moqt-reval`
+   * support, composite claims, policy hooks, request restrictions, the MOQT
+   * scope for `context` (the stream's action / namespace / track) and
+   * revocation of the token's `cti`.
+   *
+   * Nothing is recorded: no DPoP proof is needed (possession was proven when
+   * the stream was admitted) and no replay or usage state is written, so a
+   * single-use token survives revalidation. Signatures are not re-verified;
+   * the draft allows skipping them while the issuer keys are unchanged.
+   *
+   * @throws the same CatError subclasses as `validate()`
+   */
+  void revalidate(const ValidatedCatToken& token,
+                  const PolicyContext& context) const;
+
+  /// Non-throwing `revalidate()`.
+  [[nodiscard]] CatErrorCode tryRevalidate(
+      const ValidatedCatToken& token,
+      const PolicyContext& context) const noexcept;
 
   /**
    * @brief Non-throwing validation for the relay hot path.
@@ -411,31 +711,59 @@ class CatTokenValidator {
 
  private:
   void validateGeographicRestrictions(const CatToken& token) const;
-  void validateUsageLimits(const CatToken& token) const;
-  void validateCompositeClaims(const CatToken& token) const;
-  // Enforce every semantic claim that requires operator-supplied context
-  // via `authz_policy_`. Called from `validate()` after structural /
-  // temporal / issuer / audience / geographic-range checks have passed.
-  // The `context` is forwarded verbatim to every hook callback; the
-  // single-argument `validate(token)` path supplies a default-constructed
-  // (empty) context.
-  void validateAuthorizationPolicy(const CatToken& token,
-                                   const PolicyContext& context) const;
-
-  // CAT-4-MOQT (draft-ietf-moq-c4m-01) §`moqt-reval`: enforce that
-  // `iat + moqt-reval` has not elapsed. `now_epoch_seconds` is passed in
-  // from `validate()` so that a single time snapshot is applied
-  // consistently across `exp`, `nbf`, and reval checks.
-  void validateMoqtRevalidation(const CatToken& token,
-                                int64_t now_epoch_seconds) const;
-
-  // CAT-4-MOQT: enforce that at least one `moqt` scope on the token
-  // authorises the tuple (moqt_action, moqt_namespace, moqt_track)
-  // supplied on the request context. Skips the check when the token has
-  // no scopes or when the context lacks any of the three fields — see
-  // `withRequiredContextFields()` for the way to force population.
-  void validateMoqtScopes(const CatToken& token,
-                          const PolicyContext& context) const;
+  void validateMoqtRevalidation(const CatToken& token) const;
+  enum class Mode { Admit, Revalidate };
+  void validateImpl(const CatToken& token, const PolicyContext& context,
+                    Mode mode) const;
+  // Steps of `validate()`; see token.cpp for the ordering rationale.
+  std::optional<VerifiedDpopProof> verifyDpop(const CatToken& token,
+                                              const PolicyContext& ctx,
+                                              int64_t now) const;
+  // Every check of `validate()` up to, not including, the state writes.
+  // Returns the verified proof (admission only) and the clock reading.
+  struct Checked {
+    std::optional<VerifiedDpopProof> dpop;
+    std::chrono::system_clock::time_point now;
+  };
+  Checked checkAll(const CatToken& token, const PolicyContext& context,
+                   Mode mode) const;
+  // The `catreplay` write admission needs; throws if it cannot be made.
+  std::optional<PendingAdmission::UsagePlan> planUsage(
+      const CatToken& token, const PolicyContext& ctx,
+      bool store_available) const;
+  // Revocation lookup key for revalidation, if the token has one.
+  std::optional<std::string> revocationKey(const CatToken& token) const;
+  // Returns false when a hook rejects; throws when `throw_on_reject` or
+  // when enforcement is impossible (no hook, missing required context).
+  bool applyPolicy(const CatToken& token, const PolicyContext& ctx,
+                   bool throw_on_reject) const;
+  bool moqtScopesAccept(const CatToken& token, const PolicyContext& ctx,
+                        bool throw_on_reject) const;
+  // Composite claim evaluation with the request context. `acceptable` is
+  // false for "not acceptable"; malformed or unevaluable claim sets throw
+  // instead (which must reject the token even under `nor`). `grants_moqt`
+  // is true when a `moqt` claim on an accepted path authorizes the request:
+  // only such a claim can lift the "MOQT actions are blocked" default.
+  struct ClaimSetVerdict {
+    bool acceptable = false;
+    bool grants_moqt = false;
+  };
+  // `negated` is true under an odd number of `nor`s, where "not
+  // acceptable" would turn into a pass: a claim set that cannot be
+  // understood there rejects the token instead.
+  ClaimSetVerdict claimSetAcceptable(const CatToken& claim_set,
+                                     const PolicyContext& ctx, int64_t now,
+                                     bool negated = false) const;
+  ClaimSetVerdict compositesAcceptable(const CompositeClaims& composite,
+                                       const PolicyContext& ctx, int64_t now,
+                                       bool negated = false) const;
+  template <CompositeOperator Op>
+  ClaimSetVerdict compositeAcceptable(const TypedCompositeClaim<Op>& composite,
+                                      const PolicyContext& ctx, int64_t now,
+                                      size_t depth, bool negated = false) const;
+  ClaimSetVerdict claimSetEntryAcceptable(const ClaimSet& cs,
+                                          const PolicyContext& ctx, int64_t now,
+                                          size_t depth, bool negated) const;
 };
 
 /**

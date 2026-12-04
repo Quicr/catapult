@@ -28,12 +28,15 @@ auto token = CatToken::builder()
     .expiresIn(2h)
     .build();
 
-// Token with DPoP binding (jkt is the SHA-256 thumbprint of the JWK)
+// Token bound to a client DPoP key by its RFC 9679 COSE Key Thumbprint
+// (cnf.ckt). See docs/moqt_scope_design.md for the proof / relay flow.
+auto client = DpopProofSigner::generate(ALG_ES256);
+auto ckt = client.ckt();
 auto dpopToken = CatToken::builder()
     .issuer("auth.moqt-cdn.example.com")
     .audience("relay.moqt-cdn.example.com")
     .expiresIn(1h)
-    .dpopThumbprint(client_keys.get_public_key_thumbprint())
+    .dpopCkt(ckt)
     .build();
 
 // Token with geographic and network restrictions
@@ -271,10 +274,10 @@ try {
 }
 ```
 
-PS256 is also supported in the DPoP paths (both CWT and JWT encodings).
-See `examples/moqt_dpop_example.cpp` and run with
-`--alg=PS256 --encoding=cwt`, `--alg=PS256 --encoding=jwt`, or
-`--all` to walk every supported `alg × encoding` combination.
+DPoP proofs (draft-ietf-moq-c4m) are COSE_Sign1 CWTs signed with ES256,
+ES384 or EdDSA; PS256 proofs are accepted only when added to
+`DpopValidatorConfig::allowed_algorithms`. See
+`examples/moqt_dpop_example.cpp` (`--alg=ES256|ES384|EdDSA` or `--all`).
 
 ## Multi Signature Operations
 

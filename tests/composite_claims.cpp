@@ -108,8 +108,12 @@ TEST_CASE("NorEvaluationWithAllInvalidTokens") {
     
     auto norComposite = createNorFromTokens({expiredToken1, expiredToken2});
     
-    // NOR should succeed when all tokens are invalid
-    CHECK(norComposite->evaluate(validator));
+    // The generic evaluate() cannot tell "not acceptable" from "could not
+    // be evaluated", so an unknown under NOR fails closed. The validator's
+    // own evaluator does make that distinction: expired claim sets are
+    // simply not acceptable, so NOR over them holds.
+    CHECK_FALSE(norComposite->evaluate(validator));
+    CHECK(validator.validateTypedNorClaim(*norComposite));
 }
 
 TEST_CASE("NorEvaluationWithSomeValidTokens") {
@@ -713,7 +717,8 @@ TEST_CASE("CompileTimeTypedNorComposite") {
     CHECK(norComposite.operation == CompositeOperator::NOR);
     CHECK(norComposite.claims.size() == 2);
     CHECK(norComposite.getDepth() == 1);
-    CHECK(norComposite.evaluate(validator) == true);
+    CHECK(norComposite.evaluate(validator) == false);  // fail-closed generic
+    CHECK(validator.validateTypedNorClaim(norComposite));
 }
 
 TEST_CASE("CompileTimeTypedNestedComposite") {
@@ -776,9 +781,9 @@ TEST_CASE("Composite scope guard - moqt-reval inside OR is rejected") {
     auto inner = createValidToken("issuer-embedded");
     MoqtClaims moqt;
     std::vector<int> actions = {moqt_actions::PUBLISH};
-    moqt.addScope(actions, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
-    moqt.setRevalidationInterval(std::chrono::seconds(300));
+    moqt.addScope(actions);
     inner.extended.setMoqtClaims(std::move(moqt));
+    inner.extended.moqt_reval = std::chrono::seconds(300);
 
     auto sibling = createValidToken("issuer-sibling");
 
@@ -795,9 +800,9 @@ TEST_CASE("Composite scope guard - moqt-reval inside AND is rejected") {
     auto inner = createValidToken("issuer-embedded");
     MoqtClaims moqt;
     std::vector<int> actions = {moqt_actions::PUBLISH};
-    moqt.addScope(actions, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
-    moqt.setRevalidationInterval(std::chrono::seconds(300));
+    moqt.addScope(actions);
     inner.extended.setMoqtClaims(std::move(moqt));
+    inner.extended.moqt_reval = std::chrono::seconds(300);
 
     auto sibling = createValidToken("issuer-sibling");
 
@@ -818,9 +823,9 @@ TEST_CASE("Composite scope guard - moqt-reval inside nested OR-in-NOR is rejecte
     auto deep = createValidToken("issuer-deep");
     MoqtClaims moqt;
     std::vector<int> actions = {moqt_actions::PUBLISH};
-    moqt.addScope(actions, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
-    moqt.setRevalidationInterval(std::chrono::seconds(300));
+    moqt.addScope(actions);
     deep.extended.setMoqtClaims(std::move(moqt));
+    deep.extended.moqt_reval = std::chrono::seconds(300);
 
     auto innerOr = std::make_unique<OrClaim>();
     innerOr->addToken(deep);
@@ -838,14 +843,12 @@ TEST_CASE("Composite scope guard - moqt without reval inside composite is fine")
     // scoped-restricted claim). Only `moqt-reval` is; make sure the guard
     // doesn't over-reject.
     //
-    // Composite evaluation dispatches through the context-free `validate()`
-    // overload, so scope enforcement on inner tokens cannot see a request
-    // tuple. Opt out of tuple enforcement for this test — its intent is to
-    // exercise the reval-in-composite guard, not scope enforcement.
+    // No request tuple is supplied, so opt out of tuple enforcement — the
+    // intent is to exercise the reval-in-composite guard, not scopes.
     auto inner = createValidToken("issuer-embedded");
     MoqtClaims moqt;
     std::vector<int> actions = {moqt_actions::PUBLISH};
-    moqt.addScope(actions, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
+    moqt.addScope(actions);
     inner.extended.setMoqtClaims(std::move(moqt));
 
     CatToken outer = createValidToken("outer-issuer");

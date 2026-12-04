@@ -32,6 +32,7 @@ enum class CatErrorCode : uint32_t {
   MISSING_REQUIRED_CLAIM = 2005,
   INVALID_CLAIM_VALUE = 2006,
   TOKEN_REVALIDATION_REQUIRED = 2007,
+  DPOP_VALIDATION_FAILED = 2008,
   UNSUPPORTED_ALGORITHM = 3000,
   CRYPTO_OPERATION_FAILED = 3001,
   GEOGRAPHIC_VALIDATION_FAILED = 4000,
@@ -74,6 +75,8 @@ constexpr std::string_view errorCodeToString(CatErrorCode code) noexcept {
       return "Invalid claim value";
     case CatErrorCode::TOKEN_REVALIDATION_REQUIRED:
       return "Token requires MOQT revalidation";
+    case CatErrorCode::DPOP_VALIDATION_FAILED:
+      return "DPoP proof validation failed";
     case CatErrorCode::UNSUPPORTED_ALGORITHM:
       return "Unsupported algorithm";
     case CatErrorCode::CRYPTO_OPERATION_FAILED:
@@ -152,15 +155,6 @@ class InvalidBase64Error : public CatError {
 };
 
 /**
- * @brief Exception for signature verification failures
- */
-class SignatureVerificationError : public CatError {
- public:
-  SignatureVerificationError()
-      : CatError(CatErrorCode::SIGNATURE_VERIFICATION_FAILED) {}
-};
-
-/**
  * @brief Exception for expired tokens
  */
 class TokenExpiredError : public CatError {
@@ -174,22 +168,26 @@ class TokenNotYetValidError : public CatError {
 };
 
 /**
- * @brief The `moqt-reval` revalidation interval has elapsed.
+ * @brief The token carries `moqt-reval` but this relay cannot honour it.
  *
- * CAT-4-MOQT (draft-ietf-moq-c4m-01) requires that when a token
- * carries `moqt-reval`, the resource server (relay) MUST reject the
- * token once (`iat` + `moqt-reval`) is in the past. The client is
- * expected to obtain a fresh token from the issuer.
- *
- * This is distinct from `TokenExpiredError`: `exp` bounds the useful
- * lifetime of the token, whereas `moqt-reval` bounds how long a MOQT
- * relay may cache the authorization decision without re-checking with
- * the issuer's policy.
+ * draft-ietf-moq-c4m §"moqt-reval claim": a recipient unable to revalidate
+ * MUST reject every token with a non-zero `moqt-reval`, and MUST reject a
+ * token whose interval is shorter than it is prepared to revalidate at.
  */
 class TokenRevalidationRequiredError : public CatError {
  public:
   TokenRevalidationRequiredError()
       : CatError(CatErrorCode::TOKEN_REVALIDATION_REQUIRED) {}
+};
+
+/**
+ * @brief A DPoP-bound token was presented without a valid DPoP proof
+ *        (draft-ietf-moq-c4m §"Relay Validation").
+ */
+class DpopValidationError : public CatError {
+ public:
+  explicit DpopValidationError(std::string_view reason)
+      : CatError(CatErrorCode::DPOP_VALIDATION_FAILED, std::string(reason)) {}
 };
 
 class InvalidAudienceError : public CatError {
@@ -234,6 +232,26 @@ class CryptoError : public CatError {
       : CatError(CatErrorCode::CRYPTO_OPERATION_FAILED,
                  std::string("Cryptographic operation failed: ") +
                      std::string(details)) {}
+
+ protected:
+  CryptoError(CatErrorCode code, std::string_view message)
+      : CatError(code, message) {}
+};
+
+/**
+ * @brief A signature or MAC did not verify (possible forgery).
+ *
+ * Derives from `CryptoError` so existing handlers still catch it, while
+ * `errorCode()` (`SIGNATURE_VERIFICATION_FAILED`) separates forgery
+ * attempts from malformed input in logs and metrics.
+ */
+class SignatureVerificationError : public CryptoError {
+ public:
+  SignatureVerificationError()
+      : CryptoError(CatErrorCode::SIGNATURE_VERIFICATION_FAILED,
+                    "Signature verification failed") {}
+  explicit SignatureVerificationError(std::string_view details)
+      : CryptoError(CatErrorCode::SIGNATURE_VERIFICATION_FAILED, details) {}
 };
 
 class GeographicValidationError : public CatError {

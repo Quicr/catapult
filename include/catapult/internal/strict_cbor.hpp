@@ -59,9 +59,15 @@ struct StrictCborOptions {
   /// invocation. Empty means "no tags allowed" (default). Callers must
   /// list the exact tag values they intend to accept — never a wildcard.
   std::vector<uint64_t> allowed_tags;
-  /// If true, require RFC 8949 §4.2.1 "Preferred serialization" for
-  /// integers — the shortest CBOR head that can represent the value.
+  /// If true, require RFC 8949 §4.2.1 shortest-form heads for every major
+  /// type: integers, string / array / map lengths and tag numbers.
   bool require_shortest_integer = true;
+  /// If true, require preferred float serialization (RFC 8949 §4.2.1): a
+  /// float must not be representable exactly in a shorter width.
+  bool require_preferred_floats = true;
+  /// If true, reject the `undefined` simple value, which has no meaning in
+  /// any claim or header.
+  bool forbid_undefined = true;
   /// If true, require RFC 8949 §4.2.3 "Length-first" canonical map key
   /// ordering: shorter serialised key first, ties broken bytewise.
   bool require_canonical_map_order = true;
@@ -152,5 +158,13 @@ StrictCoseEnvelope loadStrictCoseEnvelope(
  * catches them separately.
  */
 void canonicalizeMapOrder(cbor_item_t* item);
+
+/// True when `f` (finite or infinite, not NaN) is exactly representable as an
+/// IEEE 754 half-precision float.
+[[nodiscard]] bool fitsHalfFloat(float f) noexcept;
+
+/// Build a CBOR float in preferred serialization: the shortest of half,
+/// single or double that represents `value` exactly.
+CborItemPtr buildPreferredFloat(double value);
 
 }  // namespace catapult::internal

@@ -104,11 +104,12 @@ TEST_SUITE("IpAllowlistPolicy — parsing") {
 }
 
 TEST_SUITE("IpAllowlistPolicy — validator integration") {
-  TEST_CASE("in-range IP admits a token carrying a gated claim") {
+  TEST_CASE("in-range IP admits when the next policy accepts the claim") {
     auto token = baseToken();
     token.cat.catgeoiso3166 = std::vector<std::string>{"US"};
 
-    IpAllowlistPolicy p({"10.0.0.0/8"});
+    PermissivePolicy evaluator;
+    IpAllowlistPolicy p({"10.0.0.0/8"}, &evaluator);
     CatTokenValidator validator;
     validator.withAuthorizationPolicy(&p);
 
@@ -116,6 +117,24 @@ TEST_SUITE("IpAllowlistPolicy — validator integration") {
     std::string_view ip{"10.1.2.3"};
     ctx.client_ip = ip;
     CHECK_NOTHROW(validator.validate(token, ctx));
+  }
+
+  TEST_CASE("an IP match alone never approves a claim") {
+    // The allowlist is not a geo check; without an evaluator behind it,
+    // a geo-restricted token is rejected even from an allowed IP.
+    auto token = baseToken();
+    token.cat.catgeoiso3166 = std::vector<std::string>{"FR"};
+    IpAllowlistPolicy p({"10.0.0.0/8"});
+    CatTokenValidator validator;
+    validator.withAuthorizationPolicy(&p);
+    PolicyContext ctx;
+    ctx.client_ip = std::string_view{"10.1.2.3"};
+    CHECK_THROWS_AS(validator.validate(token, ctx), GeographicValidationError);
+
+    RejectingPolicy geo_says_no;
+    IpAllowlistPolicy gated({"10.0.0.0/8"}, &geo_says_no);
+    validator.withAuthorizationPolicy(&gated);
+    CHECK_THROWS_AS(validator.validate(token, ctx), GeographicValidationError);
   }
 
   TEST_CASE("out-of-range IP rejects the same token") {
@@ -142,104 +161,6 @@ TEST_SUITE("IpAllowlistPolicy — validator integration") {
 
     PolicyContext ctx;  // client_ip = nullopt
     CHECK_THROWS_AS(validator.validate(token, ctx), GeographicValidationError);
-  }
-
-  TEST_CASE("off-allowlist IP rejects a catdpop-only token") {
-    // A token whose only enforcement-gated claim is `catdpop` must
-    // still be rejected when the caller's IP is not on the allowlist.
-    // Regression guard: `acceptDpopBinding` used to return `true`
-    // unconditionally, which silently disabled the IP filter for
-    // requests whose only gated claim was DPoP.
-    auto token = baseToken();
-    CatDpopSettings s;
-    s.window_seconds = 60;
-    token.dpop.catdpop = s;
-
-    IpAllowlistPolicy p({"10.0.0.0/8"});
-    CatTokenValidator validator;
-    validator.withAuthorizationPolicy(&p);
-
-    PolicyContext ctx;
-    std::string_view ip{"192.168.1.1"};
-    ctx.client_ip = ip;
-    CHECK_THROWS_AS(validator.validate(token, ctx), InvalidClaimValueError);
-  }
-}
-
-TEST_SUITE("DpopBindingPolicy") {
-  TEST_CASE("catdpop with a proof on ctx admits") {
-    auto token = baseToken();
-    CatDpopSettings s;
-    s.window_seconds = 60;
-    s.honor_jti = true;
-    token.dpop.catdpop = s;
-
-    DpopBindingPolicy p;
-    CatTokenValidator validator;
-    validator.withAuthorizationPolicy(&p);
-
-    DpopPayload proof(0, "", "");
-    PolicyContext ctx;
-    ctx.dpop_proof = &proof;
-    CHECK_NOTHROW(validator.validate(token, ctx));
-  }
-
-  TEST_CASE("catdpop without a proof on ctx rejects") {
-    auto token = baseToken();
-    CatDpopSettings s;
-    s.window_seconds = 60;
-    token.dpop.catdpop = s;
-
-    DpopBindingPolicy p;
-    CatTokenValidator validator;
-    validator.withAuthorizationPolicy(&p);
-
-    PolicyContext ctx;  // dpop_proof = nullptr
-    CHECK_THROWS_AS(validator.validate(token, ctx), InvalidClaimValueError);
-  }
-
-  TEST_CASE("overlay tightens window and enables honor_jti") {
-    DpopValidationSettings dst(300s);
-    dst.set_jti_processing(false);
-    CHECK(dst.get_effective_window() == 300s);
-    CHECK_FALSE(dst.get_jti_processing());
-
-    DpopBindingPolicy p(&dst);
-
-    auto token = baseToken();
-    CatDpopSettings wire;
-    wire.window_seconds = 30;   // tightens
-    wire.honor_jti = true;      // enables
-    token.dpop.catdpop = wire;
-
-    CatTokenValidator validator;
-    validator.withAuthorizationPolicy(&p);
-    DpopPayload proof(0, "", "");
-    PolicyContext ctx;
-    ctx.dpop_proof = &proof;
-    CHECK_NOTHROW(validator.validate(token, ctx));
-
-    CHECK(dst.get_effective_window() == 30s);
-    CHECK(dst.get_jti_processing());
-  }
-
-  TEST_CASE("overlay does not widen a shorter window") {
-    DpopValidationSettings dst(30s);
-    DpopBindingPolicy p(&dst);
-
-    auto token = baseToken();
-    CatDpopSettings wire;
-    wire.window_seconds = 600;  // wider — must be ignored
-    token.dpop.catdpop = wire;
-
-    CatTokenValidator validator;
-    validator.withAuthorizationPolicy(&p);
-    DpopPayload proof(0, "", "");
-    PolicyContext ctx;
-    ctx.dpop_proof = &proof;
-    CHECK_NOTHROW(validator.validate(token, ctx));
-
-    CHECK(dst.get_effective_window() == 30s);
   }
 }
 
@@ -272,75 +193,24 @@ TEST_SUITE("ChainedPolicy") {
     CHECK_THROWS_AS(validator.validate(token, ctx), GeographicValidationError);
   }
 
-  TEST_CASE("compose IpAllowlist + DpopBinding") {
-    IpAllowlistPolicy ip({"10.0.0.0/8"});
-    DpopBindingPolicy dpop;
-    ChainedPolicy chain({&ip, &dpop});
+  TEST_CASE("compose IpAllowlist + Permissive") {
+    PermissivePolicy permissive;
+    IpAllowlistPolicy ip({"10.0.0.0/8"}, &permissive);
+    PermissivePolicy also;
+    ChainedPolicy chain({&ip, &also});
 
     auto token = baseToken();
     token.cat.catgeoiso3166 = std::vector<std::string>{"US"};
-    CatDpopSettings s;
-    s.window_seconds = 60;
-    token.dpop.catdpop = s;
-
     CatTokenValidator validator;
     validator.withAuthorizationPolicy(&chain);
 
-    // IP in range + proof present → admit.
-    {
-      DpopPayload proof(0, "", "");
-      PolicyContext ctx;
-      std::string_view ip_sv{"10.1.2.3"};
-      ctx.client_ip = ip_sv;
-      ctx.dpop_proof = &proof;
-      CHECK_NOTHROW(validator.validate(token, ctx));
-    }
-    // IP in range but no proof → reject on DPoP.
-    {
-      PolicyContext ctx;
-      std::string_view ip_sv{"10.1.2.3"};
-      ctx.client_ip = ip_sv;
-      CHECK_THROWS_AS(validator.validate(token, ctx), InvalidClaimValueError);
-    }
-    // IP out of range + proof present → reject. Which specific error
-    // wins depends on the validator's claim iteration order (in this
-    // build, catdpop is checked before catgeoiso3166), so we just
-    // assert that some CatError is thrown — the important guarantee
-    // is that a request from an off-list IP does not admit under this
-    // composition regardless of which enforcement-gated claim fires
-    // first.
-    {
-      DpopPayload proof(0, "", "");
-      PolicyContext ctx;
-      std::string_view ip_sv{"192.168.1.1"};
-      ctx.client_ip = ip_sv;
-      ctx.dpop_proof = &proof;
-      CHECK_THROWS_AS(validator.validate(token, ctx), CatError);
-    }
-  }
+    PolicyContext in_range;
+    in_range.client_ip = std::string_view{"10.1.2.3"};
+    CHECK_NOTHROW(validator.validate(token, in_range));
 
-  TEST_CASE("IP out of range rejects catdpop-only token via chained policy") {
-    // Same regression guard as the IpAllowlistPolicy suite, but proving
-    // the chained composition also rejects. Before the fix, IpAllowlist
-    // returned true from acceptDpopBinding and this admitted despite an
-    // off-list IP.
-    IpAllowlistPolicy ip({"10.0.0.0/8"});
-    DpopBindingPolicy dpop;
-    ChainedPolicy chain({&ip, &dpop});
-
-    auto token = baseToken();
-    CatDpopSettings s;
-    s.window_seconds = 60;
-    token.dpop.catdpop = s;
-
-    CatTokenValidator validator;
-    validator.withAuthorizationPolicy(&chain);
-
-    DpopPayload proof(0, "", "");
-    PolicyContext ctx;
-    std::string_view ip_sv{"192.168.1.1"};
-    ctx.client_ip = ip_sv;
-    ctx.dpop_proof = &proof;
-    CHECK_THROWS_AS(validator.validate(token, ctx), InvalidClaimValueError);
+    PolicyContext off_list;
+    off_list.client_ip = std::string_view{"192.168.1.1"};
+    CHECK_THROWS_AS(validator.validate(token, off_list),
+                    GeographicValidationError);
   }
 }

@@ -32,9 +32,8 @@ std::vector<uint8_t> buildTaggedCoseSign1(std::vector<uint8_t> protHdr,
                                           std::vector<uint8_t> payload,
                                           std::vector<uint8_t> signature) {
   std::vector<uint8_t> out;
-  // Tag 18 (COSE_Sign1)
-  out.push_back(0xd8);
-  out.push_back(0x12);
+  // Tag 18 (COSE_Sign1), shortest head
+  out.push_back(0xd2);
   // 4-element array
   out.push_back(0x84);
 

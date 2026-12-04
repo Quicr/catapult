@@ -10,26 +10,24 @@ Each iteration runs the full library admission sequence for one
 authorization request:
 
 1. `Cwt::validateCwt` — CBOR parse + issuer signature verify
-2. `CatTokenValidator::intoValidated` — temporal/issuer/audience/MOQT
-   checks + `PermissivePolicy` authorization hook + `ValidatedCatToken`
-   construction
-3. `DpopKeyPair::generate_proof` (client side, JWT-encoded) —
-   emulates the client's proof each request
-4. `DpopProofValidator::validate_proof` — JWK-import (cached),
-   signature verify, replay-store admit
+2. `DpopProofSigner::createProof` (client side) — a fresh
+   draft-ietf-moq-c4m COSE_Sign1 proof for each request
+3. `CatTokenValidator::intoValidated` with a shared
+   `DpopProofValidator` — temporal/issuer/audience checks, DPoP verify
+   (key binding, `ath`, `actx`, `iat`, signature with a cached
+   verifier), `PermissivePolicy` hook, MOQT scopes, then the replay
+   commit
 
 Workload mix per iteration (default):
 
-- 97% "steady state": fresh jti, valid token — hits the allow path
-- 2%  intentional replay: same jti reused — hits the replay-reject path
+- 97% "steady state": fresh proof, valid token — hits the allow path
+- 2%  intentional replay: an already-accepted proof is resent — hits the
+  replay-reject path
 - 1%  expired token — hits the temporal-reject path
 
-The DPoP proof is JWT-encoded so each proof self-carries its JWK; this
-avoids per-iteration reconfiguration of `set_cwt_verifier` on the
-shared validator (which would be a data race under concurrent
-workers). Real deployments using CWT-encoded proofs must construct
-one validator per client-key, or pin the verifier at connection
-establishment.
+> The results below were recorded before the draft-ietf-moq-c4m DPoP
+> rewrite (branch `c4m-02`), when proofs were JWT-encoded. Re-run the
+> harness on target hardware before quoting them.
 
 ## Baseline hardware
 

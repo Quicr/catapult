@@ -42,9 +42,9 @@ TEST_CASE("TokenFactory_CreateGeoToken_ValidCoordinates") {
     
     // Check geographic coordinate claim
     REQUIRE(token.cat.catgeocoord.has_value());
-    CHECK(token.cat.catgeocoord->lat == 37.7749);
-    CHECK(token.cat.catgeocoord->lon == -122.4194);
-    CHECK(token.cat.catgeocoord->is_valid());
+    CHECK(token.cat.catgeocoord->front().lat == 37.7749);
+    CHECK(token.cat.catgeocoord->front().lon == -122.4194);
+    CHECK(token.cat.catgeocoord->front().is_valid());
 }
 
 TEST_CASE("TokenFactory_CreateGeoToken_EdgeCoordinates") {
@@ -56,9 +56,9 @@ TEST_CASE("TokenFactory_CreateGeoToken_EdgeCoordinates") {
     );
     
     REQUIRE(token.cat.catgeocoord.has_value());
-    CHECK(token.cat.catgeocoord->lat == 90.0);
-    CHECK(token.cat.catgeocoord->lon == 0.0);
-    CHECK(token.cat.catgeocoord->is_valid());
+    CHECK(token.cat.catgeocoord->front().lat == 90.0);
+    CHECK(token.cat.catgeocoord->front().lon == 0.0);
+    CHECK(token.cat.catgeocoord->front().is_valid());
 }
 
 TEST_CASE("TokenFactory_CreateGeoToken_DateLine") {
@@ -76,14 +76,14 @@ TEST_CASE("TokenFactory_CreateGeoToken_DateLine") {
     );
     
     REQUIRE(token_east.cat.catgeocoord.has_value());
-    CHECK(token_east.cat.catgeocoord->lat == 0.0);
-    CHECK(token_east.cat.catgeocoord->lon == 180.0);
-    CHECK(token_east.cat.catgeocoord->is_valid());
+    CHECK(token_east.cat.catgeocoord->front().lat == 0.0);
+    CHECK(token_east.cat.catgeocoord->front().lon == 180.0);
+    CHECK(token_east.cat.catgeocoord->front().is_valid());
     
     REQUIRE(token_west.cat.catgeocoord.has_value());
-    CHECK(token_west.cat.catgeocoord->lat == 0.0);
-    CHECK(token_west.cat.catgeocoord->lon == -180.0);
-    CHECK(token_west.cat.catgeocoord->is_valid());
+    CHECK(token_west.cat.catgeocoord->front().lat == 0.0);
+    CHECK(token_west.cat.catgeocoord->front().lon == -180.0);
+    CHECK(token_west.cat.catgeocoord->front().is_valid());
 }
 
 TEST_CASE("TokenFactory_CreateGeoToken_CompileTimeVersion") {
@@ -95,9 +95,9 @@ TEST_CASE("TokenFactory_CreateGeoToken_CompileTimeVersion") {
     );
     
     REQUIRE(token.cat.catgeocoord.has_value());
-    CHECK(token.cat.catgeocoord->lat == 37.7749);
-    CHECK(token.cat.catgeocoord->lon == -122.4194);
-    CHECK(token.cat.catgeocoord->is_valid());
+    CHECK(token.cat.catgeocoord->front().lat == 37.7749);
+    CHECK(token.cat.catgeocoord->front().lon == -122.4194);
+    CHECK(token.cat.catgeocoord->front().is_valid());
 }
 
 TEST_CASE("TokenFactory_CreateGeoToken_InvalidCoordinates") {

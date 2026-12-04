@@ -8,26 +8,20 @@
  * and give operators a starting point rather than forcing them to write
  * the wiring from scratch.
  *
- *   - `IpAllowlistPolicy` — accepts the request iff `ctx.client_ip`
- *     parses to an address inside one of the operator-supplied
- *     IPv4/IPv6 CIDR blocks (or matches a bare-host entry). All other
- *     `accept*()` hooks are pass-through: this policy composes with
- *     other reference policies via `ChainedPolicy` when a deployment
- *     wants more than one dimension of enforcement.
+ *   - `IpAllowlistPolicy` — an IP gate: it accepts a claim only when
+ *     `ctx.client_ip` is inside one of the operator-supplied IPv4/IPv6
+ *     CIDR blocks *and* the `next` policy it wraps accepts the claim.
+ *     Without a `next` policy it rejects every claim, since it evaluates
+ *     none of them itself.
  *
- *   - `DpopBindingPolicy` — accepts the request iff a validated DPoP
- *     proof is present on the `PolicyContext`, and (optionally)
- *     overlays the token's on-wire `catdpop` settings onto a
- *     `DpopValidationSettings` instance so the token can *tighten* the
- *     acceptance window / turn on replay-tracking without ever being
- *     able to widen either. Every other accept*() surface is
- *     pass-through.
+ *   DPoP (`cnf` / `catdpop`) is enforced natively by `CatTokenValidator`
+ *   with a `DpopProofValidator`; no policy is needed for it.
  *
- * Both classes are `final` and internally use only immutable state
+ * The classes are `final` and internally use only immutable state
  * after construction — safe to share across every worker thread of a
  * relay's dispatch pool without external synchronisation.
  *
- * @note Neither class fully replaces a hand-rolled deployment-specific
+ * @note No class here fully replaces a hand-rolled deployment-specific
  *   policy. They are the pieces every deployment needs; the hard part
  *   — a block-list feed, a geo lookup, a rich `catif`/`catr` policy —
  *   remains operator responsibility.
@@ -81,13 +75,12 @@ struct IpAllowlistEntry {
  *
  * ## Contract on the accept*() methods
  *
- * Every `accept*()` method — including `acceptDpopBinding` — is scoped
- * by the allowlist. The policy models a *global request filter*: a
- * request whose `client_ip` is not on the allowlist is rejected no
- * matter which enforcement-gated claim happens to be present. Callers
- * layer additional requirements (e.g. "and a DPoP proof must be
- * presented") by composing with another policy via `ChainedPolicy`,
- * not by expecting this policy to carve out particular claims.
+ * This policy is an IP gate; it evaluates none of the claims it is asked
+ * about. Each `accept*()` returns true only when `client_ip` is on the
+ * allowlist **and** the `next` policy accepts the claim. Without a `next`
+ * policy every claim is rejected: approving a `catgeoiso3166` or `catpor`
+ * claim on the strength of an IP match alone would silently replace the
+ * claim's check with an unrelated one.
  *
  * ## `client_ip` handling
  *
@@ -105,7 +98,8 @@ class IpAllowlistPolicy final : public AuthorizationPolicyHook {
    *        or CIDR blocks. Throws `std::invalid_argument` on any
    *        malformed entry.
    */
-  explicit IpAllowlistPolicy(const std::vector<std::string>& entries);
+  explicit IpAllowlistPolicy(const std::vector<std::string>& entries,
+                             AuthorizationPolicyHook* next = nullptr);
 
   /**
    * @brief Test whether an address string (as it would appear on
@@ -123,8 +117,6 @@ class IpAllowlistPolicy final : public AuthorizationPolicyHook {
 
   bool acceptProofOfPossession(const CatProofOfPossession&,
                                const PolicyContext& ctx) override;
-  bool acceptDpopBinding(const CatDpopSettings&,
-                         const PolicyContext& ctx) override;
   bool acceptRequestDirective(std::string_view, const CatRequestDirective&,
                               const PolicyContext& ctx) override;
   bool acceptGeoIso3166(const std::vector<std::string>&,
@@ -137,84 +129,7 @@ class IpAllowlistPolicy final : public AuthorizationPolicyHook {
   [[nodiscard]] bool matches(const PolicyContext& ctx) const noexcept;
 
   std::vector<IpAllowlistEntry> entries_;
-};
-
-// --------------------------------------------------------------------------
-// DPoP binding
-// --------------------------------------------------------------------------
-
-/**
- * @brief Reference policy that ties a request's `catdpop` claim to the
- *        presence of a validated DPoP proof on `PolicyContext`, and
- *        optionally overlays the token's on-wire settings onto an
- *        operator-owned `DpopValidationSettings`.
- *
- * ## Overlay contract
- *
- * If constructed with a non-null `DpopValidationSettings*`,
- * `acceptDpopBinding` calls
- * `DpopValidationSettings::overlayCatDpopSettings(wire_settings)` on
- * that instance. The overlay is one-way by design (see the doc
- * comment on `overlayCatDpopSettings` in `dpop.hpp`): the token can
- * tighten the window and *enable* replay-tracking, but never widen or
- * disable.
- *
- * If constructed without an overlay target, the policy still requires
- * a `dpop_proof` on the context but leaves the DPoP validator's
- * configuration untouched.
- *
- * ## Concurrency
- *
- * When an overlay target is supplied, calls to `acceptDpopBinding`
- * serialise on an internal mutex. This is a per-token overlay: a
- * concurrent stream of requests carrying differently-tightened
- * `catdpop` settings must not race on the shared settings object. If
- * the overlay target is null, this policy is entirely lock-free.
- *
- * All other `accept*()` methods are unconditionally accepting; compose
- * with an `IpAllowlistPolicy` (or a bespoke policy) for orthogonal
- * enforcement.
- */
-class DpopBindingPolicy final : public AuthorizationPolicyHook {
- public:
-  /**
-   * @brief Build a binding policy that requires `ctx.dpop_proof` to be
-   *        non-null. `overlay_target`, when non-null, receives the
-   *        token's on-wire `catdpop` via
-   *        `DpopValidationSettings::overlayCatDpopSettings` on every
-   *        `acceptDpopBinding` call.
-   *
-   * `overlay_target` is a non-owning pointer; it must outlive this
-   * policy.
-   */
-  explicit DpopBindingPolicy(
-      DpopValidationSettings* overlay_target = nullptr) noexcept
-      : overlay_target_(overlay_target) {}
-
-  bool acceptProofOfPossession(const CatProofOfPossession&,
-                               const PolicyContext&) override {
-    return true;
-  }
-  bool acceptDpopBinding(const CatDpopSettings& wire,
-                         const PolicyContext& ctx) override;
-  bool acceptRequestDirective(std::string_view, const CatRequestDirective&,
-                              const PolicyContext&) override {
-    return true;
-  }
-  bool acceptGeoIso3166(const std::vector<std::string>&,
-                        const PolicyContext&) override {
-    return true;
-  }
-  bool acceptGeohash(const GeohashClaimValue&, const PolicyContext&) override {
-    return true;
-  }
-  bool acceptGeoAltitude(const GeoAltitude&, const PolicyContext&) override {
-    return true;
-  }
-
- private:
-  DpopValidationSettings* overlay_target_;
-  std::mutex overlay_mu_;
+  AuthorizationPolicyHook* next_;  ///< evaluates the claims; non-owning
 };
 
 // --------------------------------------------------------------------------
@@ -241,12 +156,6 @@ class ChainedPolicy final : public AuthorizationPolicyHook {
                                const PolicyContext& ctx) override {
     for (auto* p : chain_)
       if (!p->acceptProofOfPossession(por, ctx)) return false;
-    return true;
-  }
-  bool acceptDpopBinding(const CatDpopSettings& s,
-                         const PolicyContext& ctx) override {
-    for (auto* p : chain_)
-      if (!p->acceptDpopBinding(s, ctx)) return false;
     return true;
   }
   bool acceptRequestDirective(std::string_view name,

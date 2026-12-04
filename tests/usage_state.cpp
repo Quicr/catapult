@@ -423,6 +423,14 @@ class FleetCapableUsageState final : public UsageStateHook {
                          std::optional<Clock::time_point>) override {
     return UsageAdmitResult::Admitted;
   }
+  UsageAdmitResult admitConnection(std::string_view, std::string_view,
+                                   Clock::time_point,
+                                   Clock::time_point) override {
+    return UsageAdmitResult::Admitted;
+  }
+  bool isRevoked(std::string_view, Clock::time_point) const override {
+    return false;
+  }
   RevokeResult revoke(std::string_view) override {
     return RevokeResult::Accepted;
   }
@@ -461,6 +469,14 @@ TEST_SUITE("UsageStateHook fleet-capability gate") {
                              std::optional<Clock::time_point>) override {
         return UsageAdmitResult::Admitted;
       }
+      UsageAdmitResult admitConnection(std::string_view, std::string_view,
+                                       Clock::time_point,
+                                       Clock::time_point) override {
+        return UsageAdmitResult::Admitted;
+      }
+      bool isRevoked(std::string_view, Clock::time_point) const override {
+        return false;
+      }
       RevokeResult revoke(std::string_view) override {
         return RevokeResult::Accepted;
       }
@@ -484,6 +500,14 @@ TEST_SUITE("UsageStateHook fleet-capability gate") {
                              Clock::time_point,
                              std::optional<Clock::time_point>) override {
         return UsageAdmitResult::Admitted;
+      }
+      UsageAdmitResult admitConnection(std::string_view, std::string_view,
+                                       Clock::time_point,
+                                       Clock::time_point) override {
+        return UsageAdmitResult::Admitted;
+      }
+      bool isRevoked(std::string_view, Clock::time_point) const override {
+        return false;
       }
       RevokeResult revoke(std::string_view) override {
         return RevokeResult::Accepted;

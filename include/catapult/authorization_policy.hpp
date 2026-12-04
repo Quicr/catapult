@@ -12,8 +12,6 @@
  *   - `catpor` (proof-of-possession): does the resource server have a live
  *     block-list check for `identifier`, and should this request be sampled
  *     against it (given `probability`)?
- *   - `catdpop`: has a DPoP proof been presented and validated against the
- *     window declared in the token?
  *   - `catif` / `catr`: does the requesting interface / renewal directive
  *     match what the relay knows about this session?
  *   - `catgeoiso3166` / `geohash` / `catgeoalt`: is the requester in one of
@@ -37,16 +35,18 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string_view>
+#include <utility>
 
 #include "claims.hpp"
+#include "moqt_claims.hpp"
 
 namespace catapult {
 
-// Forward declarations kept lightweight so `authorization_policy.hpp` does
-// not pull in `dpop.hpp` transitively — a policy implementation only needs
-// the DPoP payload structure if it consumes the presented proof.
-struct DpopPayload;
+// Forward declaration kept lightweight so `authorization_policy.hpp` does
+// not pull in `dpop.hpp` transitively.
+struct VerifiedDpopProof;
 
 /**
  * @brief Request-side context handed to every `AuthorizationPolicyHook`
@@ -79,27 +79,91 @@ struct PolicyContext {
   std::optional<std::string_view> client_ip;
 
   /**
-   * @brief Presented DPoP proof payload, already parsed and structurally
-   *        validated by `DpopProofValidator`. Non-owning; the hook must
-   *        not retain the pointer past its callback.
+   * @brief The CAT token bytes exactly as presented by the client.
+   *
+   * Required when the token carries `cnf`: the DPoP proof's `ath` is the
+   * SHA-256 of these bytes.
    */
-  const DpopPayload* dpop_proof = nullptr;
+  std::optional<std::span<const uint8_t>> presented_token;
 
   /**
-   * @brief MOQT action being authorized on this request (see
-   *        `moqt_actions::*`), if the caller is in a MOQT context.
+   * @brief DPoP proof bytes that accompanied this MOQT action, if any.
+   */
+  std::optional<std::span<const uint8_t>> dpop_proof_bytes;
+
+  /**
+   * @brief Set by `CatTokenValidator` (never by the caller) once the DPoP
+   *        proof has been verified, so policy hooks can inspect it.
+   */
+  const VerifiedDpopProof* dpop_proof = nullptr;
+
+  /**
+   * @brief MOQT action being authorized (`moqt_actions::*`).
    */
   std::optional<int> moqt_action;
 
   /**
-   * @brief MOQT track namespace being addressed, byte-exact.
+   * @brief Track Namespace being addressed, field by field, byte-exact.
+   *        Required for namespace- and track-scoped actions.
    */
-  std::optional<std::string_view> moqt_namespace;
+  std::optional<MoqtNamespace> moqt_namespace;
 
   /**
-   * @brief MOQT track name being addressed, byte-exact.
+   * @brief Track Name being addressed, byte-exact. Required for
+   *        track-scoped actions. For REQUEST_UPDATE, set it only when the
+   *        request being updated addressed a track.
    */
-  std::optional<std::string_view> moqt_track;
+  std::optional<MoqtBytes> moqt_track;
+
+  /**
+   * @brief Identifier of the QUIC / WebTransport connection carrying the
+   *        request. Required for tokens with `catreplay` = 1, which bind
+   *        the token's `cti` to the first connection that presents it.
+   *        Must be unique per connection for the lifetime of the replay
+   *        state (at least until token expiry), e.g. a relay-local
+   *        connection counter plus relay instance id.
+   */
+  std::optional<std::string_view> connection_id;
+
+  /// @name Request facts for restriction claims
+  ///
+  /// The library enforces `catnip`, `cattpk`, `catalpn`, `catm`, `catu`,
+  /// `cath` and `catgeocoord` itself from these facts. When a token carries
+  /// one of those claims and the fact it needs is absent, validation fails
+  /// with `MissingRequiredClaimError`: a restriction is never skipped.
+  /// `client_ip` (above) is the address `catnip` IP entries match against.
+  /// @{
+
+  /// Autonomous system number of `client_ip`, for `catnip` ASN entries.
+  std::optional<uint32_t> client_asn;
+
+  /// Thumbprint of the client's TLS public key, compared byte-for-byte with
+  /// `cattpk` (compute it the way your issuer does, e.g. SHA-256 of the
+  /// SubjectPublicKeyInfo).
+  std::optional<std::span<const uint8_t>> tls_key_thumbprint;
+
+  /// Negotiated ALPN protocol identifier, for `catalpn`.
+  std::optional<std::span<const uint8_t>> alpn;
+
+  /// Request URI, for `catu`. For MOQT over WebTransport this is the
+  /// CONNECT URI; for native QUIC, the URI the client connected to.
+  std::optional<std::string_view> request_uri;
+
+  /// Request method (e.g. "CONNECT"), for `catm`.
+  std::optional<std::string_view> request_method;
+
+  /// Request headers as (name, value) pairs, for `cath`. Names are matched
+  /// case-insensitively.
+  std::optional<std::span<const std::pair<std::string_view, std::string_view>>>
+      request_headers;
+
+  /// Client location in decimal degrees, for `catgeocoord`.
+  struct GeoPoint {
+    double lat = 0;
+    double lon = 0;
+  };
+  std::optional<GeoPoint> client_location;
+  /// @}
 
   /**
    * @brief Wall-clock time of the request. Callers that want to align
@@ -148,6 +212,7 @@ struct RequiredPolicyContextFields {
   bool moqt_track = false;
   bool request_time = false;
   bool session_id = false;
+  bool connection_id = false;
 
   /// Convenience: require every field. Suitable for the strictest MOQT
   /// deployments where any missing input is a bug on the caller side.
@@ -161,6 +226,7 @@ struct RequiredPolicyContextFields {
     r.moqt_track = true;
     r.request_time = true;
     r.session_id = true;
+    r.connection_id = true;
     return r;
   }
 };
@@ -181,8 +247,9 @@ struct RequiredPolicyContextFields {
  *
  * ## Lifetime and concurrency contract
  *
- * - **Ownership.** `CatTokenValidator` holds a non-owning raw pointer.
- *   The hook MUST outlive every validator that references it.
+ * - **Ownership.** `withAuthorizationPolicy(std::shared_ptr)` shares
+ *   ownership. The raw-pointer overload does not: that hook MUST outlive
+ *   every validator that references it.
  * - **Configuration mutation.** `withAuthorizationPolicy()` is NOT safe
  *   to call concurrently with `validate()` on the same validator. Swap
  *   hooks by preparing a new validator or serialising externally.
@@ -216,26 +283,6 @@ class AuthorizationPolicyHook {
    */
   virtual bool acceptProofOfPossession(const CatProofOfPossession& por,
                                        const PolicyContext& ctx) = 0;
-
-  /**
-   * @brief Decide whether the requesting client has presented a DPoP
-   *        proof consistent with the token's `catdpop` binding.
-   *
-   * The library validates DPoP proof structure and signatures via
-   * `DpopProofValidator`; the semantic tie between "this token expects a
-   * DPoP proof with these parameters" and "the current request came with
-   * a matching proof" is deployment-specific and lives here.
-   *
-   * If your integration wants the token's on-wire `catdpop` to tighten
-   * the DPoP validator's window / `honor_jti` for the current request,
-   * call `DpopValidationSettings::overlayCatDpopSettings(settings)` from
-   * this hook against your per-request DPoP settings before the proof
-   * is verified. The overlay is one-way: the token can only *shorten*
-   * the window and only *enable* replay tracking — it can never widen
-   * the window or disable a validator that already has `honor_jti` on.
-   */
-  virtual bool acceptDpopBinding(const CatDpopSettings& settings,
-                                 const PolicyContext& ctx) = 0;
 
   /**
    * @brief Decide whether the request satisfies a request-context
@@ -287,10 +334,6 @@ class PermissivePolicy final : public AuthorizationPolicyHook {
                                const PolicyContext&) override {
     return true;
   }
-  bool acceptDpopBinding(const CatDpopSettings&,
-                         const PolicyContext&) override {
-    return true;
-  }
   bool acceptRequestDirective(std::string_view, const CatRequestDirective&,
                               const PolicyContext&) override {
     return true;
@@ -322,10 +365,6 @@ class RejectingPolicy final : public AuthorizationPolicyHook {
  public:
   bool acceptProofOfPossession(const CatProofOfPossession&,
                                const PolicyContext&) override {
-    return false;
-  }
-  bool acceptDpopBinding(const CatDpopSettings&,
-                         const PolicyContext&) override {
     return false;
   }
   bool acceptRequestDirective(std::string_view, const CatRequestDirective&,

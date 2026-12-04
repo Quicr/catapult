@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <span>
 #include <type_traits>
 
@@ -15,6 +16,13 @@ namespace catapult {
 // Using these instead of the raw C API makes leak-by-omission impossible:
 // bare cbor_array_get / cbor_load / cbor_build_* should not appear in
 // catapult source outside this header.
+
+/// Wrap a freshly built libcbor item, turning libcbor's nullptr-on-OOM into
+/// `std::bad_alloc` so no caller ever hands a null item to a container.
+inline CborItemPtr checkedCborItem(cbor_item_t* item) {
+  if (item == nullptr) throw std::bad_alloc();
+  return CborItemPtr(item);
+}
 
 inline CborItemPtr cbor_array_get_owned(cbor_item_t* array, size_t index) {
   return CborItemPtr(cbor_array_get(array, index));
@@ -35,16 +43,16 @@ inline CborItemPtr cbor_load_owned(std::span<const uint8_t> data,
 inline CborItemPtr cbor_build_bytestring_owned(const uint8_t* data,
                                                size_t length) {
   static const uint8_t empty_byte = 0;
-  return CborItemPtr(
+  return checkedCborItem(
       cbor_build_bytestring(length == 0 ? &empty_byte : data, length));
 }
 
 inline CborItemPtr cbor_build_string_owned(const char* str) {
-  return CborItemPtr(cbor_build_string(str));
+  return checkedCborItem(cbor_build_string(str));
 }
 
 inline CborItemPtr cbor_build_uint8_owned(uint8_t value) {
-  return CborItemPtr(cbor_build_uint8(value));
+  return checkedCborItem(cbor_build_uint8(value));
 }
 
 // RFC 8949 §4.2.1 "Preferred serialization": encode an unsigned integer
@@ -55,15 +63,15 @@ inline CborItemPtr cbor_build_uint8_owned(uint8_t value) {
 // through the strict decoder.
 inline CborItemPtr cbor_build_uint64_owned(uint64_t value) {
   if (value <= 0xFFu) {
-    return CborItemPtr(cbor_build_uint8(static_cast<uint8_t>(value)));
+    return checkedCborItem(cbor_build_uint8(static_cast<uint8_t>(value)));
   }
   if (value <= 0xFFFFu) {
-    return CborItemPtr(cbor_build_uint16(static_cast<uint16_t>(value)));
+    return checkedCborItem(cbor_build_uint16(static_cast<uint16_t>(value)));
   }
   if (value <= 0xFFFFFFFFu) {
-    return CborItemPtr(cbor_build_uint32(static_cast<uint32_t>(value)));
+    return checkedCborItem(cbor_build_uint32(static_cast<uint32_t>(value)));
   }
-  return CborItemPtr(cbor_build_uint64(value));
+  return checkedCborItem(cbor_build_uint64(value));
 }
 
 // Signed overload for call sites that carry claim IDs or timestamps as
@@ -83,35 +91,35 @@ inline CborItemPtr cbor_build_uint64_owned(T value) {
 // smallest width that fits.
 inline CborItemPtr cbor_build_negint64_owned(uint64_t value) {
   if (value <= 0xFFu) {
-    return CborItemPtr(cbor_build_negint8(static_cast<uint8_t>(value)));
+    return checkedCborItem(cbor_build_negint8(static_cast<uint8_t>(value)));
   }
   if (value <= 0xFFFFu) {
-    return CborItemPtr(cbor_build_negint16(static_cast<uint16_t>(value)));
+    return checkedCborItem(cbor_build_negint16(static_cast<uint16_t>(value)));
   }
   if (value <= 0xFFFFFFFFu) {
-    return CborItemPtr(cbor_build_negint32(static_cast<uint32_t>(value)));
+    return checkedCborItem(cbor_build_negint32(static_cast<uint32_t>(value)));
   }
-  return CborItemPtr(cbor_build_negint64(value));
+  return checkedCborItem(cbor_build_negint64(value));
 }
 
 inline CborItemPtr cbor_build_bool_owned(bool value) {
-  return CborItemPtr(cbor_build_bool(value));
+  return checkedCborItem(cbor_build_bool(value));
 }
 
 inline CborItemPtr cbor_build_float8_owned(double value) {
-  return CborItemPtr(cbor_build_float8(value));
+  return checkedCborItem(cbor_build_float8(value));
 }
 
 inline CborItemPtr cbor_new_definite_array_owned(size_t size) {
-  return CborItemPtr(cbor_new_definite_array(size));
+  return checkedCborItem(cbor_new_definite_array(size));
 }
 
 inline CborItemPtr cbor_new_definite_map_owned(size_t size) {
-  return CborItemPtr(cbor_new_definite_map(size));
+  return checkedCborItem(cbor_new_definite_map(size));
 }
 
 inline CborItemPtr cbor_new_null_owned() {
-  return CborItemPtr(cbor_new_null());
+  return checkedCborItem(cbor_new_null());
 }
 
 // Serialize a CBOR item, returning the buffer in an RAII wrapper.

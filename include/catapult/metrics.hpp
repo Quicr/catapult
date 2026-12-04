@@ -129,6 +129,13 @@ inline constexpr const char* kAdmissionRejectUsage =
 inline constexpr const char* kAdmissionRejectOther =
     "catapult.admission.reject.other";
 
+// `Cwt::validateCwt*` outcomes before claim validation. A rise in
+// `signature` is a forgery or key-rotation signal; `format` is malformed
+// input.
+inline constexpr const char* kCwtRejectSignature =
+    "catapult.cwt.reject.signature";
+inline constexpr const char* kCwtRejectFormat = "catapult.cwt.reject.format";
+
 // End-to-end admission latency in nanoseconds. Recorded once per
 // `intoValidated()` call, regardless of outcome, so hosts can bucket
 // their SLO on the same series that emits allow/reject counters.
@@ -156,10 +163,6 @@ inline constexpr const char* kPolicyIpAllowlistAccept =
     "catapult.policy.ip_allowlist.accept";
 inline constexpr const char* kPolicyIpAllowlistReject =
     "catapult.policy.ip_allowlist.reject";
-inline constexpr const char* kPolicyDpopBindingAccept =
-    "catapult.policy.dpop_binding.accept";
-inline constexpr const char* kPolicyDpopBindingReject =
-    "catapult.policy.dpop_binding.reject";
 
 }  // namespace names
 

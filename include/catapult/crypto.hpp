@@ -39,6 +39,8 @@ namespace catapult {
 constexpr int64_t ALG_HMAC256_256 = 5;  ///< HMAC 256/256
 constexpr int64_t ALG_ES256 = -7;       ///< ECDSA w/ SHA-256
 constexpr int64_t ALG_PS256 = -37;      ///< RSASSA-PSS w/ SHA-256
+constexpr int64_t ALG_ES384 = -35;      ///< ECDSA w/ SHA-384 (P-384)
+constexpr int64_t ALG_EDDSA = -8;       ///< EdDSA (Ed25519)
 constexpr int64_t ALG_A128GCM =
     1;  ///< AES-GCM mode w/ 128-bit key, 128-bit tag
 constexpr int64_t ALG_A192GCM =

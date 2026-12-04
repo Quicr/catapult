@@ -1,5 +1,6 @@
 #include "catapult/base64.hpp"
 
+#include <algorithm>
 #include <array>
 
 namespace catapult {
@@ -51,15 +52,20 @@ std::vector<uint8_t> base64UrlDecode(std::string_view encoded) {
     return table;
   }();
 
-  // Validate padding position and count
-  size_t padding_pos = encoded.find('=');
-  if (padding_pos != std::string_view::npos) {
-    // Padding must be at the end (last 1 or 2 characters only)
-    if (padding_pos < encoded.size() - 2) {
-      throw InvalidBase64Error("Invalid padding position in base64 string");
+  // Canonical form only, so a token has exactly one textual encoding:
+  //  - padding, if present, is exactly what the length requires;
+  //  - a length of 1 mod 4 cannot encode whole bytes;
+  //  - unused low bits of the last character must be zero.
+  const size_t data_len = std::min(encoded.find('='), encoded.size());
+  if (data_len % 4 == 1) {
+    throw InvalidBase64Error("Invalid base64 length");
+  }
+  if (data_len != encoded.size()) {
+    const size_t expected_pad = (4 - data_len % 4) % 4;
+    if (expected_pad == 0 || encoded.size() - data_len != expected_pad) {
+      throw InvalidBase64Error("Invalid padding in base64 string");
     }
-    // Check for invalid characters after first padding
-    for (size_t i = padding_pos; i < encoded.size(); ++i) {
+    for (size_t i = data_len; i < encoded.size(); ++i) {
       if (encoded[i] != '=') {
         throw InvalidBase64Error("Invalid character after padding");
       }
@@ -67,24 +73,26 @@ std::vector<uint8_t> base64UrlDecode(std::string_view encoded) {
   }
 
   std::vector<uint8_t> result;
-  result.reserve((encoded.size() * 3) / 4);  // Reserve estimated size
+  result.reserve((data_len * 3) / 4);
 
   int val = 0, valb = -8;
-  for (char c : encoded) {
-    if (c == '=') break;
-
+  for (size_t i = 0; i < data_len; ++i) {
     // Use lookup table for O(1) character validation and conversion
-    int8_t decoded = decode_table[static_cast<unsigned char>(c)];
+    int8_t decoded = decode_table[static_cast<unsigned char>(encoded[i])];
     if (decoded == -1) {
       throw InvalidBase64Error("Invalid character in base64 string");
     }
 
-    val = (val << 6) + decoded;
+    val = ((val << 6) + decoded) & 0xFFFFFF;
     valb += 6;
     if (valb >= 0) {
-      result.push_back((val >> valb) & 0xFF);
+      result.push_back(static_cast<uint8_t>((val >> valb) & 0xFF));
       valb -= 8;
     }
+  }
+  const int leftover = valb + 8;  // 0, 2 or 4 unused bits
+  if (leftover > 0 && (val & ((1 << leftover) - 1)) != 0) {
+    throw InvalidBase64Error("Non-zero trailing bits in base64 string");
   }
   return result;
 }

@@ -13,6 +13,21 @@
 
 using namespace catapult;
 
+namespace {
+// createCwt emits tagged COSE (RFC 9052 §2). Check the tag and return the
+// message array (owned reference) so the structure checks below apply.
+cbor_item_t* loadCoseBody(const std::vector<uint8_t>& bytes,
+                          struct cbor_load_result* result) {
+    cbor_item_t* root = cbor_load(bytes.data(), bytes.size(), result);
+    if (root == nullptr || !cbor_isa_tag(root)) return root;
+    const uint64_t tag = cbor_tag_value(root);
+    CHECK((tag == 16 || tag == 17 || tag == 18 || tag == 98));
+    cbor_item_t* inner = cbor_tag_item(root);
+    cbor_decref(&root);
+    return inner;
+}
+}  // namespace
+
 TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
 
     TEST_CASE("COSE_Sign Structure Compliance - Four Mandatory Fields") {
@@ -34,7 +49,7 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
         
         // Parse COSE structure
         struct cbor_load_result result;
-        cbor_item_t* coseItem = cbor_load(coseBytes.data(), coseBytes.size(), &result);
+        cbor_item_t* coseItem = loadCoseBody(coseBytes, &result);
         
         REQUIRE(result.error.code == CBOR_ERR_NONE);
         REQUIRE(cbor_isa_array(coseItem));
@@ -77,7 +92,7 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
         
         // Parse COSE structure
         struct cbor_load_result result;
-        cbor_item_t* coseItem = cbor_load(coseBytes.data(), coseBytes.size(), &result);
+        cbor_item_t* coseItem = loadCoseBody(coseBytes, &result);
         
         REQUIRE(result.error.code == CBOR_ERR_NONE);
         REQUIRE(cbor_isa_array(coseItem));
@@ -122,7 +137,7 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
         auto coseBytes = base64UrlDecode(cwtString);
         
         struct cbor_load_result result;
-        cbor_item_t* coseItem = cbor_load(coseBytes.data(), coseBytes.size(), &result);
+        cbor_item_t* coseItem = loadCoseBody(coseBytes, &result);
         
         REQUIRE(result.error.code == CBOR_ERR_NONE);
         
@@ -170,7 +185,7 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
         auto sign1Bytes = base64UrlDecode(sign1Cwt);
         
         struct cbor_load_result result;
-        cbor_item_t* coseItem = cbor_load(sign1Bytes.data(), sign1Bytes.size(), &result);
+        cbor_item_t* coseItem = loadCoseBody(sign1Bytes, &result);
         
         REQUIRE(result.error.code == CBOR_ERR_NONE);
         
@@ -211,7 +226,7 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
         auto coseBytes = base64UrlDecode(cwtString);
         
         struct cbor_load_result result;
-        cbor_item_t* coseItem = cbor_load(coseBytes.data(), coseBytes.size(), &result);
+        cbor_item_t* coseItem = loadCoseBody(coseBytes, &result);
         
         REQUIRE(result.error.code == CBOR_ERR_NONE);
         
@@ -239,7 +254,7 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
         auto coseBytes = base64UrlDecode(cwtString);
         
         struct cbor_load_result result;
-        cbor_item_t* coseItem = cbor_load(coseBytes.data(), coseBytes.size(), &result);
+        cbor_item_t* coseItem = loadCoseBody(coseBytes, &result);
         
         REQUIRE(result.error.code == CBOR_ERR_NONE);
         

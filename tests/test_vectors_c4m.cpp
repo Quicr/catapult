@@ -189,15 +189,13 @@ TEST_CASE("CBOR payloads decode where the schema is implemented") {
           "test-token-001");
   }
 
-  // TODO(#20): catu component-index map + tagged catnip entries land with the
-  // CTA §4.6.10 matcher work. Until then the strict decoder correctly rejects
-  // both — recording that as a test so the day the decoder starts accepting
-  // them, this fails loudly and the assertions get flipped to positive checks.
-  SUBCASE("cbor_cat_version_uri rejected pending catu matcher") {
+  // catu uses the CTA-5007-B component -> match-map form.
+  SUBCASE("cbor_cat_version_uri decodes catu") {
     auto& v = arr[2];
     REQUIRE(v["id"] == "cbor_cat_version_uri");
-    auto bytes = hexToBytes(v["payload_cbor_hex"].get<std::string>());
-    CHECK_THROWS(Cwt::decodePayload(bytes));
+    auto token = Cwt::decodePayload(hexToBytes(v["payload_cbor_hex"].get<std::string>()));
+    REQUIRE(token.cat.catu.has_value());
+    CHECK(token.cat.catu->components.at(1).type == UriMatchType::Exact);
   }
 
   SUBCASE("cbor_network_identifiers rejected pending catnip tag decode") {
@@ -207,12 +205,14 @@ TEST_CASE("CBOR payloads decode where the schema is implemented") {
     CHECK_THROWS(Cwt::decodePayload(bytes));
   }
 
-  SUBCASE("cbor_uri_match_rules rejected pending catu matcher") {
+  SUBCASE("cbor_uri_match_rules decodes catu") {
     auto& v = arr[5];
     REQUIRE(v["id"] == "cbor_uri_match_rules");
-    auto bytes = hexToBytes(v["payload_cbor_hex"].get<std::string>());
-    CHECK_THROWS(Cwt::decodePayload(bytes));
+    auto token = Cwt::decodePayload(hexToBytes(v["payload_cbor_hex"].get<std::string>()));
+    REQUIRE(token.cat.catu.has_value());
+    CHECK(token.cat.catu->components.at(3).type == UriMatchType::Prefix);
   }
+
 }
 
 // Independent MAC0 check: recompute HMAC-SHA256 over the reconstructed

@@ -1,0 +1,52 @@
+name: C4M Tools
+
+on:
+  push:
+    branches: [ main, c4m-02 ]
+  pull_request:
+    branches: [ main, c4m-02 ]
+
+permissions:
+  contents: read
+
+jobs:
+  c4m-tools:
+    # Build the c4m_generate / c4m_validate binaries, round-trip every
+    # algorithm, encoding and rejection case through them, and check the
+    # cat-token (Rust) cross-implementation vectors with c4m_validate.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        submodules: recursive
+
+    - name: Set up dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake build-essential libssl-dev
+
+    - name: Build c4m_generate and c4m_validate
+      run: |
+        cmake -S . -B build-tools -DCMAKE_BUILD_TYPE=Release \
+          -DCATAPULT_ENABLE_WERROR=ON -DCATAPULT_INSTALL=OFF
+        cmake --build build-tools --target c4m_generate c4m_validate -j$(nproc)
+
+    - name: Generate and validate round trip
+      run: tools/c4m_roundtrip.sh build-tools
+
+    # Strict gate: pinned so a cat-token change cannot break this build.
+    # Divergences from the latest draft are listed, with reasons, in
+    # KNOWN_DIVERGENCES; anything else fails.
+    - name: cat-token vectors (pinned)
+      run: |
+        python3 -I tools/verify_cat_token_vectors.py \
+          --validator build-tools/c4m_validate \
+          --ref cb7e29fe3e84c19efef3c2e0db5b76b4f9883e8f
+
+    # Advisory: report drift against cat-token main. Bump the pinned ref
+    # above once this is green or the new divergences are understood.
+    - name: cat-token vectors (main, advisory)
+      continue-on-error: true
+      run: |
+        python3 -I tools/verify_cat_token_vectors.py \
+          --validator build-tools/c4m_validate --ref main

@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -15,6 +17,30 @@
 namespace catapult::internal {
 
 namespace {
+
+// Identity of a map key by value: integers by sign and magnitude, definite
+// strings by major type and content, anything else by its serialisation.
+std::string decodedKeyIdentity(cbor_item_t* key,
+                               const std::vector<uint8_t>& serialized) {
+  std::string id;
+  if (cbor_isa_uint(key) || cbor_isa_negint(key)) {
+    id.push_back(cbor_isa_uint(key) ? 'u' : 'n');
+    const uint64_t v = cbor_get_int(key);
+    id.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  } else if (cbor_isa_bytestring(key) && cbor_bytestring_is_definite(key)) {
+    id.push_back('b');
+    id.append(reinterpret_cast<const char*>(cbor_bytestring_handle(key)),
+              cbor_bytestring_length(key));
+  } else if (cbor_isa_string(key) && cbor_string_is_definite(key)) {
+    id.push_back('t');
+    id.append(reinterpret_cast<const char*>(cbor_string_handle(key)),
+              cbor_string_length(key));
+  } else {
+    id.push_back('x');
+    id.append(serialized.begin(), serialized.end());
+  }
+  return id;
+}
 
 // RFC 8949 §4.2.1 "Preferred serialization": an unsigned integer MUST be
 // encoded in the fewest bytes that can represent it. libcbor exposes the
@@ -115,6 +141,7 @@ void walk(cbor_item_t* item, const StrictCborOptions& opts, std::size_t depth) {
       if (need_serialized) {
         keySerializations.reserve(n);
       }
+      std::set<std::string> seenKeys;
 
       auto lengthFirstLess = [](const std::vector<uint8_t>& a,
                                 const std::vector<uint8_t>& b) {
@@ -139,12 +166,15 @@ void walk(cbor_item_t* item, const StrictCborOptions& opts, std::size_t depth) {
         std::vector<uint8_t> serialized(buf, buf + len);
         free(buf);
 
-        if (opts.forbid_duplicate_map_keys) {
-          for (const auto& prev : keySerializations) {
-            if (prev == serialized) {
-              throw InvalidCborError("Duplicate CBOR map key");
-            }
-          }
+        // Duplicates are judged on the decoded key, not on libcbor's
+        // re-serialisation: that keeps the wire integer width, so `1` and a
+        // wide-encoded `1` would otherwise both be accepted and later
+        // lookups would see whichever comes last. An ordered set keeps the
+        // check O(n log n) with nothing for an attacker to collide.
+        if (opts.forbid_duplicate_map_keys &&
+            !seenKeys.insert(decodedKeyIdentity(pairs[i].key, serialized))
+                 .second) {
+          throw InvalidCborError("Duplicate CBOR map key");
         }
         if (opts.require_canonical_map_order && !keySerializations.empty()) {
           if (!lengthFirstLess(keySerializations.back(), serialized)) {
@@ -315,6 +345,9 @@ struct PreScanCursor {
   const uint8_t* end;
   std::size_t depth_limit;
   std::size_t max_bytes;
+  bool shortest_heads;
+  bool preferred_floats;
+  bool forbid_undefined;
 };
 
 // Read a big-endian unsigned integer of `n` bytes from the cursor. Advances
@@ -369,6 +402,17 @@ void preScanOne(PreScanCursor& c, std::size_t depth) {
       throw InvalidCborError("Truncated CBOR length field");
     }
     out = readBe(c, n);
+    // RFC 8949 §4.2.1: the argument must use the shortest head that can
+    // hold it. Checked on the wire because libcbor normalises widths.
+    if (c.shortest_heads) {
+      const bool longer = (n == 1 && out < 24) || (n == 2 && out <= 0xFF) ||
+                          (n == 4 && out <= 0xFFFF) ||
+                          (n == 8 && out <= 0xFFFFFFFFull);
+      if (longer) {
+        throw InvalidCborError(
+            "CBOR head not in shortest form (RFC 8949 §4.2.1)");
+      }
+    }
   };
 
   switch (mt) {
@@ -420,8 +464,15 @@ void preScanOne(PreScanCursor& c, std::size_t depth) {
     }
     case 7:  // float / simple
     {
-      // additional info 20/21/22/23: simple values, no payload.
-      if (ai <= 23) return;
+      // 20..22 are false / true / null; 23 is undefined; 0..19 are
+      // unassigned simple values with no meaning in this profile.
+      if (ai <= 23) {
+        if (ai < 20) throw InvalidCborError("Unassigned CBOR simple value");
+        if (ai == 23 && c.forbid_undefined) {
+          throw InvalidCborError("CBOR 'undefined' is not permitted");
+        }
+        return;
+      }
       std::size_t n = 0;
       switch (ai) {
         case 24:
@@ -444,6 +495,31 @@ void preScanOne(PreScanCursor& c, std::size_t depth) {
       if (static_cast<std::size_t>(c.end - c.p) < n) {
         throw InvalidCborError("Truncated CBOR float/simple payload");
       }
+      if (n == 1) {
+        // Two-byte simple values below 32 are not well-formed (§3.3), and
+        // the rest are unassigned.
+        throw InvalidCborError("Unsupported CBOR simple value");
+      }
+      if (c.preferred_floats && n >= 4) {
+        const uint64_t bits = readBe(c, n);
+        bool shorter_fits = false;
+        if (n == 4) {
+          float f;
+          const auto b32 = static_cast<uint32_t>(bits);
+          std::memcpy(&f, &b32, sizeof(f));
+          shorter_fits = !std::isnan(f) && fitsHalfFloat(f);
+        } else {
+          double d;
+          std::memcpy(&d, &bits, sizeof(d));
+          shorter_fits =
+              !std::isnan(d) && static_cast<double>(static_cast<float>(d)) == d;
+        }
+        if (shorter_fits) {
+          throw InvalidCborError(
+              "CBOR float not in preferred serialization (RFC 8949 §4.2.1)");
+        }
+        return;
+      }
       c.p += n;
       return;
     }
@@ -452,8 +528,13 @@ void preScanOne(PreScanCursor& c, std::size_t depth) {
 
 void preScanStrict(std::span<const uint8_t> data,
                    const StrictCborOptions& opts) {
-  PreScanCursor c{data.data(), data.data() + data.size(), opts.max_depth,
-                  opts.max_bytes};
+  PreScanCursor c{data.data(),
+                  data.data() + data.size(),
+                  opts.max_depth,
+                  opts.max_bytes,
+                  opts.require_shortest_integer,
+                  opts.require_preferred_floats,
+                  opts.forbid_undefined};
   preScanOne(c, 0);
   if (c.p != c.end) {
     throw InvalidCborError("Trailing bytes after CBOR root item");
@@ -461,6 +542,29 @@ void preScanStrict(std::span<const uint8_t> data,
 }
 
 }  // namespace
+
+bool fitsHalfFloat(float f) noexcept {
+  if (f == 0.0f || std::isinf(f)) return true;
+  if (std::isnan(f)) return false;
+  const float a = std::fabs(f);
+  if (a > 65504.0f) return false;
+  int e = 0;
+  (void)std::frexp(a, &e);  // a = m * 2^e, m in [0.5, 1)
+  // Half has 11 significant bits for normals (exponent >= -14) and a fixed
+  // quantum of 2^-24 for subnormals.
+  const float quantum =
+      e >= -13 ? std::ldexp(1.0f, e - 11) : std::ldexp(1.0f, -24);
+  return std::fmod(a, quantum) == 0.0f;
+}
+
+CborItemPtr buildPreferredFloat(double value) {
+  const auto f = static_cast<float>(value);
+  if (!std::isnan(value) && static_cast<double>(f) == value) {
+    return checkedCborItem(fitsHalfFloat(f) ? cbor_build_float2(f)
+                                            : cbor_build_float4(f));
+  }
+  return checkedCborItem(cbor_build_float8(value));
+}
 
 CborItemPtr loadStrict(std::span<const uint8_t> data,
                        const StrictCborOptions& opts) {

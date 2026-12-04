@@ -8,6 +8,7 @@
 #include <typeinfo>
 
 #include "catapult/base64.hpp"
+#include "catapult/cose_key.hpp"
 #include "catapult/crypto.hpp"
 #include "catapult/dpop.hpp"
 #include "catapult/internal/cbor_extract.hpp"
@@ -16,6 +17,7 @@
 #include "catapult/internal/strict_cbor.hpp"
 #include "catapult/key_resolver.hpp"
 #include "catapult/logging.hpp"
+#include "catapult/metrics.hpp"
 
 namespace catapult {
 
@@ -120,183 +122,323 @@ bool decodeAlgCborValue(cbor_item_t* value, int64_t& out) {
   return false;
 }
 
-// Parse a single MOQT `bin-match` element (CAT-4-MOQT
-// draft-ietf-moq-c4m-01). Accepts either a bare bytestring (implicit
-// EXACT match) or a `[type, bytestring]` tuple; rejects nil, the
-// CONTAINS extension (type 3), and any other shape.
-//
-// Error messages preserved verbatim from the original inline lambda so
-// that fuzz/regression tests keyed on the message text keep passing.
-MoqtBinaryMatch parseMoqtBinaryMatch(cbor_item_t* item) {
-  // CAT-4-MOQT (draft-ietf-moq-c4m-01) assigns `nil` in a
-  // bin-match position a specific "exact zero-length" meaning.
-  // Silently returning `any()` would widen authorization to
-  // every namespace, which is exactly the failure mode that
-  // led to C-05. Until the internal model can distinguish
-  // "exact empty" from "wildcard", fail closed rather than
-  // pick the more permissive interpretation.
-  if (!item || cbor_is_null(item)) {
-    throw InvalidClaimValueError(
-        "MOQT match element must not be nil; use exact byte "
-        "string or (type, bytestring) tuple");
+// RFC 9052 §3 header rules shared by every COSE structure, applied before
+// any crypto:
+//  - the unprotected bucket is a map and labels are ints or text strings;
+//  - a label appears in at most one bucket;
+//  - `alg` (1) and `crit` (2) never appear unprotected;
+//  - `crit` names extensions the recipient MUST understand. Catapult
+//    implements no header extensions, so any `crit` rejects the message
+//    rather than silently ignoring a parameter the sender marked critical.
+void checkCoseHeaderBuckets(std::span<const uint8_t> protected_bytes,
+                            cbor_item_t* unprotected) {
+  if (unprotected == nullptr || !cbor_isa_map(unprotected)) {
+    throw InvalidTokenFormatError();
   }
+  CborItemPtr prot;
+  if (!protected_bytes.empty()) {
+    try {
+      prot = catapult::internal::loadStrict(protected_bytes);
+    } catch (const InvalidCborError&) {
+      throw InvalidTokenFormatError();
+    }
+    if (!cbor_isa_map(prot.get())) throw InvalidTokenFormatError();
+  }
+  std::vector<std::string> seen;
+  auto collect = [&](cbor_item_t* map, bool is_protected) {
+    const size_t n = cbor_map_size(map);
+    cbor_pair* pairs = cbor_map_handle(map);
+    for (size_t i = 0; i < n; ++i) {
+      std::string id;
+      int64_t label = 0;
+      if (decodeAlgCborValue(pairs[i].key, label)) {
+        if (label == 2) {
+          throw InvalidClaimValueError(
+              "COSE 'crit' header parameter names an unsupported extension");
+        }
+        if (label == 1 && !is_protected) {
+          throw InvalidClaimValueError(
+              "COSE 'alg' must be in the protected header");
+        }
+        id = "i" + std::to_string(label);
+      } else if (cbor_isa_string(pairs[i].key)) {
+        id = "t" + std::string(reinterpret_cast<const char*>(
+                                   cbor_string_handle(pairs[i].key)),
+                               cbor_string_length(pairs[i].key));
+      } else {
+        throw InvalidTokenFormatError();
+      }
+      if (std::find(seen.begin(), seen.end(), id) != seen.end()) {
+        throw InvalidClaimValueError(
+            "COSE header parameter appears in both header buckets");
+      }
+      seen.push_back(std::move(id));
+    }
+  };
+  if (prot) collect(prot.get(), true);
+  collect(unprotected, false);
+}
+
+// CTA-5007-B `catnip` entry: RFC 9164 tagged address (52/54 bstr) or
+// prefix (52/54 [len, trimmed-bytes]), an ASN (uint), or an ASN range
+// ([lo, hi]). Prefixes must be canonical per RFC 9164 §4: no trailing zero
+// bytes and no bits set beyond the prefix length.
+CatNipEntry decodeCatNipEntry(cbor_item_t* item) {
+  auto asn = [](cbor_item_t* v) {
+    if (!cbor_isa_uint(v) || cbor_get_int(v) > 0xFFFFFFFFull) {
+      throw InvalidClaimValueError("'catnip' ASN must be a 32-bit uint");
+    }
+    return static_cast<uint32_t>(cbor_get_int(v));
+  };
+  if (cbor_isa_uint(item)) return CatNipEntry::asn(asn(item));
+  if (cbor_isa_array(item)) {
+    if (cbor_array_size(item) != 2) {
+      throw InvalidClaimValueError("'catnip' ASN range must be [lo, hi]");
+    }
+    cbor_item_t** r = cbor_array_handle(item);
+    const uint32_t lo = asn(r[0]);
+    const uint32_t hi = asn(r[1]);
+    if (lo > hi) throw InvalidClaimValueError("'catnip' ASN range is empty");
+    return CatNipEntry::asnRange(lo, hi);
+  }
+  if (!cbor_isa_tag(item)) {
+    throw InvalidClaimValueError("'catnip' entry has an unsupported type");
+  }
+  const uint64_t tag = cbor_tag_value(item);
+  if (tag != kRfc9164IPv4Tag && tag != kRfc9164IPv6Tag) {
+    throw InvalidClaimValueError(
+        "'catnip' entry uses an unrecognised tag (only RFC 9164 52/54)");
+  }
+  const size_t width =
+      tag == kRfc9164IPv4Tag ? kRfc9164IPv4Bytes : kRfc9164IPv6Bytes;
+  CborItemPtr inner(cbor_tag_item(item));
+  if (inner && cbor_isa_bytestring(inner.get())) {
+    if (cbor_bytestring_length(inner.get()) != width) {
+      throw InvalidClaimValueError(
+          "'catnip' address length does not match its tag (RFC 9164 §3)");
+    }
+    const unsigned char* d = cbor_bytestring_handle(inner.get());
+    return CatNipEntry{tag, std::vector<uint8_t>(d, d + width)};
+  }
+  if (!inner || !cbor_isa_array(inner.get()) ||
+      cbor_array_size(inner.get()) != 2) {
+    throw InvalidClaimValueError(
+        "'catnip' tagged item must be an address or [prefix-len, bytes]");
+  }
+  cbor_item_t** pr = cbor_array_handle(inner.get());
+  if (!cbor_isa_uint(pr[0]) || !cbor_isa_bytestring(pr[1])) {
+    throw InvalidClaimValueError("'catnip' prefix must be [uint, bstr]");
+  }
+  const uint64_t len = cbor_get_int(pr[0]);
+  const size_t nbytes = cbor_bytestring_length(pr[1]);
+  const unsigned char* d = cbor_bytestring_handle(pr[1]);
+  if (len > width * 8 || nbytes > (len + 7) / 8 ||
+      (nbytes > 0 && d[nbytes - 1] == 0)) {
+    throw InvalidClaimValueError("'catnip' prefix is not canonical (RFC 9164)");
+  }
+  std::vector<uint8_t> addr(width, 0);
+  std::copy(d, d + nbytes, addr.begin());
+  if (len % 8 != 0 && nbytes == (len + 7) / 8 &&
+      (addr[len / 8] & static_cast<uint8_t>(0xFF >> (len % 8))) != 0) {
+    throw InvalidClaimValueError(
+        "'catnip' prefix has bits set past its length");
+  }
+  return CatNipEntry::prefix(tag, std::move(addr), static_cast<uint8_t>(len));
+}
+
+// draft-ietf-moq-c4m decode ceilings for the `moqt` claim. Each bounds the
+// work a single token can make the relay do on every authorization.
+constexpr size_t kMaxMoqtScopes = 100;
+constexpr size_t kMaxMoqtActionsPerScope = 32;
+constexpr size_t kMaxMoqtNamespaceFields = 32;
+constexpr size_t kMaxMoqtMatchBytes = 4096;
+// 2^32 seconds (~136 years) keeps the millisecond conversion far from
+// int64 overflow while admitting any plausible interval.
+constexpr double kMaxMoqtRevalSeconds = 4294967296.0;
+
+MoqtBytes bstrView(cbor_item_t* item) {
+  if (!cbor_bytestring_is_definite(item)) {
+    throw InvalidClaimValueError("MOQT match value must be definite-length");
+  }
+  const size_t len = cbor_bytestring_length(item);
+  if (len > kMaxMoqtMatchBytes) {
+    throw InvalidClaimValueError("MOQT match value too long");
+  }
+  return {cbor_bytestring_handle(item), len};
+}
+
+// bin-match = bstr / [ match-type, bstr ], match-type = 1 (prefix) / 2
+// (suffix). Anything else — including [0, x] and the old `contains` type —
+// is rejected so a recipient never widens a scope it does not understand.
+MoqtBinaryMatch parseMoqtBinaryMatch(cbor_item_t* item) {
   if (cbor_isa_bytestring(item)) {
-    std::string_view sv(
-        reinterpret_cast<const char*>(cbor_bytestring_handle(item)),
-        cbor_bytestring_length(item));
-    return MoqtBinaryMatch::exact(sv);
+    return MoqtBinaryMatch::exact(bstrView(item));
   }
   if (cbor_isa_array(item) && cbor_array_size(item) == 2) {
-    auto type_item = cbor_array_get_owned(item, 0);
-    auto val_item = cbor_array_get_owned(item, 1);
-    if (!type_item || !cbor_isa_uint(type_item.get()) || !val_item ||
-        !cbor_isa_bytestring(val_item.get())) {
-      throw InvalidClaimValueError(
-          "MOQT match tuple must be (uint, bytestring)");
+    cbor_item_t** el = cbor_array_handle(item);
+    if (!cbor_isa_uint(el[0]) || !cbor_isa_bytestring(el[1])) {
+      throw InvalidClaimValueError("MOQT match tuple must be [uint, bstr]");
     }
-    int type = static_cast<int>(cbor_get_int(type_item.get()));
-    std::string_view sv(
-        reinterpret_cast<const char*>(cbor_bytestring_handle(val_item.get())),
-        cbor_bytestring_length(val_item.get()));
-    switch (type) {
-      case 0:
-        return MoqtBinaryMatch::exact(sv);
+    switch (cbor_get_int(el[0])) {
       case 1:
-        return MoqtBinaryMatch::prefix(sv);
+        return MoqtBinaryMatch::prefix(bstrView(el[1]));
       case 2:
-        return MoqtBinaryMatch::suffix(sv);
-      case 3:
-        // CONTAINS is not part of the CAT-4-MOQT bin-match
-        // CDDL. Accepting an unknown extension can silently
-        // broaden a token's authorization scope; refuse it
-        // unless the deployment has negotiated the
-        // extension out of band.
-        throw InvalidClaimValueError(
-            "MOQT match type 3 (contains) is an unsupported "
-            "extension");
+        return MoqtBinaryMatch::suffix(bstrView(el[1]));
       default:
         throw InvalidClaimValueError("MOQT match tuple has unknown type");
     }
   }
   throw InvalidClaimValueError(
-      "MOQT match element must be a byte string or (type, "
-      "bytestring) tuple");
+      "MOQT match must be a byte string or [type, byte string]");
 }
 
-// Decode the CAT-4-MOQT `moqt` claim (native CBOR array of scope
-// tuples) into `token.extended`. Enforces the CDDL from
-// draft-ietf-moq-c4m-01 and preserves every diagnostic string from the
-// original inline case so downstream tests remain valid.
-void decodeMoqtClaim(cbor_item_t* value_item, CatToken& token) {
-  if (!cbor_isa_array(value_item)) {
-    throw InvalidClaimValueError("'moqt' must be a CBOR array");
+MoqtScope parseMoqtScope(cbor_item_t* scope) {
+  if (!cbor_isa_array(scope)) {
+    throw InvalidClaimValueError("MOQT scope must be an array");
   }
-  cbor_item_t* const moqt_array_ptr = value_item;
-
-  constexpr size_t MAX_MOQT_SCOPES = 100;
-  size_t moqt_scope_count = cbor_array_size(moqt_array_ptr);
-  if (moqt_scope_count > MAX_MOQT_SCOPES) {
-    throw InvalidClaimValueError("Too many MOQT scopes");
+  const size_t len = cbor_array_size(scope);
+  if (len < 1 || len > 3) {
+    throw InvalidClaimValueError("MOQT scope must have 1 to 3 elements");
   }
-  auto moqt_claims = MoqtClaims::create(moqt_scope_count);
-  for (size_t si = 0; si < moqt_scope_count; ++si) {
-    auto scope_arr = cbor_array_get_owned(moqt_array_ptr, si);
-    if (!scope_arr || !cbor_isa_array(scope_arr.get())) {
-      throw InvalidClaimValueError("MOQT scope must be an array");
-    }
-    size_t scope_len = cbor_array_size(scope_arr.get());
-    if (scope_len < 1) {
-      throw InvalidClaimValueError("MOQT scope missing action list");
-    }
+  cbor_item_t** el = cbor_array_handle(scope);
 
-    std::vector<int> actions;
-    auto actions_arr = cbor_array_get_owned(scope_arr.get(), 0);
-    if (!actions_arr || !cbor_isa_array(actions_arr.get())) {
-      throw InvalidClaimValueError("MOQT scope action list must be an array");
+  if (!cbor_isa_array(el[0])) {
+    throw InvalidClaimValueError("MOQT scope actions must be an array");
+  }
+  const size_t n_actions = cbor_array_size(el[0]);
+  if (n_actions == 0 || n_actions > kMaxMoqtActionsPerScope) {
+    throw InvalidClaimValueError("MOQT scope action count out of range");
+  }
+  std::vector<uint64_t> actions;
+  actions.reserve(n_actions);
+  cbor_item_t** acts = cbor_array_handle(el[0]);
+  for (size_t i = 0; i < n_actions; ++i) {
+    if (!cbor_isa_uint(acts[i])) {
+      throw InvalidClaimValueError("MOQT action must be an unsigned integer");
     }
-    constexpr size_t MAX_ACTIONS = 50;
-    size_t action_count = cbor_array_size(actions_arr.get());
-    if (action_count > MAX_ACTIONS) {
-      throw InvalidClaimValueError("MOQT scope has too many actions");
-    }
-    for (size_t ai = 0; ai < action_count; ++ai) {
-      auto act = cbor_array_get_owned(actions_arr.get(), ai);
-      if (!act || !cbor_isa_uint(act.get())) {
-        throw InvalidClaimValueError("MOQT action must be an unsigned integer");
-      }
-      uint64_t action_u64 = cbor_get_int(act.get());
-      if (action_u64 > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
-        throw InvalidClaimValueError("MOQT action exceeds int range");
-      }
-      int action_val = static_cast<int>(action_u64);
-      if (!moqt_actions::is_valid_action(action_val)) {
-        throw InvalidClaimValueError("MOQT action id is not recognized");
-      }
-      actions.push_back(action_val);
-    }
+    // Unknown action codes are kept but never authorize anything.
+    actions.push_back(cbor_get_int(acts[i]));
+  }
 
-    MoqtCompoundMatch ns_match = MoqtCompoundMatch::any();
-    MoqtCompoundMatch track_match = MoqtCompoundMatch::any();
-
-    if (scope_len >= 2) {
-      auto ns_arr = cbor_array_get_owned(scope_arr.get(), 1);
-      if (!ns_arr || !cbor_isa_array(ns_arr.get())) {
-        throw InvalidClaimValueError(
-            "MOQT scope namespace element must be an array");
-      }
-      size_t ns_count = cbor_array_size(ns_arr.get());
-      if (ns_count > 0) {
-        std::vector<MoqtBinaryMatch> ns_conditions;
-        for (size_t ni = 0; ni < ns_count; ++ni) {
-          auto ns_elem = cbor_array_get_owned(ns_arr.get(), ni);
-          auto m = parseMoqtBinaryMatch(ns_elem.get());
-          if (!m.is_empty()) {
-            ns_conditions.push_back(std::move(m));
-          }
+  std::optional<MoqtNamespaceMatch> ns;
+  if (len >= 2) {
+    if (!cbor_isa_array(el[1])) {
+      throw InvalidClaimValueError("MOQT namespace matches must be an array");
+    }
+    const size_t n_fields = cbor_array_size(el[1]);
+    if (n_fields == 0 || n_fields > kMaxMoqtNamespaceFields + 1) {
+      throw InvalidClaimValueError("MOQT namespace match count out of range");
+    }
+    cbor_item_t** f = cbor_array_handle(el[1]);
+    std::vector<MoqtBinaryMatch> fields;
+    fields.reserve(n_fields);
+    bool exact_length = false;
+    for (size_t i = 0; i < n_fields; ++i) {
+      if (cbor_is_null(f[i])) {
+        if (i + 1 != n_fields) {
+          throw InvalidClaimValueError(
+              "MOQT nil namespace match is only allowed as the last element");
         }
-        ns_match = MoqtCompoundMatch::all(std::move(ns_conditions));
+        exact_length = true;
+        continue;
       }
+      fields.push_back(parseMoqtBinaryMatch(f[i]));
     }
-    if (scope_len >= 3) {
-      auto track_item = cbor_array_get_owned(scope_arr.get(), 2);
-      if (track_item && cbor_isa_array(track_item.get()) &&
-          cbor_array_size(track_item.get()) > 0) {
-        auto first = cbor_array_get_owned(track_item.get(), 0);
-        if (first && cbor_isa_array(first.get())) {
-          std::vector<MoqtBinaryMatch> tr_conditions;
-          for (size_t ti = 0; ti < cbor_array_size(track_item.get()); ++ti) {
-            auto tr_elem = cbor_array_get_owned(track_item.get(), ti);
-            auto m = parseMoqtBinaryMatch(tr_elem.get());
-            if (!m.is_empty()) {
-              tr_conditions.push_back(std::move(m));
-            }
-          }
-          track_match = MoqtCompoundMatch::all(std::move(tr_conditions));
-        } else {
-          auto m = parseMoqtBinaryMatch(track_item.get());
-          if (!m.is_empty()) {
-            track_match = MoqtCompoundMatch::single(std::move(m));
-          }
-        }
-      } else if (track_item && cbor_isa_bytestring(track_item.get())) {
-        auto m = parseMoqtBinaryMatch(track_item.get());
-        if (!m.is_empty()) {
-          track_match = MoqtCompoundMatch::single(std::move(m));
-        }
-      } else if (track_item && !cbor_is_null(track_item.get())) {
-        throw InvalidClaimValueError(
-            "MOQT scope track element must be null, bytestring, or "
-            "array");
-      }
+    if (fields.size() > kMaxMoqtNamespaceFields) {
+      throw InvalidClaimValueError("MOQT namespace match count out of range");
     }
+    ns.emplace(std::move(fields), exact_length);
+  }
 
-    if (actions.empty()) {
+  std::optional<MoqtBinaryMatch> track;
+  if (len == 3) {
+    track = parseMoqtBinaryMatch(el[2]);
+  }
+  return MoqtScope(std::move(actions), std::move(ns), std::move(track));
+}
+
+// moqt-value = { 0 => [ + moqt-scope ], * int => any }. Unknown keys make
+// the claim set not acceptable: at top level that rejects the token; in a
+// composite claim set the decoded claim is marked unrecognized and the
+// validator treats that claim set as not acceptable.
+void decodeMoqtClaim(cbor_item_t* value, CatToken& token, bool top_level) {
+  if (!cbor_isa_map(value)) {
+    throw InvalidClaimValueError("'moqt' must be a CBOR map");
+  }
+  const size_t n = cbor_map_size(value);
+  cbor_pair* pairs = cbor_map_handle(value);
+  cbor_item_t* scopes = nullptr;
+  bool unrecognized = false;
+  for (size_t i = 0; i < n; ++i) {
+    cbor_item_t* k = pairs[i].key;
+    if (cbor_isa_uint(k) && cbor_get_int(k) == MOQT_SCOPES_KEY) {
+      scopes = pairs[i].value;
+    } else if (cbor_isa_uint(k) || cbor_isa_negint(k)) {
+      unrecognized = true;
+    } else {
+      throw InvalidClaimValueError("'moqt' map keys must be integers");
+    }
+  }
+  if (unrecognized && top_level) {
+    throw InvalidClaimValueError(
+        "'moqt' claim carries a key this implementation does not recognize");
+  }
+  if (scopes == nullptr) {
+    throw InvalidClaimValueError("'moqt' claim is missing scopes (key 0)");
+  }
+  if (!cbor_isa_array(scopes)) {
+    throw InvalidClaimValueError("'moqt' scopes must be an array");
+  }
+  const size_t n_scopes = cbor_array_size(scopes);
+  if (n_scopes == 0 || n_scopes > kMaxMoqtScopes) {
+    throw InvalidClaimValueError("'moqt' scope count out of range");
+  }
+  auto claims = MoqtClaims::create(n_scopes);
+  cbor_item_t** sc = cbor_array_handle(scopes);
+  for (size_t i = 0; i < n_scopes; ++i) {
+    claims.addScope(parseMoqtScope(sc[i]));
+  }
+  if (unrecognized) {
+    claims.markUnrecognized();
+  }
+  token.extended.setMoqtClaims(std::move(claims));
+}
+
+// moqt-reval-value = number (seconds). Stored rounded down to milliseconds.
+std::chrono::milliseconds decodeMoqtReval(cbor_item_t* value) {
+  double seconds = 0;
+  if (cbor_isa_uint(value)) {
+    const uint64_t v = cbor_get_int(value);
+    if (static_cast<double>(v) > kMaxMoqtRevalSeconds) {
+      throw InvalidClaimValueError("'moqt-reval' is out of range");
+    }
+    return std::chrono::milliseconds(static_cast<int64_t>(v) * 1000);
+  }
+  if (cbor_isa_float_ctrl(value) && !cbor_float_ctrl_is_ctrl(value)) {
+    seconds = cbor_float_get_float(value);
+    if (!std::isfinite(seconds) || seconds < 0 ||
+        seconds > kMaxMoqtRevalSeconds) {
+      throw InvalidClaimValueError("'moqt-reval' is out of range");
+    }
+    // Round down (the interval is an upper bound). A non-zero interval
+    // below 1 ms would become 0, i.e. "never revalidate"; no relay can
+    // honour it, so the token is rejected as the draft requires.
+    const auto ms = static_cast<int64_t>(std::floor(seconds * 1000.0));
+    if (ms == 0 && seconds > 0) {
       throw InvalidClaimValueError(
-          "MOQT scope must contain at least one action");
+          "'moqt-reval' is shorter than any supported revalidation interval");
     }
-    moqt_claims.addScope(actions, std::move(ns_match), std::move(track_match));
+    return std::chrono::milliseconds(ms);
   }
-  token.extended.setMoqtClaims(std::move(moqt_claims));
+  throw InvalidClaimValueError(
+      "'moqt-reval' must be a non-negative number of seconds");
+}
+
+CborItemPtr buildClaimKey(int64_t id) {
+  if (id >= 0) {
+    return cbor_build_uint64_owned(static_cast<uint64_t>(id));
+  }
+  return cbor_build_negint64_owned(static_cast<uint64_t>(-(id + 1)));
 }
 
 }  // namespace
@@ -377,16 +519,17 @@ class CborMapBuilder {
 
   void addClaimImpl(int64_t claim_id, const std::string& value) {
     auto key = cbor_build_uint64_owned(claim_id);
-    auto val = CborItemPtr(cbor_build_string(value.c_str()));
+    auto val = checkedCborItem(cbor_build_stringn(value.data(), value.size()));
     addPair(std::move(key), std::move(val));
   }
 
   void addClaimImpl(int64_t claim_id, const std::vector<std::string>& values) {
     auto key = cbor_build_uint64_owned(claim_id);
-    auto array = CborItemPtr(cbor_new_definite_array(values.size()));
+    auto array = checkedCborItem(cbor_new_definite_array(values.size()));
 
     for (const auto& val : values) {
-      auto str_item = CborItemPtr(cbor_build_string(val.c_str()));
+      auto str_item =
+          checkedCborItem(cbor_build_stringn(val.data(), val.size()));
       if (!cbor_array_push(array.get(), str_item.get())) {
         throw InvalidCborError("Failed to add string to array");
       }
@@ -425,32 +568,49 @@ class CborMapBuilder {
 
   void addClaimImpl(int64_t claim_id, bool value) {
     auto key = cbor_build_uint64_owned(claim_id);
-    auto val = CborItemPtr(cbor_build_bool(value));
+    auto val = checkedCborItem(cbor_build_bool(value));
     addPair(std::move(key), std::move(val));
   }
 
-  // CTA-5007-B `catgeocoord`: array `[lat, lon, radius?]`. A missing radius
-  // is represented as the two-element form; producers MUST NOT emit a
-  // separate `accuracy` map key (that was the pre-1.3 shape).
-  void addClaimImpl(int64_t claim_id, const GeoCoordinate& coord) {
+  // CTA-5007-B `catgeocoord`: array of zones `[lat, lon, ?radius]`.
+  void addClaimImpl(int64_t claim_id, const std::vector<GeoCoordinate>& zones) {
+    if (zones.empty()) {
+      throw InvalidClaimValueError("'catgeocoord' needs at least one zone");
+    }
     auto key = cbor_build_uint64_owned(claim_id);
+    auto list = cbor_new_definite_array_owned(zones.size());
+    for (const auto& z : zones) {
+      auto item = buildGeoZone(z);
+      if (!cbor_array_push(list.get(), item.get())) {
+        throw InvalidCborError("Failed to push catgeocoord zone");
+      }
+    }
+    addPair(std::move(key), std::move(list));
+  }
+
+  static CborItemPtr buildGeoZone(const GeoCoordinate& coord) {
     const size_t len = coord.radius.has_value() ? 3 : 2;
     auto arr = cbor_new_definite_array_owned(len);
-    auto lat_val = CborItemPtr(cbor_build_float8(coord.lat));
+    auto lat_val = catapult::internal::buildPreferredFloat(coord.lat);
     if (!cbor_array_push(arr.get(), lat_val.get())) {
       throw InvalidCborError("Failed to push catgeocoord latitude");
     }
-    auto lon_val = CborItemPtr(cbor_build_float8(coord.lon));
+    auto lon_val = catapult::internal::buildPreferredFloat(coord.lon);
     if (!cbor_array_push(arr.get(), lon_val.get())) {
       throw InvalidCborError("Failed to push catgeocoord longitude");
     }
     if (coord.radius.has_value()) {
-      auto rad_val = CborItemPtr(cbor_build_float8(*coord.radius));
+      // Radius is metres; whole values are sent as integers, as in the
+      // draft's vectors.
+      const double r = *coord.radius;
+      auto rad_val = (r >= 0 && r <= 4294967295.0 && std::floor(r) == r)
+                         ? cbor_build_uint64_owned(static_cast<uint64_t>(r))
+                         : catapult::internal::buildPreferredFloat(r);
       if (!cbor_array_push(arr.get(), rad_val.get())) {
         throw InvalidCborError("Failed to push catgeocoord radius");
       }
     }
-    addPair(std::move(key), std::move(arr));
+    return arr;
   }
 
   // CTA-5007-B `catgeoalt`: array `[altitude, deviation?]`.
@@ -458,13 +618,13 @@ class CborMapBuilder {
     auto key = cbor_build_uint64_owned(claim_id);
     const size_t len = alt.deviation.has_value() ? 2 : 1;
     auto arr = cbor_new_definite_array_owned(len);
-    auto alt_val = cbor_build_uint64_owned(
-        static_cast<uint64_t>(alt.altitude < 0 ? -alt.altitude : alt.altitude));
-    // Negative altitudes encode as negints per RFC 8949; use the alg helper.
-    if (alt.altitude < 0) {
-      alt_val = cbor_build_negint64_owned(
-          static_cast<uint64_t>(-(static_cast<int64_t>(alt.altitude) + 1)));
-    }
+    // Negative altitudes encode as negints (RFC 8949): -1 - value, computed
+    // in int64 so INT32_MIN cannot overflow.
+    const int64_t altitude = alt.altitude;
+    auto alt_val =
+        altitude >= 0
+            ? cbor_build_uint64_owned(static_cast<uint64_t>(altitude))
+            : cbor_build_negint64_owned(static_cast<uint64_t>(-(altitude + 1)));
     if (!cbor_array_push(arr.get(), alt_val.get())) {
       throw InvalidCborError("Failed to push catgeoalt altitude");
     }
@@ -484,14 +644,15 @@ class CborMapBuilder {
   void addClaimImpl(int64_t claim_id, const GeohashClaimValue& gh) {
     auto key = cbor_build_uint64_owned(claim_id);
     if (gh.isString()) {
-      auto val = CborItemPtr(cbor_build_string(gh.asString().c_str()));
+      auto val = checkedCborItem(
+          cbor_build_stringn(gh.asString().data(), gh.asString().size()));
       addPair(std::move(key), std::move(val));
       return;
     }
     const auto& arr_val = gh.asArray();
     auto arr = cbor_new_definite_array_owned(arr_val.size());
     for (const auto& s : arr_val) {
-      auto item = CborItemPtr(cbor_build_string(s.c_str()));
+      auto item = checkedCborItem(cbor_build_stringn(s.data(), s.size()));
       if (!cbor_array_push(arr.get(), item.get())) {
         throw InvalidCborError("Failed to push geohash entry");
       }
@@ -515,7 +676,7 @@ class CborMapBuilder {
     auto key = cbor_build_uint64_owned(claim_id);
     const size_t len = por.expiry.has_value() ? 3 : 2;
     auto arr = cbor_new_definite_array_owned(len);
-    auto prob = CborItemPtr(cbor_build_float8(por.probability));
+    auto prob = catapult::internal::buildPreferredFloat(por.probability);
     if (!cbor_array_push(arr.get(), prob.get())) {
       throw InvalidCborError("Failed to push catpor probability");
     }
@@ -541,10 +702,49 @@ class CborMapBuilder {
     auto key = cbor_build_uint64_owned(claim_id);
     auto arr = cbor_new_definite_array_owned(nips.size());
     for (const auto& e : nips) {
-      auto val = cbor_build_bytestring_owned(e.value.data(), e.value.size());
-      auto tagged = CborItemPtr(cbor_new_tag(e.tag));
-      cbor_tag_set_item(tagged.get(), val.get());
-      if (!cbor_array_push(arr.get(), tagged.get())) {
+      // Never write an entry the decoder (and so every relay) rejects.
+      e.validate();
+      CborItemPtr item;
+      switch (e.kind) {
+        case CatNipEntry::Kind::Asn:
+          item = cbor_build_uint64_owned(e.asn_lo);
+          break;
+        case CatNipEntry::Kind::AsnRange: {
+          item = cbor_new_definite_array_owned(2);
+          auto lo = cbor_build_uint64_owned(e.asn_lo);
+          auto hi = cbor_build_uint64_owned(e.asn_hi);
+          if (!cbor_array_push(item.get(), lo.get()) ||
+              !cbor_array_push(item.get(), hi.get())) {
+            throw InvalidCborError("Failed to build catnip ASN range");
+          }
+          break;
+        }
+        case CatNipEntry::Kind::Address:
+        case CatNipEntry::Kind::Prefix: {
+          CborItemPtr inner;
+          if (e.kind == CatNipEntry::Kind::Address) {
+            inner = cbor_build_bytestring_owned(e.value.data(), e.value.size());
+          } else {
+            // RFC 9164 §4: only the bytes the prefix covers, without
+            // trailing zero bytes.
+            size_t nbytes =
+                std::min<size_t>((e.prefix_len + 7u) / 8u, e.value.size());
+            while (nbytes > 0 && e.value[nbytes - 1] == 0) --nbytes;
+            inner = cbor_new_definite_array_owned(2);
+            auto len = cbor_build_uint64_owned(e.prefix_len);
+            auto bytes = cbor_build_bytestring_owned(e.value.data(), nbytes);
+            if (!cbor_array_push(inner.get(), len.get()) ||
+                !cbor_array_push(inner.get(), bytes.get())) {
+              throw InvalidCborError("Failed to build catnip prefix");
+            }
+          }
+          item = checkedCborItem(cbor_new_tag(e.tag));
+          if (!item) throw InvalidCborError("Failed to build catnip tag");
+          cbor_tag_set_item(item.get(), inner.get());
+          break;
+        }
+      }
+      if (!cbor_array_push(arr.get(), item.get())) {
         throw InvalidCborError("Failed to push catnip entry");
       }
     }
@@ -560,16 +760,20 @@ class CborMapBuilder {
           label >= 0
               ? cbor_build_uint64_owned(static_cast<uint64_t>(label))
               : cbor_build_negint64_owned(static_cast<uint64_t>(-(label + 1)));
-      auto entry = cbor_new_definite_array_owned(2);
+      auto entry = cbor_new_definite_map_owned(1);
       auto ty = cbor_build_uint64_owned(static_cast<uint64_t>(match.type));
-      if (!cbor_array_push(entry.get(), ty.get())) {
-        throw InvalidCborError("Failed to push catu type");
+      const bool hashed = match.type == UriMatchType::SHA256 ||
+                          match.type == UriMatchType::SHA512_256;
+      CborItemPtr val;
+      if (hashed) {
+        val =
+            cbor_build_bytestring_owned(match.value.data(), match.value.size());
+      } else {
+        val = checkedCborItem(cbor_build_stringn(
+            reinterpret_cast<const char*>(match.value.data()),
+            match.value.size()));
       }
-      auto val_bstr =
-          cbor_build_bytestring_owned(match.value.data(), match.value.size());
-      if (!cbor_array_push(entry.get(), val_bstr.get())) {
-        throw InvalidCborError("Failed to push catu value");
-      }
+      addPairToMap(entry.get(), std::move(ty), std::move(val));
       addPairToMap(m.get(), std::move(lbl_key), std::move(entry));
     }
     addPair(std::move(key), std::move(m));
@@ -595,7 +799,8 @@ class CborMapBuilder {
     auto arr = cbor_new_definite_array_owned(cath.entries.size());
     for (const auto& e : cath.entries) {
       auto pair = cbor_new_definite_array_owned(2);
-      auto name = CborItemPtr(cbor_build_string(e.name.c_str()));
+      auto name =
+          checkedCborItem(cbor_build_stringn(e.name.data(), e.name.size()));
       if (!cbor_array_push(pair.get(), name.get())) {
         throw InvalidCborError("Failed to push cath header name");
       }
@@ -619,41 +824,28 @@ class CborMapBuilder {
     addPair(std::move(key), std::move(arr));
   }
 
-  // RFC 8747 `cnf`: map with `jkt` bytes and/or `kid` string.
+  // RFC 8747 `cnf`: map of confirmation methods (see decoder).
   void addClaimImpl(int64_t claim_id, const CatConfirmation& cnf) {
     auto key = cbor_build_uint64_owned(claim_id);
-    size_t entries = 0;
-    if (cnf.jkt.has_value()) ++entries;
-    if (cnf.kid.has_value()) ++entries;
-    // If we have neither typed field but have raw bytes, they must
-    // encode a well-formed CBOR map (RFC 8747 §3.1 requires `cnf` to be
-    // a map on the wire). Parse them under the strict loader and embed
-    // the resulting item; refuse to emit a byte string as the `cnf`
-    // value, since no compliant recipient would accept it.
-    if (entries == 0 && cnf.raw.has_value()) {
-      auto raw_item = catapult::internal::loadStrict(
-          std::span<const uint8_t>(cnf.raw->data(), cnf.raw->size()));
-      if (!cbor_isa_map(raw_item.get())) {
-        throw InvalidClaimValueError(
-            "'cnf' raw bytes must encode a CBOR map (RFC 8747 §3.1)");
-      }
-      addPair(std::move(key), std::move(raw_item));
-      return;
+    const size_t entries = cnf.ckt.has_value() + cnf.jkt.has_value() +
+                           cnf.kid.has_value() + cnf.cose_key.has_value();
+    if (entries == 0) {
+      throw InvalidClaimValueError("'cnf' must carry a confirmation method");
     }
     auto m = cbor_new_definite_map_owned(entries);
-    if (cnf.jkt.has_value()) {
-      // RFC 8747 §3.1 assigns label 3 to `kid`; §3.2 uses `jkt` under label
-      // "jkt" in the confirmation JWK thumbprint form. We follow RFC 8747
-      // and emit `jkt` as an integer label (3) with the SHA-256 bytes.
-      auto lbl = cbor_build_uint64_owned(3);
-      auto val = cbor_build_bytestring_owned(cnf.jkt->data(), cnf.jkt->size());
-      addPairToMap(m.get(), std::move(lbl), std::move(val));
+    auto add_bytes = [&](int64_t label, const std::vector<uint8_t>& b) {
+      addPairToMap(m.get(), cbor_build_uint64_owned(label),
+                   cbor_build_bytestring_owned(b.data(), b.size()));
+    };
+    if (cnf.cose_key.has_value()) {
+      auto item = catapult::internal::loadStrict(*cnf.cose_key);
+      (void)CosePublicKey::fromItem(item.get());
+      addPairToMap(m.get(), cbor_build_uint64_owned(cnf_labels::COSE_KEY),
+                   std::move(item));
     }
-    if (cnf.kid.has_value()) {
-      auto lbl = CborItemPtr(cbor_build_string("kid"));
-      auto val = CborItemPtr(cbor_build_string(cnf.kid->c_str()));
-      addPairToMap(m.get(), std::move(lbl), std::move(val));
-    }
+    if (cnf.kid.has_value()) add_bytes(cnf_labels::KID, *cnf.kid);
+    if (cnf.ckt.has_value()) add_bytes(cnf_labels::CKT, *cnf.ckt);
+    if (cnf.jkt.has_value()) add_bytes(cnf_labels::JKT, *cnf.jkt);
     addPair(std::move(key), std::move(m));
   }
 
@@ -667,8 +859,8 @@ class CborMapBuilder {
     // with integer labels. Emitting them as a byte string would produce
     // a wire form no compliant recipient can consume; reject rather
     // than round-trip a malformed representation.
-    const bool has_typed =
-        d.window_seconds.has_value() || d.honor_jti.has_value();
+    const bool has_typed = d.window_seconds.has_value() ||
+                           d.honor_jti.has_value() || d.crit.has_value();
     if (!has_typed && d.raw.has_value()) {
       auto raw_item = catapult::internal::loadStrict(
           std::span<const uint8_t>(d.raw->data(), d.raw->size()));
@@ -682,7 +874,18 @@ class CborMapBuilder {
     size_t entries = 0;
     if (d.window_seconds.has_value()) ++entries;
     if (d.honor_jti.has_value()) ++entries;
+    if (d.crit.has_value()) ++entries;
     auto m = cbor_new_definite_map_owned(entries);
+    if (d.crit.has_value()) {
+      auto arr = cbor_new_definite_array_owned(d.crit->size());
+      for (int64_t k : *d.crit) {
+        auto item = buildClaimKey(k);
+        if (!cbor_array_push(arr.get(), item.get())) {
+          throw InvalidCborError("Failed to push catdpop crit");
+        }
+      }
+      addPairToMap(m.get(), buildClaimKey(-1), std::move(arr));
+    }
     if (d.window_seconds.has_value()) {
       auto lbl = cbor_build_uint64_owned(0);
       const int64_t v = *d.window_seconds;
@@ -695,7 +898,7 @@ class CborMapBuilder {
     }
     if (d.honor_jti.has_value()) {
       auto lbl = cbor_build_uint64_owned(1);
-      auto val = CborItemPtr(cbor_build_bool(*d.honor_jti));
+      auto val = cbor_build_uint64_owned(*d.honor_jti ? 1u : 0u);
       addPairToMap(m.get(), std::move(lbl), std::move(val));
     }
     addPair(std::move(key), std::move(m));
@@ -705,14 +908,15 @@ class CborMapBuilder {
   void addClaimImpl(int64_t claim_id, const CatIfData& v) {
     auto key = cbor_build_uint64_owned(claim_id);
     if (v.isString()) {
-      auto val = CborItemPtr(cbor_build_string(v.asString().c_str()));
+      auto val = checkedCborItem(
+          cbor_build_stringn(v.asString().data(), v.asString().size()));
       addPair(std::move(key), std::move(val));
       return;
     }
     const auto& arr_val = v.asArray();
     auto arr = cbor_new_definite_array_owned(arr_val.size());
     for (const auto& s : arr_val) {
-      auto item = CborItemPtr(cbor_build_string(s.c_str()));
+      auto item = checkedCborItem(cbor_build_stringn(s.data(), s.size()));
       if (!cbor_array_push(arr.get(), item.get())) {
         throw InvalidCborError("Failed to push catifdata entry");
       }
@@ -742,6 +946,7 @@ class CborMapBuilder {
   }
 
   void addPairToMap(cbor_item_t* map, CborItemPtr key, CborItemPtr value) {
+    if (!map || !key || !value) throw std::bad_alloc();
     struct cbor_pair pair = {key.get(), value.get()};
     if (!cbor_map_add(map, pair)) {
       throw InvalidCborError("Failed to add pair to CBOR map");
@@ -797,6 +1002,9 @@ class ClaimProcessor {
     // Process extended claims (MOQT)
     processExtendedClaims(builder, token.extended);
 
+    // Composite claims (draft-lemmons-cose-composite-claims)
+    processCompositeClaims(builder, token.composite);
+
     // Compile-time validation that all used claims are in the registry
     static_assert(StandardClaimRegistry::contains<IssuerClaim::value>(),
                   "IssuerClaim not in registry");
@@ -825,142 +1033,155 @@ class ClaimProcessor {
  private:
   static void processExtendedClaims(CborMapBuilder& builder,
                                     const ExtendedCatClaims& extended) {
-    // CAT-4-MOQT (draft-ietf-moq-c4m-01): the `moqt` claim value is a
-    // native CBOR array of scope arrays (not a nested bytestring), and the
-    // revalidation interval is a separate top-level claim `moqt-reval`
-    // (uint seconds). Emit both directly into the CWT claim set.
     if (extended.hasMoqtClaims()) {
-      const MoqtClaims& moqt = *extended.getMoqtClaimsReadOnly();
-      auto moqt_item = buildMoqtClaimItem(moqt);
-      auto moqt_key = cbor_build_uint64_owned(CLAIM_MOQT);
-      builder.addPairToMap(builder.root_.get(), std::move(moqt_key),
-                           std::move(moqt_item));
-
-      if (auto reval = moqt.getRevalidationInterval(); reval.has_value()) {
-        const int64_t secs = reval->count();
-        if (secs < 0) {
-          throw InvalidClaimValueError(
-              "'moqt-reval' revalidation interval must be non-negative");
-        }
-        auto reval_key = cbor_build_uint64_owned(CLAIM_MOQT_REVAL);
-        auto reval_val = cbor_build_uint64_owned(static_cast<uint64_t>(secs));
-        builder.addPairToMap(builder.root_.get(), std::move(reval_key),
-                             std::move(reval_val));
+      builder.addPairToMap(
+          builder.root_.get(), buildClaimKey(CLAIM_MOQT),
+          buildMoqtClaimItem(*extended.getMoqtClaimsReadOnly()));
+    }
+    if (extended.moqt_reval.has_value()) {
+      const int64_t ms = extended.moqt_reval->count();
+      if (ms < 0) {
+        throw InvalidClaimValueError("'moqt-reval' must be non-negative");
       }
+      CborItemPtr val =
+          (ms % 1000 == 0)
+              ? cbor_build_uint64_owned(static_cast<uint64_t>(ms / 1000))
+              : catapult::internal::buildPreferredFloat(
+                    static_cast<double>(ms) / 1000.0);
+      builder.addPairToMap(builder.root_.get(), buildClaimKey(CLAIM_MOQT_REVAL),
+                           std::move(val));
+    }
+  }
+
+  static CborItemPtr buildClaimSetItem(const TokenType& token) {
+    CborMapBuilder nested(kMaxClaimsPerSet);
+    processAllClaims(nested, token);
+    return nested.release();
+  }
+
+  template <CompositeOperator Op>
+  static CborItemPtr buildCompositeArray(const TypedCompositeClaim<Op>& c) {
+    if (c.claims.empty() ||
+        c.claims.size() > composite_constants::MAX_CLAIM_SETS_PER_COMPOSITE) {
+      throw InvalidClaimValueError("composite claim set count out of range");
+    }
+    auto arr = cbor_new_definite_array_owned(c.claims.size());
+    for (const auto& cs : c.claims) {
+      CborItemPtr item;
+      if (cs.token) {
+        item = buildClaimSetItem(*cs.token);
+      } else {
+        // A bare nested composite is a claim set holding only that claim.
+        CborMapBuilder wrapper(1);
+        if (cs.orComposite) {
+          wrapper.addPairToMap(wrapper.root_.get(), buildClaimKey(CLAIM_OR),
+                               buildCompositeArray(*cs.orComposite));
+        } else if (cs.andComposite) {
+          wrapper.addPairToMap(wrapper.root_.get(), buildClaimKey(CLAIM_AND),
+                               buildCompositeArray(*cs.andComposite));
+        } else if (cs.norComposite) {
+          wrapper.addPairToMap(wrapper.root_.get(), buildClaimKey(CLAIM_NOR),
+                               buildCompositeArray(*cs.norComposite));
+        } else {
+          throw InvalidClaimValueError("empty composite claim set");
+        }
+        item = wrapper.release();
+      }
+      if (!cbor_array_push(arr.get(), item.get())) {
+        throw InvalidCborError("Failed to push composite claim set");
+      }
+    }
+    return arr;
+  }
+
+  static void processCompositeClaims(CborMapBuilder& builder,
+                                     const CompositeClaims& composite) {
+    if (composite.orClaim && *composite.orClaim) {
+      builder.addPairToMap(builder.root_.get(), buildClaimKey(CLAIM_OR),
+                           buildCompositeArray(**composite.orClaim));
+    }
+    if (composite.norClaim && *composite.norClaim) {
+      builder.addPairToMap(builder.root_.get(), buildClaimKey(CLAIM_NOR),
+                           buildCompositeArray(**composite.norClaim));
+    }
+    if (composite.andClaim && *composite.andClaim) {
+      builder.addPairToMap(builder.root_.get(), buildClaimKey(CLAIM_AND),
+                           buildCompositeArray(**composite.andClaim));
     }
   }
 
   static CborItemPtr serializeBinaryMatch(const MoqtBinaryMatch& match) {
-    if (match.is_empty()) {
-      return nullptr;
-    }
-    // Refuse to emit an unsupported extension: our decoder rejects
-    // `CONTAINS`, so allowing an encoder to produce it would create a
-    // token this library itself cannot round-trip.
-    if (match.match_type == BinaryMatchType::CONTAINS) {
-      throw InvalidClaimValueError(
-          "MOQT match type 3 (contains) is not a CAT-4-MOQT bin-match "
-          "and must not be encoded");
-    }
-    if (match.match_type == BinaryMatchType::EXACT) {
-      return cbor_build_bytestring_owned(match.pattern.data(),
-                                         match.pattern.size());
+    const auto& p = match.pattern();
+    if (match.type() == BinaryMatchType::EXACT) {
+      return cbor_build_bytestring_owned(p.data(), p.size());
     }
     auto arr = cbor_new_definite_array_owned(2);
-    auto type_val =
-        cbor_build_uint8_owned(static_cast<uint8_t>(match.match_type));
-    if (!cbor_array_push(arr.get(), type_val.get())) {
-      throw InvalidCborError("Failed to push match type");
+    auto type_val = cbor_build_uint8_owned(static_cast<uint8_t>(match.type()));
+    auto bstr = cbor_build_bytestring_owned(p.data(), p.size());
+    if (!cbor_array_push(arr.get(), type_val.get()) ||
+        !cbor_array_push(arr.get(), bstr.get())) {
+      throw InvalidCborError("Failed to build MOQT match");
     }
-
-    auto bstr =
-        cbor_build_bytestring_owned(match.pattern.data(), match.pattern.size());
-    if (!cbor_array_push(arr.get(), bstr.get())) {
-      throw InvalidCborError("Failed to push match pattern");
-    }
-
     return arr;
   }
 
-  // Build the CBOR item for the `moqt` claim as a native array of scope
-  // tuples, per CAT-4-MOQT `draft-ietf-moq-c4m-01`. The revalidation
-  // interval is NOT included here — it is emitted as the separate
-  // `moqt-reval` claim by processExtendedClaims().
+  // moqt-value = { 0 => [ + moqt-scope ] }
   static CborItemPtr buildMoqtClaimItem(const MoqtClaims& moqt_claims) {
     const auto& scopes = moqt_claims.getScopes();
-    auto moqt_array = cbor_new_definite_array_owned(scopes.size());
-
+    if (scopes.empty()) {
+      throw InvalidClaimValueError("'moqt' claim requires at least one scope");
+    }
+    auto scope_list = cbor_new_definite_array_owned(scopes.size());
     for (const auto& scope : scopes) {
-      size_t scope_len = 1;
-      bool has_ns = !scope.namespace_match.is_empty();
-      bool has_track = !scope.track_match.is_empty();
-      if (has_ns || has_track) scope_len = 2;
-      if (has_track) scope_len = 3;
+      const size_t len = scope.trackMatch()       ? 3
+                         : scope.namespaceMatch() ? 2
+                                                  : 1;
+      auto scope_array = cbor_new_definite_array_owned(len);
 
-      auto scope_array = cbor_new_definite_array_owned(scope_len);
-
-      auto actions_array = cbor_new_definite_array_owned(scope.actions.size());
-      for (int action : scope.actions) {
-        auto action_item = cbor_build_uint8_owned(static_cast<uint8_t>(action));
-        if (!cbor_array_push(actions_array.get(), action_item.get())) {
+      auto actions = cbor_new_definite_array_owned(scope.actions().size());
+      for (uint64_t a : scope.actions()) {
+        auto item = cbor_build_uint64_owned(a);
+        if (!cbor_array_push(actions.get(), item.get())) {
           throw InvalidCborError("Failed to push MOQT action");
         }
       }
-      if (!cbor_array_push(scope_array.get(), actions_array.get())) {
-        throw InvalidCborError("Failed to push MOQT action list");
-      }
+      bool ok = cbor_array_push(scope_array.get(), actions.get());
 
-      if (scope_len >= 2) {
-        const auto& ns_conditions = scope.namespace_match.conditions();
-        auto ns_matches = cbor_new_definite_array_owned(ns_conditions.size());
-        for (const auto& cond : ns_conditions) {
-          auto ns_item = serializeBinaryMatch(cond);
-          if (!ns_item) {
-            ns_item = CborItemPtr(cbor_new_null());
-          }
-          if (!cbor_array_push(ns_matches.get(), ns_item.get())) {
-            throw InvalidCborError("Failed to push MOQT namespace match");
-          }
+      if (const auto& ns = scope.namespaceMatch()) {
+        auto fields = cbor_new_definite_array_owned(
+            ns->fields().size() + (ns->exactLength() ? 1 : 0));
+        for (const auto& f : ns->fields()) {
+          auto item = serializeBinaryMatch(f);
+          ok = ok && cbor_array_push(fields.get(), item.get());
         }
-        if (!cbor_array_push(scope_array.get(), ns_matches.get())) {
-          throw InvalidCborError("Failed to push MOQT namespace match list");
+        if (ns->exactLength()) {
+          auto nil = cbor_new_null_owned();
+          ok = ok && cbor_array_push(fields.get(), nil.get());
         }
+        ok = ok && cbor_array_push(scope_array.get(), fields.get());
       }
-
-      if (scope_len >= 3) {
-        const auto& tr_conditions = scope.track_match.conditions();
-        if (tr_conditions.size() == 1) {
-          auto track_item = serializeBinaryMatch(tr_conditions[0]);
-          if (!track_item) {
-            track_item = CborItemPtr(cbor_new_null());
-          }
-          if (!cbor_array_push(scope_array.get(), track_item.get())) {
-            throw InvalidCborError("Failed to push MOQT track match");
-          }
-        } else {
-          auto tr_matches = cbor_new_definite_array_owned(tr_conditions.size());
-          for (const auto& cond : tr_conditions) {
-            auto tr_item = serializeBinaryMatch(cond);
-            if (!tr_item) {
-              tr_item = CborItemPtr(cbor_new_null());
-            }
-            if (!cbor_array_push(tr_matches.get(), tr_item.get())) {
-              throw InvalidCborError("Failed to push MOQT track match");
-            }
-          }
-          if (!cbor_array_push(scope_array.get(), tr_matches.get())) {
-            throw InvalidCborError("Failed to push MOQT track match list");
-          }
-        }
+      if (const auto& tr = scope.trackMatch()) {
+        auto item = serializeBinaryMatch(*tr);
+        ok = ok && cbor_array_push(scope_array.get(), item.get());
       }
-
-      if (!cbor_array_push(moqt_array.get(), scope_array.get())) {
-        throw InvalidCborError("Failed to push MOQT scope");
+      ok = ok && cbor_array_push(scope_list.get(), scope_array.get());
+      if (!ok) {
+        throw InvalidCborError("Failed to build MOQT scope");
       }
     }
-
-    return moqt_array;
+    auto map = cbor_new_definite_map_owned(1);
+    struct cbor_pair pair = {cbor_build_uint64_owned(MOQT_SCOPES_KEY).release(),
+                             scope_list.get()};
+    const bool added = cbor_map_add(map.get(), pair);
+    cbor_decref(&pair.key);
+    if (!added) {
+      throw InvalidCborError("Failed to build 'moqt' map");
+    }
+    return map;
   }
+
+ public:
+  static constexpr size_t kMaxClaimsPerSet = 40;
 };
 
 Cwt::Cwt(int64_t alg, const CatToken& token) : header(alg), payload(token) {}
@@ -981,8 +1202,8 @@ Cwt& Cwt::addSignature(const CryptographicAlgorithm& algorithm,
     std::vector<uint8_t> sigHeader = signatureHeader;
     if (sigHeader.empty()) {
       // Create minimal signature header with just algorithm
-      auto headerMap = CborItemPtr(cbor_new_definite_map(1));
-      auto alg_key = CborItemPtr(cbor_build_uint8(1));
+      auto headerMap = checkedCborItem(cbor_new_definite_map(1));
+      auto alg_key = checkedCborItem(cbor_build_uint8(1));
       auto alg_val = buildAlgCborValue(algorithm.algorithmId());
 
       struct cbor_pair alg_pair = {alg_key.get(), alg_val.get()};
@@ -1023,7 +1244,7 @@ Cwt& Cwt::addSignature(const CryptographicAlgorithm& algorithm,
 
 std::vector<uint8_t> Cwt::encodePayload() const {
   try {
-    CborMapBuilder builder(20);  // Reserve space for up to 20 claims
+    CborMapBuilder builder(ClaimProcessor<CatToken>::kMaxClaimsPerSet);
 
     // Process all claims using compile-time dispatch
     ClaimProcessor<CatToken>::processAllClaims(builder, payload);
@@ -1075,6 +1296,10 @@ std::vector<uint8_t> Cwt::encodePayload() const {
   }
 }
 
+namespace {
+CatToken decodeClaimSet(cbor_item_t* item, size_t depth);
+}  // namespace
+
 CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
   // Strict load enforces empty/oversize rejection, definite-length forms,
   // no duplicate keys, no unrecognized tags, no trailing bytes, and the
@@ -1097,8 +1322,47 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
   catapult::internal::StrictCborOptions opts;
   opts.allowed_tags = {kRfc9164IPv4Tag, kRfc9164IPv6Tag};
   auto item = catapult::internal::loadStrict(cborData, opts);
+  return decodeClaimSet(item.get(), 0);
+}
 
-  if (!cbor_isa_map(item.get())) {
+namespace {
+
+// draft-lemmons-cose-composite-claims: `or` / `nor` / `and` carry an array
+// of claim sets. Each element is decoded with the same strict rules as the
+// top-level set, one level deeper.
+template <CompositeOperator Op>
+std::unique_ptr<TypedCompositeClaim<Op>> decodeComposite(cbor_item_t* value,
+                                                         size_t depth) {
+  if (!cbor_isa_array(value)) {
+    throw InvalidClaimValueError("composite claim value must be an array");
+  }
+  const size_t n = cbor_array_size(value);
+  if (n == 0 || n > composite_constants::MAX_CLAIM_SETS_PER_COMPOSITE) {
+    throw InvalidClaimValueError("composite claim set count out of range");
+  }
+  if (depth + 1 > composite_constants::MAX_NESTING_DEPTH) {
+    throw InvalidClaimValueError("composite claim nesting too deep");
+  }
+  auto composite = std::make_unique<TypedCompositeClaim<Op>>();
+  composite->claims.reserve(n);
+  cbor_item_t** el = cbor_array_handle(value);
+  for (size_t i = 0; i < n; ++i) {
+    if (!cbor_isa_map(el[i])) {
+      throw InvalidClaimValueError("composite claim sets must be maps");
+    }
+    composite->claims.emplace_back(
+        std::make_unique<CatToken>(decodeClaimSet(el[i], depth + 1)));
+  }
+  return composite;
+}
+
+[[noreturn]] void rejectNested(const char* claim) {
+  throw InvalidClaimValueError(std::string("'") + claim +
+                               "' is not permitted inside a composite claim");
+}
+
+CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
+  if (!cbor_isa_map(item)) {
     throw InvalidTokenFormatError();
   }
 
@@ -1113,8 +1377,8 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
 
   // Parse into CatToken
   CatToken token;
-  struct cbor_pair* pairs = cbor_map_handle(item.get());
-  size_t map_size = cbor_map_size(item.get());
+  struct cbor_pair* pairs = cbor_map_handle(item);
+  size_t map_size = cbor_map_size(item);
 
   // Bounds check
   if (!pairs || map_size == 0) {
@@ -1132,16 +1396,28 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
   // value we see and apply it after the loop — `moqt-reval` is meaningful
   // only in the presence of a `moqt` scope set, but we accept either
   // ordering during decode.
-  std::optional<int64_t> pending_moqt_reval_seconds;
   for (size_t i = 0; i < map_size; i++) {
     cbor_item_t* key_item = pairs[i].key;
     cbor_item_t* value_item = pairs[i].value;
 
-    if (!cbor_isa_uint(key_item)) {
+    // RFC 8392 claim keys are integers; negative keys are legal (the
+    // draft's MOQT claims sit in the Private Use range below -65536).
+    int64_t claim_id = 0;
+    if (cbor_isa_uint(key_item) || cbor_isa_negint(key_item)) {
+      const uint64_t raw = cbor_get_int(key_item);
+      if (raw > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        throw InvalidTokenFormatError();
+      }
+      claim_id = cbor_isa_uint(key_item) ? static_cast<int64_t>(raw)
+                                         : -1 - static_cast<int64_t>(raw);
+    } else {
       throw InvalidTokenFormatError();
     }
-
-    uint64_t claim_id = cbor_get_int(key_item);
+    // 0 is not a valid claim key (draft-ietf-moq-c4m Appendix A uses it as a
+    // deliberately unparseable stand-in for unassigned composite labels).
+    if (claim_id == 0) {
+      throw InvalidTokenFormatError();
+    }
 
     switch (claim_id) {
       case CLAIM_ISS:
@@ -1224,6 +1500,7 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
         break;
 
       case CLAIM_CATREPLAY:
+        if (depth > 0) rejectNested("catreplay");
         if (!cbor_isa_uint(value_item)) {
           throw InvalidClaimValueError(
               "'catreplay' must be an unsigned integer mode");
@@ -1320,7 +1597,7 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
         break;
 
       case CLAIM_CATU:
-        // CTA-5007-B `catu`: map from component label (int) to [type, value].
+        // CTA-5007-B `catu`: map from component label (int) to match map.
         if (!cbor_isa_map(value_item)) {
           throw InvalidClaimValueError("'catu' must be a CBOR map");
         }
@@ -1328,7 +1605,11 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
           CatUriMatchMap catu;
           struct cbor_pair* u_pairs = cbor_map_handle(value_item);
           size_t u_size = cbor_map_size(value_item);
-          if (!u_pairs && u_size > 0) {
+          // An empty match map is malformed, not "any URI".
+          if (u_size == 0) {
+            throw InvalidClaimValueError("'catu' must not be empty");
+          }
+          if (!u_pairs) {
             throw InvalidCborError("Invalid 'catu' map handle");
           }
           for (size_t k = 0; k < u_size; ++k) {
@@ -1355,28 +1636,42 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
               throw InvalidClaimValueError(
                   "'catu' component label must be an integer");
             }
-            if (!cbor_isa_array(entry) || cbor_array_size(entry) != 2) {
+            // CTA-5007-B: match-map = { match-type => match-value }. One
+            // entry per component — a second entry would be a constraint
+            // this model cannot hold, so it is rejected rather than dropped.
+            if (!cbor_isa_map(entry) || cbor_map_size(entry) != 1) {
               throw InvalidClaimValueError(
-                  "'catu' entry must be a 2-tuple [type, value]");
+                  "'catu' component must be a single-entry match map");
             }
-            cbor_item_t** tup = cbor_array_handle(entry);
-            if (!cbor_isa_uint(tup[0])) {
+            cbor_pair* mp = cbor_map_handle(entry);
+            if (!cbor_isa_uint(mp[0].key)) {
               throw InvalidClaimValueError(
-                  "'catu' entry type must be an unsigned integer");
+                  "'catu' match type must be an unsigned integer");
             }
-            uint64_t type_u = cbor_get_int(tup[0]);
+            const uint64_t type_u = cbor_get_int(mp[0].key);
             if (type_u > 6) {
               throw InvalidClaimValueError("'catu' unknown match type");
             }
-            if (!cbor_isa_bytestring(tup[1])) {
-              throw InvalidClaimValueError(
-                  "'catu' entry value must be a byte string");
-            }
             UriComponentMatch match;
             match.type = static_cast<UriMatchType>(type_u);
-            size_t vlen = cbor_bytestring_length(tup[1]);
-            const unsigned char* vdata = cbor_bytestring_handle(tup[1]);
-            match.value.assign(vdata, vdata + vlen);
+            const bool hashed = match.type == UriMatchType::SHA256 ||
+                                match.type == UriMatchType::SHA512_256;
+            if (hashed) {
+              if (!cbor_isa_bytestring(mp[0].value)) {
+                throw InvalidClaimValueError(
+                    "'catu' hash match value must be a byte string");
+              }
+              match.value = catapult::internal::extractBytestring(
+                  mp[0].value, "'catu' value",
+                  catapult::internal::kMaxClaimStringBytes);
+            } else {
+              if (!cbor_isa_string(mp[0].value)) {
+                throw InvalidClaimValueError(
+                    "'catu' match value must be a text string");
+              }
+              const std::string v = extract_string(mp[0].value);
+              match.value.assign(v.begin(), v.end());
+            }
             catu.components.emplace(label, std::move(match));
           }
           token.cat.catu = std::move(catu);
@@ -1390,6 +1685,10 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
         {
           size_t n = cbor_array_size(value_item);
           constexpr size_t MAX_METHODS = 32;
+          // An empty restriction list is malformed, not "no restriction".
+          if (n == 0) {
+            throw InvalidClaimValueError("'catm' must not be empty");
+          }
           if (n > MAX_METHODS) {
             throw InvalidClaimValueError("Too many 'catm' entries");
           }
@@ -1414,6 +1713,10 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
         {
           size_t n = cbor_array_size(value_item);
           constexpr size_t MAX_ALPN = 32;
+          // An empty restriction list is malformed, not "no restriction".
+          if (n == 0) {
+            throw InvalidClaimValueError("'catalpn' must not be empty");
+          }
           if (n > MAX_ALPN) {
             throw InvalidClaimValueError("Too many 'catalpn' entries");
           }
@@ -1440,6 +1743,10 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
         {
           size_t n = cbor_array_size(value_item);
           constexpr size_t MAX_HDRS = 32;
+          // An empty restriction list is malformed, not "no restriction".
+          if (n == 0) {
+            throw InvalidClaimValueError("'cath' must not be empty");
+          }
           if (n > MAX_HDRS) {
             throw InvalidClaimValueError("Too many 'cath' entries");
           }
@@ -1491,6 +1798,10 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
         {
           size_t n = cbor_array_size(value_item);
           constexpr size_t MAX_NIPS = 32;
+          // An empty restriction list is malformed, not "no restriction".
+          if (n == 0) {
+            throw InvalidClaimValueError("'catnip' must not be empty");
+          }
           if (n > MAX_NIPS) {
             throw InvalidClaimValueError("Too many 'catnip' entries");
           }
@@ -1498,45 +1809,7 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
           std::vector<CatNipEntry> nips;
           nips.reserve(n);
           for (size_t j = 0; j < n; ++j) {
-            if (!cbor_isa_tag(arr[j])) {
-              throw InvalidClaimValueError(
-                  "'catnip' entry must be a tagged byte string");
-            }
-            CatNipEntry e;
-            e.tag = cbor_tag_value(arr[j]);
-            // Only the RFC 9164 address tags carry a defined CATNIP
-            // semantics today. Reject any other tag rather than
-            // round-trip an entry whose meaning we cannot enforce
-            // against a claim policy.
-            if (e.tag != kRfc9164IPv4Tag && e.tag != kRfc9164IPv6Tag) {
-              throw InvalidClaimValueError(
-                  "'catnip' entry uses an unrecognised tag "
-                  "(only RFC 9164 tags 52/54 are supported)");
-            }
-            cbor_item_t* tagged = cbor_tag_item(arr[j]);
-            if (!tagged || !cbor_isa_bytestring(tagged)) {
-              cbor_decref(&tagged);
-              throw InvalidClaimValueError(
-                  "'catnip' tagged item must be a byte string");
-            }
-            size_t elen = cbor_bytestring_length(tagged);
-            // RFC 9164 §3: a bare IP address is exactly 4 bytes (IPv4)
-            // or 16 bytes (IPv6). Enforce the length matches the tag so
-            // a producer cannot smuggle mismatched material past a
-            // downstream address matcher.
-            const size_t expected = (e.tag == kRfc9164IPv4Tag)
-                                        ? kRfc9164IPv4Bytes
-                                        : kRfc9164IPv6Bytes;
-            if (elen != expected) {
-              cbor_decref(&tagged);
-              throw InvalidClaimValueError(
-                  "'catnip' address length does not match its tag "
-                  "(RFC 9164 §3)");
-            }
-            const unsigned char* edata = cbor_bytestring_handle(tagged);
-            e.value.assign(edata, edata + elen);
-            cbor_decref(&tagged);
-            nips.push_back(std::move(e));
+            nips.push_back(decodeCatNipEntry(arr[j]));
           }
           token.cat.catnip = std::move(nips);
         }
@@ -1555,6 +1828,10 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
         {
           size_t n = cbor_array_size(value_item);
           constexpr size_t MAX_ISO = 250;
+          // An empty restriction list is malformed, not "no restriction".
+          if (n == 0) {
+            throw InvalidClaimValueError("'catgeoiso3166' must not be empty");
+          }
           if (n > MAX_ISO) {
             throw InvalidClaimValueError("Too many 'catgeoiso3166' entries");
           }
@@ -1598,33 +1875,49 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
         break;
 
       case CLAIM_CATGEOCOORD:
-        // CTA-5007-B §4.6.x: CBOR array `[latitude, longitude, radius?]`.
+        // CTA-5007-B: array of zones, each `[latitude, longitude, ?radius]`
+        // with numeric (int or float) components.
         if (!cbor_isa_array(value_item)) {
           throw InvalidClaimValueError("'catgeocoord' must be an array");
         }
         {
-          size_t n = cbor_array_size(value_item);
-          if (n < 2 || n > 3) {
+          const size_t zones = cbor_array_size(value_item);
+          constexpr size_t kMaxGeoZones = 64;
+          if (zones == 0 || zones > kMaxGeoZones) {
             throw InvalidClaimValueError(
-                "'catgeocoord' must have 2 or 3 elements");
+                "'catgeocoord' zone count out of range");
           }
-          cbor_item_t** arr = cbor_array_handle(value_item);
-          auto read_float = [](cbor_item_t* it) -> double {
-            if (!cbor_isa_float_ctrl(it) || cbor_float_ctrl_is_ctrl(it)) {
-              throw InvalidClaimValueError(
-                  "'catgeocoord' element must be a float");
+          auto read_number = [](cbor_item_t* it) -> double {
+            if (cbor_isa_uint(it)) return static_cast<double>(cbor_get_int(it));
+            if (cbor_isa_negint(it)) {
+              return -1.0 - static_cast<double>(cbor_get_int(it));
             }
-            return cbor_float_get_float(it);
+            if (cbor_isa_float_ctrl(it) && !cbor_float_ctrl_is_ctrl(it)) {
+              return cbor_float_get_float(it);
+            }
+            throw InvalidClaimValueError(
+                "'catgeocoord' values must be numbers");
           };
-          double lat = read_float(arr[0]);
-          double lon = read_float(arr[1]);
-          std::optional<double> radius;
-          if (n == 3) radius = read_float(arr[2]);
-          auto coord = GeoCoordinate::createSafe(lat, lon, radius);
-          if (!coord.has_value()) {
-            throw InvalidClaimValueError("'catgeocoord' out of range");
+          std::vector<GeoCoordinate> list;
+          list.reserve(zones);
+          cbor_item_t** zs = cbor_array_handle(value_item);
+          for (size_t z = 0; z < zones; ++z) {
+            if (!cbor_isa_array(zs[z]) || cbor_array_size(zs[z]) < 2 ||
+                cbor_array_size(zs[z]) > 3) {
+              throw InvalidClaimValueError(
+                  "'catgeocoord' zone must be [lat, lon, ?radius]");
+            }
+            cbor_item_t** arr = cbor_array_handle(zs[z]);
+            std::optional<double> radius;
+            if (cbor_array_size(zs[z]) == 3) radius = read_number(arr[2]);
+            auto coord = GeoCoordinate::createSafe(read_number(arr[0]),
+                                                   read_number(arr[1]), radius);
+            if (!coord.has_value()) {
+              throw InvalidClaimValueError("'catgeocoord' out of range");
+            }
+            list.push_back(*coord);
           }
-          token.cat.catgeocoord = *coord;
+          token.cat.catgeocoord = std::move(list);
         }
         break;
 
@@ -1756,120 +2049,134 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
         break;
 
       case CLAIM_CNF:
-        // RFC 8747 §3.1: `cnf` is a CBOR map. Legacy producers that emitted
-        // a bare text string (JWK thumbprint) are rejected here — the
-        // typed model no longer conflates the two, and silently accepting
-        // the string form would let a malformed issuer bypass jkt binding.
+        // RFC 8747 `cnf`: a map of confirmation methods. The draft binds
+        // DPoP keys with `ckt` (5, RFC 9679) or CAT's `jkt` (323); `kid` (3)
+        // and an inline COSE_Key (1) are also decoded. Any other method
+        // binds the token to a key we cannot verify, so it is rejected.
+        if (depth > 0) rejectNested("cnf");
         if (!cbor_isa_map(value_item)) {
           throw InvalidClaimValueError("'cnf' must be a CBOR map");
         }
         {
           CatConfirmation cnf;
           struct cbor_pair* cnf_pairs = cbor_map_handle(value_item);
-          size_t cnf_size = cbor_map_size(value_item);
+          const size_t cnf_size = cbor_map_size(value_item);
+          if (cnf_size == 0) {
+            throw InvalidClaimValueError("'cnf' must not be empty");
+          }
+          auto thumbprint = [](cbor_item_t* v, const char* name) {
+            if (!cbor_isa_bytestring(v) || cbor_bytestring_length(v) != 32) {
+              throw InvalidClaimValueError(std::string("'cnf' ") + name +
+                                           " must be a 32-byte SHA-256 value");
+            }
+            const unsigned char* d = cbor_bytestring_handle(v);
+            return std::vector<uint8_t>(d, d + 32);
+          };
           for (size_t k = 0; k < cnf_size; ++k) {
             cbor_item_t* lbl = cnf_pairs[k].key;
             cbor_item_t* val = cnf_pairs[k].value;
-            // Integer label 3 is `jkt` (RFC 8747 §3.2).
-            if (cbor_isa_uint(lbl) && cbor_get_int(lbl) == 3) {
-              if (!cbor_isa_bytestring(val)) {
-                throw InvalidClaimValueError("'cnf' jkt must be a byte string");
-              }
-              size_t l = cbor_bytestring_length(val);
-              // RFC 7638 JWK thumbprint using SHA-256 is exactly 32 bytes.
-              // A shorter or longer value cannot be a well-formed thumbprint
-              // and cannot be used to bind a proof of possession — reject
-              // rather than accept a bogus binding.
-              if (l != 32) {
-                throw InvalidClaimValueError(
-                    "'cnf' jkt must be a 32-byte SHA-256 thumbprint");
-              }
-              const unsigned char* d = cbor_bytestring_handle(val);
-              cnf.jkt = std::vector<uint8_t>(d, d + l);
-            } else if (cbor_isa_string(lbl)) {
-              std::string key = extract_string(lbl);
-              if (key == "kid") {
-                // Fail closed: an issuer that emits a `kid` label with a
-                // non-string value has produced a malformed `cnf` — silently
-                // dropping it would let the token be treated as unbound.
-                if (!cbor_isa_string(val)) {
-                  throw InvalidClaimValueError(
-                      "'cnf' kid must be a text string");
-                }
-                cnf.kid = extract_string(val);
-              }
-              // Unknown text labels: ignore — the typed model preserves
-              // strict handling for jkt/kid; other forms round-trip via
-              // future [[cnf-jwk-decoding]].
+            if (!cbor_isa_uint(lbl)) {
+              throw InvalidClaimValueError(
+                  "'cnf' carries an unsupported confirmation method");
             }
-          }
-          // RFC 8747 §3.1 requires `cnf` to carry a proof-of-possession
-          // key reference. An empty recognised subset (neither `jkt`
-          // nor `kid`) would silently be treated as "unbound", which is
-          // exactly the failure mode `cnf` exists to prevent. Fail
-          // closed rather than admit a token whose PoP binding cannot
-          // be checked.
-          if (!cnf.jkt.has_value() && !cnf.kid.has_value()) {
-            throw InvalidClaimValueError(
-                "'cnf' must carry at least one of jkt (label 3) or kid "
-                "(RFC 8747 §3.1)");
+            switch (cbor_get_int(lbl)) {
+              case cnf_labels::CKT:
+                cnf.ckt = thumbprint(val, "ckt");
+                break;
+              case cnf_labels::JKT:
+                cnf.jkt = thumbprint(val, "jkt");
+                break;
+              case cnf_labels::KID:
+                if (!cbor_isa_bytestring(val)) {
+                  throw InvalidClaimValueError(
+                      "'cnf' kid must be a byte string");
+                }
+                cnf.kid = catapult::internal::extractBytestring(
+                    val, "'cnf' kid", 256);
+                break;
+              case cnf_labels::COSE_KEY: {
+                // Validate now so a malformed key fails the token, then keep
+                // the canonical encoding for binding comparisons.
+                const auto key = CosePublicKey::fromItem(val);
+                cnf.cose_key = key.encode();
+                break;
+              }
+              default:
+                throw InvalidClaimValueError(
+                    "'cnf' carries an unsupported confirmation method");
+            }
           }
           token.dpop.cnf = std::move(cnf);
         }
         break;
 
       case CLAIM_CATDPOP:
-        // draft-ietf-moq-c4m-01 `catdpop`: CBOR map with integer labels.
-        //   0 -> window-seconds (uint, MUST be present when catdpop is)
-        //   1 -> honor_jti (bool)
-        // Every recognised label carries authorization semantics, so a
-        // malformed subfield must fail the decode rather than be silently
-        // dropped: treating a bogus window-seconds as absent would fall
-        // back to the caller's default acceptance window, which is
-        // precisely the setting the issuer meant to override.
+        if (depth > 0) rejectNested("catdpop");
+        // CTA-5007-B §4.8.2 `catdpop`: map with integer keys
+        //   -1 -> crit: keys the recipient MUST understand
+        //    0 -> window (seconds, > 0); the relay default applies if absent
+        //    1 -> jti: 0 = no replay detection, 1 = detect replays
+        // Unknown keys are ignored unless listed in `crit`; a critical key we
+        // do not implement rejects the token. A malformed known key is an
+        // error, never treated as absent.
         if (!cbor_isa_map(value_item)) {
           throw InvalidClaimValueError("'catdpop' must be a CBOR map");
         }
         {
+          constexpr int64_t kCrit = -1;
+          constexpr int64_t kWindow = 0;
+          constexpr int64_t kJti = 1;
           CatDpopSettings settings;
           struct cbor_pair* dp_pairs = cbor_map_handle(value_item);
-          size_t dp_size = cbor_map_size(value_item);
+          const size_t dp_size = cbor_map_size(value_item);
           for (size_t k = 0; k < dp_size; ++k) {
-            cbor_item_t* lbl = dp_pairs[k].key;
+            int64_t label = 0;
+            if (!decodeAlgCborValue(dp_pairs[k].key, label)) {
+              throw InvalidClaimValueError("'catdpop' keys must be integers");
+            }
             cbor_item_t* val = dp_pairs[k].value;
-            if (!cbor_isa_uint(lbl)) {
-              throw InvalidClaimValueError(
-                  "'catdpop' label must be an unsigned integer");
-            }
-            uint64_t label = cbor_get_int(lbl);
-            switch (label) {
-              case 0:  // window-seconds
-                if (!cbor_isa_uint(val)) {
-                  throw InvalidClaimValueError(
-                      "'catdpop' window-seconds must be an unsigned integer");
-                }
-                {
-                  uint64_t w = cbor_get_int(val);
-                  if (w > static_cast<uint64_t>(
-                              std::numeric_limits<int64_t>::max())) {
-                    throw InvalidClaimValueError(
-                        "'catdpop' window-seconds exceeds int64");
-                  }
-                  settings.window_seconds = static_cast<int64_t>(w);
-                }
-                break;
-              case 1:  // honor_jti
-                if (!cbor_isa_float_ctrl(val) || !cbor_is_bool(val)) {
-                  throw InvalidClaimValueError(
-                      "'catdpop' honor_jti must be a boolean");
-                }
+            if (label == kWindow) {
+              if (!cbor_isa_uint(val) || cbor_get_int(val) == 0 ||
+                  cbor_get_int(val) >
+                      static_cast<uint64_t>(
+                          std::numeric_limits<int64_t>::max())) {
+                throw InvalidClaimValueError(
+                    "'catdpop' window must be a positive integer");
+              }
+              settings.window_seconds = static_cast<int64_t>(cbor_get_int(val));
+            } else if (label == kJti) {
+              if (cbor_isa_uint(val) && cbor_get_int(val) <= 1) {
+                settings.honor_jti = cbor_get_int(val) == 1;
+              } else if (cbor_isa_float_ctrl(val) && cbor_is_bool(val)) {
                 settings.honor_jti = cbor_get_bool(val);
-                break;
-              default:
-                // Ignore unknown labels — they carry no authorization
-                // value in the current draft; retain forward-compat room.
-                break;
+              } else {
+                throw InvalidClaimValueError("'catdpop' jti must be 0 or 1");
+              }
+            } else if (label == kCrit) {
+              if (!cbor_isa_array(val) || cbor_array_size(val) == 0) {
+                throw InvalidClaimValueError(
+                    "'catdpop' crit must be a non-empty array");
+              }
+              std::vector<int64_t> crit;
+              cbor_item_t** c = cbor_array_handle(val);
+              for (size_t ci = 0; ci < cbor_array_size(val); ++ci) {
+                int64_t ck = 0;
+                if (!decodeAlgCborValue(c[ci], ck) || ck == kCrit ||
+                    ck == kWindow || ck == kJti) {
+                  throw InvalidClaimValueError(
+                      "'catdpop' crit must list extension keys only");
+                }
+                crit.push_back(ck);
+              }
+              settings.crit = std::move(crit);
             }
+            // Any other key: ignored unless critical (checked below).
+          }
+          if (settings.crit && !settings.crit->empty()) {
+            // No catdpop extensions are implemented, so every critical key
+            // is one we do not understand.
+            throw InvalidClaimValueError(
+                "'catdpop' marks an unsupported setting as critical");
           }
           token.dpop.catdpop = std::move(settings);
         }
@@ -1903,31 +2210,30 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
         break;
 
       case CLAIM_MOQT:
-        // CAT-4-MOQT (draft-ietf-moq-c4m-01): the `moqt` claim value is
-        // a native CBOR array. Historically we wrapped this in a bytestring
-        // and appended the reval interval as a concatenated CBOR value —
-        // that was not a valid CWT and is no longer accepted.
-        decodeMoqtClaim(value_item, token);
+        decodeMoqtClaim(value_item, token, depth == 0);
         break;
 
       case CLAIM_MOQT_REVAL:
-        // CAT-4-MOQT (draft-ietf-moq-c4m-01): `moqt-reval` is a top-level
-        // uint claim carrying the revalidation interval in seconds. Buffer
-        // it here; it is applied to the MoqtClaims object after the map
-        // walk completes, so ordering with `moqt` in the CBOR map is not
-        // significant.
-        if (!cbor_isa_uint(value_item)) {
-          throw InvalidClaimValueError(
-              "'moqt-reval' must be an unsigned integer");
-        }
-        {
-          uint64_t reval_u = cbor_get_int(value_item);
-          if (reval_u >
-              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-            throw InvalidClaimValueError("'moqt-reval' exceeds int64 range");
-          }
-          pending_moqt_reval_seconds = static_cast<int64_t>(reval_u);
-        }
+        // draft-ietf-moq-c4m: "This claim MUST NOT be used outside of a
+        // base claimset. If used within a composition claims, the token is
+        // not well-formed."
+        if (depth > 0) rejectNested("moqt-reval");
+        token.extended.moqt_reval = decodeMoqtReval(value_item);
+        break;
+
+      case CLAIM_OR:
+        token.composite.orClaim =
+            decodeComposite<CompositeOperator::OR>(value_item, depth);
+        break;
+
+      case CLAIM_NOR:
+        token.composite.norClaim =
+            decodeComposite<CompositeOperator::NOR>(value_item, depth);
+        break;
+
+      case CLAIM_AND:
+        token.composite.andClaim =
+            decodeComposite<CompositeOperator::AND>(value_item, depth);
         break;
 
       default:
@@ -1943,21 +2249,15 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
     }
   }
 
-  // Apply any buffered `moqt-reval` value. Per CAT-4-MOQT
-  // draft-ietf-moq-c4m-01, the interval is only meaningful when a
-  // `moqt` scope set is present; a `moqt-reval` without `moqt` is a
-  // structural error rather than a silent no-op.
-  if (pending_moqt_reval_seconds.has_value()) {
-    if (!token.extended.hasMoqtClaims()) {
-      throw InvalidClaimValueError(
-          "'moqt-reval' present without 'moqt' scope claim");
-    }
-    token.extended.getMoqtClaims().setRevalidationInterval(
-        std::chrono::seconds{*pending_moqt_reval_seconds});
+  // `catdpop` only parameterises proofs for a `cnf`-bound token; without
+  // `cnf` it binds nothing, which is an issuer error.
+  if (token.dpop.catdpop && !token.dpop.cnf) {
+    throw InvalidClaimValueError("'catdpop' requires a 'cnf' claim");
   }
-
   return token;
 }
+
+}  // namespace
 
 std::vector<uint8_t> Cwt::createCoseHeader() const {
   try {
@@ -1966,10 +2266,10 @@ std::vector<uint8_t> Cwt::createCoseHeader() const {
     if (header.kid.has_value()) header_fields++;
     if (header.typ.has_value()) header_fields++;
 
-    auto headerMap = CborItemPtr(cbor_new_definite_map(header_fields));
+    auto headerMap = checkedCborItem(cbor_new_definite_map(header_fields));
 
     // Add algorithm (label 1, required)
-    auto alg_key = CborItemPtr(cbor_build_uint8(1));
+    auto alg_key = checkedCborItem(cbor_build_uint8(1));
     auto alg_val = buildAlgCborValue(header.alg);
 
     struct cbor_pair alg_pair = {alg_key.get(), alg_val.get()};
@@ -1979,8 +2279,9 @@ std::vector<uint8_t> Cwt::createCoseHeader() const {
 
     // Add key ID if present (label 4)
     if (header.kid.has_value()) {
-      auto kid_key = CborItemPtr(cbor_build_uint8(4));
-      auto kid_val = CborItemPtr(cbor_build_string(header.kid->c_str()));
+      auto kid_key = checkedCborItem(cbor_build_uint8(4));
+      auto kid_val = checkedCborItem(
+          cbor_build_stringn(header.kid->data(), header.kid->size()));
 
       struct cbor_pair kid_pair = {kid_key.get(), kid_val.get()};
       if (!cbor_map_add(headerMap.get(), kid_pair)) {
@@ -1990,8 +2291,9 @@ std::vector<uint8_t> Cwt::createCoseHeader() const {
 
     // Add content type if present (label 16)
     if (header.typ.has_value()) {
-      auto typ_key = CborItemPtr(cbor_build_uint8(16));
-      auto typ_val = CborItemPtr(cbor_build_string(header.typ->c_str()));
+      auto typ_key = checkedCborItem(cbor_build_uint8(16));
+      auto typ_val = checkedCborItem(
+          cbor_build_stringn(header.typ->data(), header.typ->size()));
 
       struct cbor_pair typ_pair = {typ_key.get(), typ_val.get()};
       if (!cbor_map_add(headerMap.get(), typ_pair)) {
@@ -2090,10 +2392,10 @@ std::vector<uint8_t> Cwt::createCwt(
     if (mode == CwtMode::MultiSigned) {
       // For COSE_Sign: [protected_header, unprotected_header, payload,
       // signatures_array]
-      coseStructure = CborItemPtr(cbor_new_definite_array(4));
+      coseStructure = checkedCborItem(cbor_new_definite_array(4));
 
       // Add protected header (encoded as bstr)
-      auto protectedHeader = CborItemPtr(
+      auto protectedHeader = checkedCborItem(
           cbor_build_bytestring(coseHeader.data(), coseHeader.size()));
       if (!cbor_array_push(coseStructure.get(), protectedHeader.get())) {
         throw InvalidCborError(
@@ -2101,14 +2403,14 @@ std::vector<uint8_t> Cwt::createCwt(
       }
 
       // Add empty unprotected header (map)
-      auto unprotectedHeader = CborItemPtr(cbor_new_definite_map(0));
+      auto unprotectedHeader = checkedCborItem(cbor_new_definite_map(0));
       if (!cbor_array_push(coseStructure.get(), unprotectedHeader.get())) {
         throw InvalidCborError(
             "Failed to add unprotected header to COSE_Sign structure");
       }
 
       // Add payload (encoded as bstr)
-      auto payloadBstr = CborItemPtr(
+      auto payloadBstr = checkedCborItem(
           cbor_build_bytestring(payloadBytes.data(), payloadBytes.size()));
       if (!cbor_array_push(coseStructure.get(), payloadBstr.get())) {
         throw InvalidCborError("Failed to add payload to COSE_Sign structure");
@@ -2116,26 +2418,26 @@ std::vector<uint8_t> Cwt::createCwt(
 
       // Add signatures array
       auto signaturesArray =
-          CborItemPtr(cbor_new_definite_array(signatures.size()));
+          checkedCborItem(cbor_new_definite_array(signatures.size()));
       for (const auto& sig : signatures) {
         // Each signature is: [protected_header, unprotected_header, signature]
-        auto sigStructure = CborItemPtr(cbor_new_definite_array(3));
+        auto sigStructure = checkedCborItem(cbor_new_definite_array(3));
 
         // Add signature protected header
-        auto sigProtectedHeader = CborItemPtr(cbor_build_bytestring(
+        auto sigProtectedHeader = checkedCborItem(cbor_build_bytestring(
             sig.protectedHeader.data(), sig.protectedHeader.size()));
         if (!cbor_array_push(sigStructure.get(), sigProtectedHeader.get())) {
           throw InvalidCborError("Failed to add signature protected header");
         }
 
         // Add empty signature unprotected header
-        auto sigUnprotectedHeader = CborItemPtr(cbor_new_definite_map(0));
+        auto sigUnprotectedHeader = checkedCborItem(cbor_new_definite_map(0));
         if (!cbor_array_push(sigStructure.get(), sigUnprotectedHeader.get())) {
           throw InvalidCborError("Failed to add signature unprotected header");
         }
 
         // Add signature bytes
-        auto sigBytes = CborItemPtr(
+        auto sigBytes = checkedCborItem(
             cbor_build_bytestring(sig.signature.data(), sig.signature.size()));
         if (!cbor_array_push(sigStructure.get(), sigBytes.get())) {
           throw InvalidCborError("Failed to add signature bytes");
@@ -2154,10 +2456,10 @@ std::vector<uint8_t> Cwt::createCwt(
       }
     } else if (mode == CwtMode::Encrypted) {
       // For COSE_Encrypt0: [protected_header, unprotected_header, ciphertext]
-      coseStructure = CborItemPtr(cbor_new_definite_array(3));
+      coseStructure = checkedCborItem(cbor_new_definite_array(3));
 
       // Add protected header (encoded as bstr)
-      auto protectedHeader = CborItemPtr(
+      auto protectedHeader = checkedCborItem(
           cbor_build_bytestring(coseHeader.data(), coseHeader.size()));
       if (!cbor_array_push(coseStructure.get(), protectedHeader.get())) {
         throw InvalidCborError(
@@ -2165,10 +2467,10 @@ std::vector<uint8_t> Cwt::createCwt(
       }
 
       // Add unprotected header with IV (map)
-      auto unprotectedHeader = CborItemPtr(cbor_new_definite_map(1));
+      auto unprotectedHeader = checkedCborItem(cbor_new_definite_map(1));
       auto ivKey =
-          CborItemPtr(cbor_build_uint8(5));  // COSE header label for IV
-      auto ivVal = CborItemPtr(cbor_build_bytestring(iv.data(), iv.size()));
+          checkedCborItem(cbor_build_uint8(5));  // COSE header label for IV
+      auto ivVal = checkedCborItem(cbor_build_bytestring(iv.data(), iv.size()));
       struct cbor_pair iv_pair = {ivKey.get(), ivVal.get()};
       if (!cbor_map_add(unprotectedHeader.get(), iv_pair)) {
         throw InvalidCborError("Failed to add IV to unprotected header");
@@ -2180,7 +2482,7 @@ std::vector<uint8_t> Cwt::createCwt(
       }
 
       // Add encrypted payload (encoded as bstr)
-      auto ciphertextBstr = CborItemPtr(cbor_build_bytestring(
+      auto ciphertextBstr = checkedCborItem(cbor_build_bytestring(
           encryptedPayload.data(), encryptedPayload.size()));
       if (!cbor_array_push(coseStructure.get(), ciphertextBstr.get())) {
         throw InvalidCborError(
@@ -2189,10 +2491,10 @@ std::vector<uint8_t> Cwt::createCwt(
     } else {
       // For COSE_Sign1/COSE_Mac0: [protected_header, unprotected_header,
       // payload, signature]
-      coseStructure = CborItemPtr(cbor_new_definite_array(4));
+      coseStructure = checkedCborItem(cbor_new_definite_array(4));
 
       // Add protected header (encoded as bstr)
-      auto protectedHeader = CborItemPtr(
+      auto protectedHeader = checkedCborItem(
           cbor_build_bytestring(coseHeader.data(), coseHeader.size()));
       if (!cbor_array_push(coseStructure.get(), protectedHeader.get())) {
         throw InvalidCborError(
@@ -2200,28 +2502,52 @@ std::vector<uint8_t> Cwt::createCwt(
       }
 
       // Add empty unprotected header (map)
-      auto unprotectedHeader = CborItemPtr(cbor_new_definite_map(0));
+      auto unprotectedHeader = checkedCborItem(cbor_new_definite_map(0));
       if (!cbor_array_push(coseStructure.get(), unprotectedHeader.get())) {
         throw InvalidCborError(
             "Failed to add unprotected header to COSE structure");
       }
 
       // Add payload (encoded as bstr)
-      auto payloadBstr = CborItemPtr(
+      auto payloadBstr = checkedCborItem(
           cbor_build_bytestring(payloadBytes.data(), payloadBytes.size()));
       if (!cbor_array_push(coseStructure.get(), payloadBstr.get())) {
         throw InvalidCborError("Failed to add payload to COSE structure");
       }
 
       // Add signature (encoded as bstr)
-      auto signatureBstr = CborItemPtr(
+      auto signatureBstr = checkedCborItem(
           cbor_build_bytestring(signatureBytes.data(), signatureBytes.size()));
       if (!cbor_array_push(coseStructure.get(), signatureBstr.get())) {
         throw InvalidCborError("Failed to add signature to COSE structure");
       }
     }
 
-    // Step 6: Serialize COSE structure to raw CBOR bytes (RFC 8392 Section 9.2)
+    // Step 6: Wrap in the COSE message tag (RFC 9052 §2) so the message type
+    // is explicit on the wire; draft-ietf-moq-c4m tokens are tagged COSE_Mac0
+    // and other implementations reject the untagged form.
+    {
+      uint64_t coseTag = 0;
+      switch (mode) {
+        case CwtMode::Signed:
+          coseTag = 18;  // COSE_Sign1
+          break;
+        case CwtMode::MACed:
+          coseTag = 17;  // COSE_Mac0
+          break;
+        case CwtMode::MultiSigned:
+          coseTag = 98;  // COSE_Sign
+          break;
+        case CwtMode::Encrypted:
+          coseTag = 16;  // COSE_Encrypt0
+          break;
+      }
+      auto tagged = checkedCborItem(cbor_new_tag(coseTag));
+      cbor_tag_set_item(tagged.get(), coseStructure.get());
+      coseStructure = std::move(tagged);
+    }
+
+    // Step 7: Serialize COSE structure to raw CBOR bytes (RFC 8392 Section 9.2)
     unsigned char* raw_buffer;
     size_t buffer_size;
     size_t length =
@@ -2276,6 +2602,7 @@ CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes) {
       std::vector<uint8_t>(cbor_bytestring_handle(coseArray[0]),
                            cbor_bytestring_handle(coseArray[0]) +
                                cbor_bytestring_length(coseArray[0]));
+  checkCoseHeaderBuckets(protectedHeaderBytes, coseArray[1]);
 
   coseItem.reset();
 
@@ -2308,11 +2635,17 @@ CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes) {
       if (!decodeAlgCborValue(pairs[i].value, algId)) {
         throw InvalidTokenFormatError();
       }
-    } else if (label == 4) {  // kid
+    } else if (label == 4) {  // kid: a bstr in COSE; text accepted too
       if (cbor_isa_string(pairs[i].value)) {
         kid = std::string(
             reinterpret_cast<const char*>(cbor_string_handle(pairs[i].value)),
             cbor_string_length(pairs[i].value));
+      } else if (cbor_isa_bytestring(pairs[i].value)) {
+        kid = std::string(reinterpret_cast<const char*>(
+                              cbor_bytestring_handle(pairs[i].value)),
+                          cbor_bytestring_length(pairs[i].value));
+      } else {
+        throw InvalidTokenFormatError();
       }
     } else if (label == 16) {  // content type / typ
       if (cbor_isa_string(pairs[i].value)) {
@@ -2388,10 +2721,9 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
           std::span<const uint8_t>(cbor_bytestring_handle(coseArray[0]),
                                    cbor_bytestring_length(coseArray[0]));
 
+      checkCoseHeaderBuckets(protectedHeaderBytes, coseArray[1]);
+
       // Extract IV from unprotected header (map)
-      if (!cbor_isa_map(coseArray[1])) {
-        throw InvalidTokenFormatError();
-      }
 
       std::span<const uint8_t> iv;
       struct cbor_pair* pairs = cbor_map_handle(coseArray[1]);
@@ -2442,6 +2774,7 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
       protectedHeaderBytes =
           std::span<const uint8_t>(cbor_bytestring_handle(coseArray[0]),
                                    cbor_bytestring_length(coseArray[0]));
+      checkCoseHeaderBuckets(protectedHeaderBytes, coseArray[1]);
 
       // Payload (bytestring)
       if (!cbor_isa_bytestring(coseArray[2])) {
@@ -2487,8 +2820,9 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
         bool isValid = algorithm.verify(verifyInput, signatureBytes);
 
         if (!isValid) {
-          throw CryptoError(isMac ? "COSE_Mac0 tag verification failed"
-                                  : "COSE_Sign1 signature verification failed");
+          throw SignatureVerificationError(
+              isMac ? "COSE_Mac0 tag verification failed"
+                    : "COSE_Sign1 signature verification failed");
         }
       } else {
         throw InvalidTokenFormatError();
@@ -2562,7 +2896,18 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
     CAT_LOG_DEBUG("CWT validation successful");
     return validatedCwt;
 
+  } catch (const SignatureVerificationError& e) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectSignature);
+    CAT_LOG_WARN("CWT signature verification failed: {}", e.what());
+    throw;
+  } catch (const CatError& e) {
+    // Typed errors keep their class so callers can tell a forged token
+    // from a malformed one.
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
+    CAT_LOG_DEBUG("CWT validation failed: {}", e.what());
+    throw;
   } catch (const std::exception& e) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
     CAT_LOG_ERROR("CWT validation failed: {}", e.what());
     throw CryptoError(std::string("CWT validation failed: ") + e.what());
   }
@@ -2603,9 +2948,16 @@ Cwt Cwt::validateCwtBase64(const std::string& encodedCwt,
 Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
                      const KeyResolver& resolver) {
   const auto header = decodeHeader(cwtBytes);
-  const auto& algorithm =
-      resolver.resolve(header.kid.value_or(std::string{}), header.alg);
-  return validateCwt(cwtBytes, algorithm);
+  const std::string kid = header.kid.value_or(std::string{});
+  const auto& algorithm = resolver.resolve(kid, header.alg);
+  Cwt cwt = validateCwt(cwtBytes, algorithm);
+  // The key verified the token; now check it may speak for this issuer.
+  std::optional<std::string_view> iss;
+  if (cwt.payload.core.iss) iss = *cwt.payload.core.iss;
+  if (!resolver.allowsIssuer(kid, header.alg, iss)) {
+    throw InvalidIssuerError();
+  }
+  return cwt;
 }
 
 Cwt Cwt::validateCwtBase64(const std::string& encodedCwt,
@@ -2635,7 +2987,8 @@ Cwt Cwt::validateMultiSignedCwt(
     std::span<const uint8_t> cwtBytes,
     const std::map<int64_t,
                    std::reference_wrapper<const CryptographicAlgorithm>>&
-        algorithms) {
+        algorithms,
+    MultiSignaturePolicy policy) {
   try {
     CAT_LOG_DEBUG("Validating multi-signed CWT token of {} bytes",
                   cwtBytes.size());
@@ -2673,6 +3026,7 @@ Cwt Cwt::validateMultiSignedCwt(
         std::vector<uint8_t>(cbor_bytestring_handle(coseArray[0]),
                              cbor_bytestring_handle(coseArray[0]) +
                                  cbor_bytestring_length(coseArray[0]));
+    checkCoseHeaderBuckets(protectedHeaderBytes, coseArray[1]);
 
     // Strictly validate the outer protected header before per-signature
     // work, matching validateCwt's treatment. An empty protected header is
@@ -2742,6 +3096,7 @@ Cwt Cwt::validateMultiSignedCwt(
           cbor_bytestring_handle(signatureStructure[0]),
           cbor_bytestring_handle(signatureStructure[0]) +
               cbor_bytestring_length(signatureStructure[0]));
+      checkCoseHeaderBuckets(sigProtectedHeader, signatureStructure[1]);
 
       if (!cbor_isa_bytestring(signatureStructure[2])) {
         throw InvalidTokenFormatError();
@@ -2797,18 +3152,40 @@ Cwt Cwt::validateMultiSignedCwt(
                           std::to_string(sigAlgId));
       }
 
+      // A verifier registered under the wrong id would verify a signature
+      // with a different algorithm than its header declares.
+      if (algIt->second.get().algorithmId() != sigAlgId) {
+        throw CryptoError("Configured verifier does not match signature " +
+                          std::to_string(i) + " algorithm");
+      }
+
       auto signingInput = createCoseSignInput(
           protectedHeaderBytes, sigProtectedHeader, {}, payloadBytes);
       bool isValid = algIt->second.get().verify(signingInput, signatureBytes);
 
       if (!isValid) {
-        throw CryptoError(
+        throw SignatureVerificationError(
             "Multi-signed CWT signature verification failed for signature " +
             std::to_string(i));
       }
 
       validatedSignatures.emplace_back(sigProtectedHeader, signatureBytes,
                                        sigAlgId);
+    }
+
+    if (policy == MultiSignaturePolicy::RequireAll) {
+      for (const auto& [alg, verifier] : algorithms) {
+        (void)verifier;
+        const bool signed_by = std::any_of(
+            validatedSignatures.begin(), validatedSignatures.end(),
+            [alg](const CoseSignature& sig) { return sig.algorithmId == alg; });
+        if (!signed_by) {
+          throw CryptoError(
+              "Multi-signed CWT lacks a required signature for "
+              "algorithm " +
+              std::to_string(alg));
+        }
+      }
     }
 
     coseItem.reset();
@@ -2826,7 +3203,17 @@ Cwt Cwt::validateMultiSignedCwt(
                   validatedCwt.signatures.size());
     return validatedCwt;
 
+  } catch (const SignatureVerificationError& e) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectSignature);
+    CAT_LOG_WARN("Multi-signed CWT signature verification failed: {}",
+                 e.what());
+    throw;
+  } catch (const CatError& e) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
+    CAT_LOG_DEBUG("Multi-signed CWT validation failed: {}", e.what());
+    throw;
   } catch (const std::exception& e) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
     CAT_LOG_ERROR("Multi-signed CWT validation failed: {}", e.what());
     throw CryptoError(std::string("Multi-signed CWT validation failed: ") +
                       e.what());
@@ -2837,7 +3224,8 @@ Cwt Cwt::validateMultiSignedCwtBase64(
     const std::string& encodedCwt,
     const std::map<int64_t,
                    std::reference_wrapper<const CryptographicAlgorithm>>&
-        algorithms) {
+        algorithms,
+    MultiSignaturePolicy policy) {
   // Mirror validateCwtBase64: cap encoded and decoded sizes before any
   // CBOR allocation on attacker-controlled input.
   if (encodedCwt.size() > internal::kMaxEncodedTokenBytes) {
@@ -2854,100 +3242,7 @@ Cwt Cwt::validateMultiSignedCwtBase64(
         cwtBytes.size(), internal::kMaxDecodedCborBytes);
     throw InvalidTokenFormatError();
   }
-  return validateMultiSignedCwt(cwtBytes, algorithms);
-}
-
-std::vector<uint8_t> Cwt::createDpopSigningInput(
-    const AuthorizationContext& actx, int64_t iat,
-    const std::optional<std::string>& jti,
-    const std::optional<std::string>& ath) {
-  try {
-    // Create CBOR map for DPoP payload
-    auto payload_map = CborItemPtr(cbor_new_definite_map(5));
-    if (!payload_map) {
-      throw InvalidCborError("Failed to create DPoP payload map");
-    }
-
-    // Add actx (Authorization Context) as nested map with all 5 fields
-    auto actx_map = CborItemPtr(cbor_new_definite_map(5));
-    if (!actx_map) {
-      throw InvalidCborError("Failed to create Authorization Context map");
-    }
-
-    auto addToMap = [](cbor_item_t* map, CborItemPtr key, CborItemPtr val) {
-      struct cbor_pair pair = {key.get(), val.get()};
-      if (!cbor_map_add(map, pair)) {
-        throw InvalidCborError("Failed to add pair to CBOR map");
-      }
-    };
-
-    // Add type
-    addToMap(actx_map.get(), CborItemPtr(cbor_build_string("type")),
-             CborItemPtr(cbor_build_string(actx.type.c_str())));
-
-    // Add action
-    addToMap(actx_map.get(), CborItemPtr(cbor_build_string("action")),
-             cbor_build_uint64_owned(actx.action));
-
-    // Add tns (track namespace)
-    addToMap(actx_map.get(), CborItemPtr(cbor_build_string("tns")),
-             CborItemPtr(cbor_build_string(actx.tns.c_str())));
-
-    // Add tn (track name)
-    addToMap(actx_map.get(), CborItemPtr(cbor_build_string("tn")),
-             CborItemPtr(cbor_build_string(actx.tn.c_str())));
-
-    // Add resource (optional)
-    if (!actx.resource_uri.empty()) {
-      addToMap(actx_map.get(), CborItemPtr(cbor_build_string("resource")),
-               CborItemPtr(cbor_build_string(actx.resource_uri.c_str())));
-    }
-
-    // Add actx to main payload
-    addToMap(payload_map.get(), CborItemPtr(cbor_build_string("actx")),
-             std::move(actx_map));
-
-    // Add iat (issued at)
-    addToMap(payload_map.get(), CborItemPtr(cbor_build_string("iat")),
-             cbor_build_uint64_owned(iat));
-
-    // Add jti if present
-    if (jti.has_value()) {
-      addToMap(payload_map.get(), CborItemPtr(cbor_build_string("jti")),
-               CborItemPtr(cbor_build_string(jti.value().c_str())));
-    }
-
-    // Add ath if present
-    if (ath.has_value()) {
-      addToMap(payload_map.get(), CborItemPtr(cbor_build_string("ath")),
-               CborItemPtr(cbor_build_string(ath.value().c_str())));
-    }
-
-    // Sort map keys into canonical order before serializing so the DPoP
-    // payload round-trips through loadStrict (RFC 8949 §4.2.3).
-    catapult::internal::canonicalizeMapOrder(payload_map.get());
-
-    // Serialize CBOR to bytes
-    unsigned char* raw_buffer;
-    size_t buffer_size;
-    size_t length =
-        cbor_serialize_alloc(payload_map.get(), &raw_buffer, &buffer_size);
-
-    if (length == 0) {
-      throw InvalidCborError("Failed to serialize DPoP proof CBOR");
-    }
-
-    auto buffer = CborBufferPtr(raw_buffer);
-    std::vector<uint8_t> result(buffer.get(), buffer.get() + length);
-
-    CAT_LOG_DEBUG("Created DPoP signing input of {} bytes", result.size());
-    return result;
-
-  } catch (const std::exception& e) {
-    CAT_LOG_ERROR("DPoP signing input creation failed: {}", e.what());
-    throw InvalidCborError(std::string("DPoP signing input creation failed: ") +
-                           e.what());
-  }
+  return validateMultiSignedCwt(cwtBytes, algorithms, policy);
 }
 
 }  // namespace catapult

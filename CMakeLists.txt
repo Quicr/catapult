@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.16)
-project(catapult VERSION 2.0.0 LANGUAGES C CXX)
+
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
+  message(FATAL_ERROR
+    "In-source builds are not allowed. Configure out-of-source, e.g.:\n"
+    "  cmake -S . -B build && cmake --build build\n"
+    "Remove CMakeCache.txt and CMakeFiles/ from the source tree before retrying.")
+endif()
+
+project(catapult VERSION 3.0.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -76,12 +84,14 @@ set(CATAPULT_SOURCES
     src/dpop.cpp
     src/error.cpp
     src/key_resolver.cpp
+    src/keyed_hash.cpp
     src/logging.cpp
     src/metrics.cpp
-    src/moqt_claims.cpp
+    src/cose_key.cpp
     src/parse_limits.cpp
     src/policy_cache.cpp
     src/reference_policies.cpp
+    src/request_restrictions.cpp
     src/replay_store.cpp
     src/strict_cbor.cpp
     src/token.cpp
@@ -414,6 +424,7 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     # Create test executable
     set(CATAPULT_TEST_SOURCES
         tests/main.cpp
+        tests/async_admission.cpp
         tests/authorization_policy.cpp
         tests/base64.cpp
         tests/claims.cpp
@@ -428,6 +439,8 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         tests/rfc8152_compliance.cpp
         tests/memory_pool.cpp
         tests/moqt_claims.cpp
+        tests/moqt_relay_flow.cpp
+        tests/hardening.cpp
         tests/parse_limits.cpp
         tests/policy_cache.cpp
         tests/reference_policies.cpp
@@ -445,7 +458,8 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
 
     if(CATAPULT_ENABLE_JSON)
         list(APPEND CATAPULT_TEST_SOURCES tests/test_vectors.cpp)
-        list(APPEND CATAPULT_TEST_SOURCES tests/test_vectors_c4m.cpp)
+        list(APPEND CATAPULT_TEST_SOURCES tests/test_vectors_c4m.cpp
+                                          tests/test_vectors_c4m_latest.cpp)
     endif()
 
     add_executable(catapult_tests ${CATAPULT_TEST_SOURCES})
@@ -536,11 +550,10 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
 
     target_link_libraries(moqt_dpop_example catapult)
 
-    # PS256 is demonstrated by the existing examples:
+    # Algorithm coverage:
     #   * cat_cwt_crypto --sign  — signs the same CAT token with ES256 and PS256
-    #   * moqt_dpop_example      — accepts --alg=ES256|PS256 and
-    #                              --encoding=cwt|jwt (or --all for every combo)
-    # No PS256-specific example targets.
+    #   * moqt_dpop_example      — DPoP proofs with --alg=ES256|ES384|EdDSA
+    #                              (or --all)
 
     # Focused scenario examples
     add_executable(server_token_issuance examples/server_token_issuance.cpp)
@@ -559,15 +572,44 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
             examples/fleet_adapter_integration.cpp)
     target_link_libraries(fleet_adapter_integration catapult)
 
+    # Event-loop relay admitting through asynchronous shared stores.
+    add_executable(async_relay_admission examples/async_relay_admission.cpp)
+    target_link_libraries(async_relay_admission catapult)
+
+    # Command-line tools for C4M tokens: c4m_generate (keys, tokens, DPoP
+    # proofs) and c4m_validate (verify a token blob). Build just one with
+    # `cmake --build <dir> --target c4m_validate`. They print claims as
+    # JSON, so they need CATAPULT_ENABLE_JSON.
+    if(CATAPULT_ENABLE_JSON)
+        foreach(tool c4m_generate c4m_validate)
+            add_executable(${tool} tools/${tool}.cpp)
+            target_link_libraries(${tool} catapult)
+            if(EMSCRIPTEN)
+                # Browser build (tools/web/build_wasm.sh): a module whose
+                # main() the page runs once per request, with an in-memory
+                # filesystem for its input files.
+                target_link_options(${tool} PRIVATE
+                    -sMODULARIZE=1 -sEXPORT_NAME=create_${tool}
+                    -sINVOKE_RUN=0 -sEXIT_RUNTIME=0
+                    -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=web,worker,node
+                    -sEXPORTED_RUNTIME_METHODS=callMain,FS)
+                # Same code with direct file access under Node, so the
+                # round-trip and vector scripts can test the WebAssembly
+                # build exactly as they test the native one.
+                add_executable(${tool}_node tools/${tool}.cpp)
+                target_link_libraries(${tool}_node catapult)
+                target_link_options(${tool}_node PRIVATE
+                    -sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1)
+            endif()
+        endforeach()
+    endif()
+
     # CDN-scale load harness. Runs the full CAT+DPoP admission hot path
     # under an N-worker workload and emits p50/p95/p99 latency + throughput
     # + a rejection taxonomy. See Gate 8 in the production-readiness plan.
     #
-    # The harness computes JWK thumbprints via `jwk::calculateJWKThumbprint`
-    # and `DpopKeyPair::get_public_key_jwk`, which are only available when
-    # `CATAPULT_ENABLE_JSON` is on. Gate the executable accordingly so
-    # sanitizer / fuzz builds (which disable JSON to keep the crypto
-    # surface small) still configure cleanly.
+    # Built only with CATAPULT_ENABLE_JSON so the minimal sanitizer / fuzz
+    # configurations (which turn JSON off) skip it; it has no JSON dependency.
     if(CATAPULT_ENABLE_JSON)
         add_executable(catapult_load_harness perf/load_harness.cpp)
         target_link_libraries(catapult_load_harness catapult)

@@ -1,8 +1,25 @@
 /**
- * @file cat_moqt_claims.hpp
- * @brief MOQT-specific claim definitions and structures for CAT tokens
+ * @file moqt_claims.hpp
+ * @brief CAT-4-MOQT `moqt` / `moqt-reval` claims (draft-ietf-moq-c4m, v1).
  *
- * This file implements the MOQT claims as defined in draft-ietf-moq-c4m-01.
+ * Wire form (draft §"moqt claim"):
+ *
+ *     moqt-value       = { 0 => [ + moqt-scope ], * int => any }
+ *     moqt-scope       = [ moqt-actions, ? [ + moqt-ns-match ],
+ *                          ? moqt-track-match ]
+ *     moqt-ns-match    = bin-match / nil       ; nil only as the last element
+ *     moqt-track-match = bin-match
+ *     bin-match        = bstr / [ 1 (prefix) / 2 (suffix), bstr ]
+ *
+ * Matching is bytewise against the fields of the MOQT Full Track Name. The
+ * i-th namespace match applies to the i-th Track Namespace field; a list
+ * ending in nil pins the namespace length, otherwise longer namespaces whose
+ * leading fields match are included. A scope of length 1 places no namespace
+ * or track restriction; length 2 places no track restriction.
+ *
+ * A map key other than 0 makes the containing claim set "not acceptable"
+ * (fail closed). At top level the token is rejected during decode; inside a
+ * composite claim the claim set evaluates as not acceptable.
  */
 
 #pragma once
@@ -12,68 +29,93 @@
 #include <chrono>
 #include <concepts>
 #include <cstdint>
-#include <memory>
+#include <initializer_list>
 #include <optional>
-#include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "error.hpp"
-#include "internal/secure_vector.hpp"
 
 namespace catapult {
 
 /**
- * @brief MOQT claim identifiers.
+ * @brief MOQT claim labels.
  *
- * draft-ietf-moq-c4m-01 lists these claims as TBD_MOQT / TBD_MOQT_REVAL and
- * defers final label assignment to IANA. Until IANA assigns numbers we use
- * the private-label range (RFC 8949 §3.4 permits values ≥ 65000 for
- * private use) so that a token minted against catapult cannot collide with
- * a future IANA-registered claim id at any lower label. Deployments that
- * negotiate a different pair MUST swap these constants together and MUST
- * NOT ship them alongside another implementation without checking the
- * label pair matches — the wire form is otherwise silently incompatible.
+ * The draft leaves these as TBD_MOQT / TBD_MOQT_REVAL pending IANA. Its test
+ * vectors use the RFC 8392 Private Use keys -65537 and -65538; we use the
+ * same values so tokens interoperate with other draft implementations.
+ * Swap both together once IANA assigns permanent labels.
  */
-constexpr int64_t CLAIM_MOQT = 65000;  ///< MOQT scope claim (private label
-                                       ///< pending IANA assignment)
-constexpr int64_t CLAIM_MOQT_REVAL =
-    65001;  ///< MOQT revalidation claim (private label pending IANA
-            ///< assignment)
+constexpr int64_t CLAIM_MOQT = -65537;        ///< `moqt` scope claim
+constexpr int64_t CLAIM_MOQT_REVAL = -65538;  ///< `moqt-reval` claim
+
+/// Map key inside the `moqt` claim value that holds the scope list.
+constexpr uint64_t MOQT_SCOPES_KEY = 0;
+
+/// Byte view of one MOQT field (namespace element or track name).
+using MoqtBytes = std::span<const uint8_t>;
+/// View of a Track Namespace: an ordered list of fields.
+using MoqtNamespace = std::span<const MoqtBytes>;
+
+[[nodiscard]] inline MoqtBytes moqtBytes(std::string_view s) noexcept {
+  return {reinterpret_cast<const uint8_t*>(s.data()), s.size()};
+}
 
 /**
- * @brief MOQT action identifiers per draft-ietf-moq-c4m
+ * @brief MOQT action codes (draft §"moqt claim", action table).
  */
 namespace moqt_actions {
-constexpr int CLIENT_SETUP = 0;
-constexpr int SERVER_SETUP = 1;
+constexpr int SETUP = 1;
 constexpr int PUBLISH_NAMESPACE = 2;
-// Legacy names retained for source compatibility with pre-draft-04
-// consumers. New code should use the spec names above.
-[[deprecated("use moqt_actions::PUBLISH_NAMESPACE")]]
-constexpr int ANNOUNCE = 2;
 constexpr int SUBSCRIBE_NAMESPACE = 3;
 constexpr int SUBSCRIBE = 4;
 constexpr int REQUEST_UPDATE = 5;
-[[deprecated("use moqt_actions::REQUEST_UPDATE")]]
-constexpr int SUBSCRIBE_UPDATE = 5;
 constexpr int PUBLISH = 6;
 constexpr int FETCH = 7;
 constexpr int TRACK_STATUS = 8;
+constexpr int SUBSCRIBE_TRACKS = 9;
+
+constexpr int MIN_ACTION = SETUP;
+constexpr int MAX_ACTION = SUBSCRIBE_TRACKS;
 
 constexpr bool is_valid_action(int action) noexcept {
-  return action >= CLIENT_SETUP && action <= TRACK_STATUS;
+  return action >= MIN_ACTION && action <= MAX_ACTION;
+}
+
+/// Which parts of the Full Track Name an action addresses.
+enum class Target : uint8_t {
+  Session,    ///< SETUP: no namespace or track
+  Namespace,  ///< namespace-scoped actions: no track
+  Track,      ///< track-scoped actions: namespace and track
+};
+
+constexpr Target target_of(int action) noexcept {
+  switch (action) {
+    case SETUP:
+      return Target::Session;
+    case PUBLISH_NAMESPACE:
+    case SUBSCRIBE_NAMESPACE:
+    case SUBSCRIBE_TRACKS:
+      return Target::Namespace;
+    default:
+      return Target::Track;
+  }
+}
+
+/// Target of a concrete request. REQUEST_UPDATE modifies an earlier request
+/// and addresses whatever that request addressed: the relay passes the
+/// original namespace, and the original track only if there was one.
+constexpr Target target_of(int action, bool has_track) noexcept {
+  if (action == REQUEST_UPDATE && !has_track) return Target::Namespace;
+  return target_of(action);
 }
 
 constexpr std::string_view action_name(int action) noexcept {
   switch (action) {
-    case CLIENT_SETUP:
-      return "CLIENT_SETUP";
-    case SERVER_SETUP:
-      return "SERVER_SETUP";
+    case SETUP:
+      return "SETUP";
     case PUBLISH_NAMESPACE:
       return "PUBLISH_NAMESPACE";
     case SUBSCRIBE_NAMESPACE:
@@ -88,635 +130,418 @@ constexpr std::string_view action_name(int action) noexcept {
       return "FETCH";
     case TRACK_STATUS:
       return "TRACK_STATUS";
+    case SUBSCRIBE_TRACKS:
+      return "SUBSCRIBE_TRACKS";
     default:
       return "UNKNOWN";
   }
 }
 }  // namespace moqt_actions
 
-/**
- * @brief MOQT action type concept for compile-time validation
- */
 template <typename T>
-concept MoqtActionType = std::integral<T> && requires(T action) {
-  {
-    moqt_actions::is_valid_action(static_cast<int>(action))
-  } -> std::convertible_to<bool>;
-};
+concept MoqtActionType = std::integral<T>;
 
 /**
- * @brief Binary match types according to CTA-5007-B §4.6.1.
+ * @brief Owning Track Namespace with a stable `MoqtNamespace` view.
  *
- * `CONTAINS` (type 3) is intentionally in-model but out-of-profile for
- * CAT-4-MOQT: the draft's bin-match CDDL admits only exact/prefix/suffix,
- * so accepting an incoming type-3 tuple would silently broaden a token's
- * authorization scope. Both the encoder (src/cwt.cpp:serializeBinaryMatch)
- * and the decoder (src/cwt.cpp: `parse_bin_match`) reject type 3. The
- * factory `MoqtBinaryMatch::contains()` is kept so in-memory policy code
- * can express a substring test locally, and so the wire-form rejection
- * tests can construct a value to encode-and-fail against — but the value
- * MUST NOT reach any external interface.
+ * Convenience for callers that hold fields as strings; relays that already
+ * have contiguous field buffers can build a `MoqtNamespace` span directly.
  */
-enum class BinaryMatchType : int {
-  EXACT = 0,    ///< Exact match (CAT-4-MOQT profile)
-  PREFIX = 1,   ///< Prefix match (CAT-4-MOQT profile)
-  SUFFIX = 2,   ///< Suffix match (CAT-4-MOQT profile)
-  CONTAINS = 3  ///< In-memory only; not part of CAT-4-MOQT wire profile
+class MoqtTrackNamespace {
+ public:
+  MoqtTrackNamespace() = default;
+  MoqtTrackNamespace(std::initializer_list<std::string_view> fields) {
+    for (auto f : fields) fields_.emplace_back(f.begin(), f.end());
+    rebuild();
+  }
+  explicit MoqtTrackNamespace(std::vector<std::vector<uint8_t>> fields)
+      : fields_(std::move(fields)) {
+    rebuild();
+  }
+  MoqtTrackNamespace(const MoqtTrackNamespace& o) : fields_(o.fields_) {
+    rebuild();
+  }
+  MoqtTrackNamespace(MoqtTrackNamespace&& o) noexcept
+      : fields_(std::move(o.fields_)), views_(std::move(o.views_)) {}
+  MoqtTrackNamespace& operator=(MoqtTrackNamespace o) noexcept {
+    fields_.swap(o.fields_);
+    views_.swap(o.views_);
+    return *this;
+  }
+
+  /// The view refers into this object, so it is only available on lvalues:
+  /// `MoqtTrackNamespace{...}.view()` would dangle and does not compile.
+  [[nodiscard]] MoqtNamespace view() const& noexcept { return views_; }
+  MoqtNamespace view() const&& = delete;
+  [[nodiscard]] const std::vector<std::vector<uint8_t>>& fields()
+      const noexcept {
+    return fields_;
+  }
+
+ private:
+  void rebuild() {
+    views_.clear();
+    views_.reserve(fields_.size());
+    for (const auto& f : fields_) views_.emplace_back(f.data(), f.size());
+  }
+  std::vector<std::vector<uint8_t>> fields_;
+  std::vector<MoqtBytes> views_;
+};
+
+/// `bin-match` type. EXACT is the bare-bytestring wire form.
+enum class BinaryMatchType : uint8_t {
+  EXACT = 0,
+  PREFIX = 1,
+  SUFFIX = 2,
 };
 
 /**
- * @brief Binary match object for namespace and track matching
- *
- * ## Wildcard vs. "exact empty"
- *
- * A `MoqtBinaryMatch` distinguishes two shapes that share the same wire
- * shorthand and used to be conflated:
- *
- *   - `any()` — the wildcard: authorizes every resource on this dimension.
- *     Internally carried by the `is_wildcard_` flag, NOT by an empty
- *     `pattern` vector. On the wire this is encoded by omitting the match
- *     from the containing scope entirely.
- *   - `exact("")` — the exact zero-length match: authorizes only when the
- *     resource on this dimension is itself empty. Encoded as a bare
- *     empty bytestring (`0x40`).
- *
- * Prior versions returned `is_empty() == true` for both shapes, which
- * silently upgraded an `exact("")` to a wildcard. The factories now reject
- * empty patterns for `prefix()`/`suffix()`/`contains()` (an empty prefix
- * or suffix is a policy bug — it degenerates to "match everything" —
- * so the only permitted expression of that intent is `any()`), and
- * `exact("")` produces a match that trips only on empty inputs.
+ * @brief One `bin-match`: exact, prefix or suffix over raw bytes.
  */
 class MoqtBinaryMatch {
  public:
-  BinaryMatchType match_type;
-  std::vector<uint8_t> pattern;
-
-  /**
-   * @brief Factory methods for different match types
-   */
-  static MoqtBinaryMatch any() { return MoqtBinaryMatch{}; }
-
-  static MoqtBinaryMatch exact(std::string_view pattern) {
-    return MoqtBinaryMatch{BinaryMatchType::EXACT, pattern};
+  static MoqtBinaryMatch exact(MoqtBytes b) {
+    return {BinaryMatchType::EXACT, b};
+  }
+  static MoqtBinaryMatch exact(std::string_view s) {
+    return exact(moqtBytes(s));
+  }
+  static MoqtBinaryMatch prefix(MoqtBytes b) {
+    return {BinaryMatchType::PREFIX, b};
+  }
+  static MoqtBinaryMatch prefix(std::string_view s) {
+    return prefix(moqtBytes(s));
+  }
+  static MoqtBinaryMatch suffix(MoqtBytes b) {
+    return {BinaryMatchType::SUFFIX, b};
+  }
+  static MoqtBinaryMatch suffix(std::string_view s) {
+    return suffix(moqtBytes(s));
   }
 
-  static MoqtBinaryMatch prefix(std::string_view pattern) {
-    if (pattern.empty()) {
-      throw InvalidClaimValueError(
-          "MoqtBinaryMatch::prefix('') is ambiguous: an empty prefix "
-          "matches every input. Use any() to express 'no restriction'.");
+  [[nodiscard]] bool matches(MoqtBytes data) const noexcept {
+    switch (type_) {
+      case BinaryMatchType::EXACT:
+        return std::ranges::equal(pattern_, data);
+      case BinaryMatchType::PREFIX:
+        return data.size() >= pattern_.size() &&
+               std::ranges::equal(pattern_, data.first(pattern_.size()));
+      case BinaryMatchType::SUFFIX:
+        return data.size() >= pattern_.size() &&
+               std::ranges::equal(pattern_, data.last(pattern_.size()));
     }
-    return MoqtBinaryMatch{BinaryMatchType::PREFIX, pattern};
+    return false;
+  }
+  [[nodiscard]] bool matches(std::string_view s) const noexcept {
+    return matches(moqtBytes(s));
   }
 
-  static MoqtBinaryMatch suffix(std::string_view pattern) {
-    if (pattern.empty()) {
-      throw InvalidClaimValueError(
-          "MoqtBinaryMatch::suffix('') is ambiguous: an empty suffix "
-          "matches every input. Use any() to express 'no restriction'.");
-    }
-    return MoqtBinaryMatch{BinaryMatchType::SUFFIX, pattern};
+  [[nodiscard]] BinaryMatchType type() const noexcept { return type_; }
+  [[nodiscard]] const std::vector<uint8_t>& pattern() const noexcept {
+    return pattern_;
   }
 
-  static MoqtBinaryMatch contains(std::string_view pattern) {
-    if (pattern.empty()) {
-      throw InvalidClaimValueError(
-          "MoqtBinaryMatch::contains('') is ambiguous: an empty substring "
-          "matches every input. Use any() to express 'no restriction'.");
-    }
-    return MoqtBinaryMatch{BinaryMatchType::CONTAINS, pattern};
-  }
+  friend bool operator==(const MoqtBinaryMatch&,
+                         const MoqtBinaryMatch&) = default;
 
  private:
-  /**
-   * @brief Default constructor for the wildcard match (matches all)
-   *
-   * The wildcard is the ONLY match shape that returns `is_wildcard() ==
-   * true` and short-circuits `matches()` to accept everything. Every
-   * other factory produces a match with `is_wildcard_ == false`, even
-   * when the resulting pattern is empty (i.e. `exact("")`).
-   */
-  MoqtBinaryMatch()
-      : match_type(BinaryMatchType::EXACT), pattern{}, is_wildcard_(true) {}
-
-  /**
-   * @brief Constructor with match type and pattern
-   */
-  MoqtBinaryMatch(BinaryMatchType type, std::span<const uint8_t> data)
-      : match_type(type), pattern(data.begin(), data.end()) {}
-
-  /**
-   * @brief Constructor from string view (converts to binary)
-   */
-  MoqtBinaryMatch(BinaryMatchType type, std::string_view str)
-      : match_type(type) {
-    pattern.reserve(str.size());
-    std::ranges::transform(str, std::back_inserter(pattern),
-                           [](char c) { return static_cast<uint8_t>(c); });
-  }
-
- public:
-  /**
-   * @brief Test if this match applies to the given binary data
-   */
-  [[nodiscard]] bool matches(std::span<const uint8_t> data) const noexcept;
-
-  /**
-   * @brief Test if this match applies to the given string
-   */
-  [[nodiscard]] bool matches(std::string_view str) const noexcept {
-    std::vector<uint8_t> binary_str;
-    binary_str.reserve(str.size());
-    std::ranges::transform(str, std::back_inserter(binary_str),
-                           [](char c) { return static_cast<uint8_t>(c); });
-    return matches(binary_str);
-  }
-
-  /**
-   * @brief True iff this match is the wildcard (produced by `any()`).
-   *
-   * `is_empty()` is retained as a synonym for source compatibility but
-   * now shares the same "wildcard-only" semantics — a match with an
-   * empty pattern but non-wildcard type (e.g. `exact("")`) returns
-   * `false` here.
-   */
-  [[nodiscard]] bool is_wildcard() const noexcept { return is_wildcard_; }
-
-  /**
-   * @brief Alias for `is_wildcard()`. Retained for source compatibility.
-   */
-  [[nodiscard]] bool is_empty() const noexcept { return is_wildcard_; }
-
-  /**
-   * @brief Get pattern as string view (for debugging)
-   */
-  [[nodiscard]] std::string pattern_as_string() const {
-    std::string result;
-    result.reserve(pattern.size());
-    std::ranges::transform(pattern, std::back_inserter(result),
-                           [](uint8_t b) { return static_cast<char>(b); });
-    return result;
-  }
-
- private:
-  // True only for matches produced by `any()`. Not part of the wire form:
-  // encoders omit a wildcard from the emitted scope entirely rather than
-  // shipping any bytestring for it, and decoders reconstruct a wildcard by
-  // inserting `any()` in the compound-match list. Distinguishes the
-  // wildcard shape from `exact("")` (which authorises only empty inputs).
-  bool is_wildcard_ = false;
-};  // class MoqtBinaryMatch
-
-/**
- * @brief Compound match combining multiple binary matches with AND semantics
- *
- * All conditions must match for the compound match to succeed.
- * This allows expressing constraints like "starts with /live AND ends with
- * .mp4" on a single dimension.
- */
-class MoqtCompoundMatch {
- public:
-  static MoqtCompoundMatch any() { return MoqtCompoundMatch{}; }
-
-  static MoqtCompoundMatch single(MoqtBinaryMatch match) {
-    MoqtCompoundMatch result;
-    if (!match.is_empty()) {
-      result.conditions_.push_back(std::move(match));
-    }
-    return result;
-  }
-
-  static MoqtCompoundMatch all(std::vector<MoqtBinaryMatch> conditions) {
-    MoqtCompoundMatch result;
-    for (auto& c : conditions) {
-      if (!c.is_empty()) {
-        result.conditions_.push_back(std::move(c));
-      }
-    }
-    return result;
-  }
-
-  static MoqtCompoundMatch all(
-      std::initializer_list<MoqtBinaryMatch> conditions) {
-    return all(std::vector<MoqtBinaryMatch>(conditions));
-  }
-
-  [[nodiscard]] bool matches(std::span<const uint8_t> data) const noexcept {
-    return std::ranges::all_of(conditions_,
-                               [&](const auto& m) { return m.matches(data); });
-  }
-
-  [[nodiscard]] bool matches(std::string_view str) const noexcept {
-    return std::ranges::all_of(conditions_,
-                               [&](const auto& m) { return m.matches(str); });
-  }
-
-  [[nodiscard]] bool is_empty() const noexcept { return conditions_.empty(); }
-
-  [[nodiscard]] size_t size() const noexcept { return conditions_.size(); }
-
-  [[nodiscard]] const std::vector<MoqtBinaryMatch>& conditions()
-      const noexcept {
-    return conditions_;
-  }
-
- private:
-  MoqtCompoundMatch() = default;
-  std::vector<MoqtBinaryMatch> conditions_;
+  MoqtBinaryMatch(BinaryMatchType t, MoqtBytes b)
+      : type_(t), pattern_(b.begin(), b.end()) {}
+  BinaryMatchType type_;
+  std::vector<uint8_t> pattern_;
 };
 
 /**
- * @brief MOQT action scope representing one scope entry in the moqt claim
+ * @brief Namespace match list: per-field matches plus an optional nil
+ *        terminator that pins the namespace length.
  */
-class MoqtActionScope {
-  friend class MoqtClaims;
-
- private:
-  /**
-   * @brief Default constructor
-   */
-  MoqtActionScope() = delete;
-
-  /**
-   * @brief Constructor with actions and compound match patterns
-   */
-  template <std::ranges::range ActionRange>
-    requires MoqtActionType<std::ranges::range_value_t<ActionRange>>
-  MoqtActionScope(const ActionRange& action_list, MoqtCompoundMatch ns_match,
-                  MoqtCompoundMatch tr_match)
-      : namespace_match(std::move(ns_match)), track_match(std::move(tr_match)) {
-    auto action_copy = action_list;
-    if constexpr (std::ranges::sized_range<ActionRange>) {
-      actions.reserve(std::ranges::size(action_copy));
-    }
-    for (const auto& action : action_copy) {
-      if (!moqt_actions::is_valid_action(action)) {
-        throw InvalidClaimValueError("Invalid MOQT action: " +
-                                     std::to_string(action));
-      }
-      actions.push_back(action);
-    }
-  }
-
+class MoqtNamespaceMatch {
  public:
-  std::vector<int> actions;           ///< Allowed MOQT actions
-  MoqtCompoundMatch namespace_match;  ///< Namespace match (AND of conditions)
-  MoqtCompoundMatch track_match;      ///< Track match (AND of conditions)
-
-  /**
-   * @brief Factory method for creating validated scope with compound matches
-   */
-  template <std::ranges::range ActionRange>
-    requires std::ranges::range<ActionRange> &&
-             MoqtActionType<std::ranges::range_value_t<ActionRange>>
-  static MoqtActionScope create(const ActionRange& action_list,
-                                MoqtCompoundMatch ns_match,
-                                MoqtCompoundMatch tr_match) {
-    return MoqtActionScope(action_list, std::move(ns_match),
-                           std::move(tr_match));
+  /// `fields` must be non-empty unless `exact_length` is set (which encodes
+  /// as `[nil]` and matches only the empty namespace).
+  MoqtNamespaceMatch(std::vector<MoqtBinaryMatch> fields, bool exact_length)
+      : fields_(std::move(fields)), exact_length_(exact_length) {
+    if (fields_.empty() && !exact_length_) {
+      throw InvalidClaimValueError(
+          "moqt namespace match list must not be empty");
+    }
   }
 
-  /**
-   * @brief Factory method with single binary matches (convenience)
-   */
-  template <std::ranges::range ActionRange>
-    requires std::ranges::range<ActionRange> &&
-             MoqtActionType<std::ranges::range_value_t<ActionRange>>
-  static MoqtActionScope create(const ActionRange& action_list,
-                                MoqtBinaryMatch ns_match,
-                                MoqtBinaryMatch tr_match) {
-    return MoqtActionScope(action_list,
-                           MoqtCompoundMatch::single(std::move(ns_match)),
-                           MoqtCompoundMatch::single(std::move(tr_match)));
+  /// Exact namespace of the given fields, with the length pinned.
+  static MoqtNamespaceMatch exactly(
+      std::initializer_list<std::string_view> fields) {
+    std::vector<MoqtBinaryMatch> m;
+    for (auto f : fields) m.push_back(MoqtBinaryMatch::exact(f));
+    return {std::move(m), true};
+  }
+  /// Namespaces starting with the given exact fields (any length).
+  static MoqtNamespaceMatch startingWith(
+      std::initializer_list<std::string_view> fields) {
+    std::vector<MoqtBinaryMatch> m;
+    for (auto f : fields) m.push_back(MoqtBinaryMatch::exact(f));
+    return {std::move(m), false};
   }
 
-  /**
-   * @brief Check if this scope authorizes the given action and resource
-   */
-  template <MoqtActionType ActionT>
-  [[nodiscard]] bool authorizes(ActionT action, std::string_view namespace_name,
-                                std::string_view track_name) const noexcept {
-    if (!std::ranges::any_of(actions,
-                             [action](int a) { return a == action; })) {
-      return false;
+  [[nodiscard]] bool matches(MoqtNamespace ns) const noexcept {
+    if (ns.size() < fields_.size()) return false;
+    if (exact_length_ && ns.size() != fields_.size()) return false;
+    for (size_t i = 0; i < fields_.size(); ++i) {
+      if (!fields_[i].matches(ns[i])) return false;
     }
-
-    if (!namespace_match.is_empty() &&
-        !namespace_match.matches(namespace_name)) {
-      return false;
-    }
-
-    if (!track_match.is_empty() && !track_match.matches(track_name)) {
-      return false;
-    }
-
     return true;
   }
 
-  /**
-   * @brief Get the number of actions in this scope
-   */
-  [[nodiscard]] size_t action_count() const noexcept { return actions.size(); }
-
-  /**
-   * @brief Check if this scope contains the given action
-   */
-  template <MoqtActionType ActionT>
-  [[nodiscard]] bool contains_action(ActionT action) const noexcept {
-    return std::ranges::any_of(actions,
-                               [action](int a) { return a == action; });
+  [[nodiscard]] const std::vector<MoqtBinaryMatch>& fields() const noexcept {
+    return fields_;
   }
+  [[nodiscard]] bool exactLength() const noexcept { return exact_length_; }
+
+  friend bool operator==(const MoqtNamespaceMatch&,
+                         const MoqtNamespaceMatch&) = default;
+
+ private:
+  std::vector<MoqtBinaryMatch> fields_;
+  bool exact_length_;
 };
 
 /**
- * @brief Compile-time action set for high-performance authorization
+ * @brief One scope entry: actions plus optional namespace / track matches.
+ *
+ * Action codes the library does not know are retained for round-trip but
+ * never authorize anything.
+ */
+class MoqtScope {
+ public:
+  MoqtScope(std::vector<uint64_t> actions,
+            std::optional<MoqtNamespaceMatch> ns = std::nullopt,
+            std::optional<MoqtBinaryMatch> track = std::nullopt)
+      : actions_(std::move(actions)),
+        namespace_(std::move(ns)),
+        track_(std::move(track)) {
+    if (actions_.empty()) {
+      throw InvalidClaimValueError("moqt scope must list at least one action");
+    }
+    if (track_ && !namespace_) {
+      throw InvalidClaimValueError(
+          "moqt scope with a track match requires a namespace match");
+    }
+    for (uint64_t a : actions_) {
+      if (a <= static_cast<uint64_t>(moqt_actions::MAX_ACTION)) {
+        action_mask_ |= (1u << a);
+      }
+    }
+  }
+
+  template <std::ranges::range R>
+    requires std::integral<std::ranges::range_value_t<R>>
+  static MoqtScope create(const R& actions,
+                          std::optional<MoqtNamespaceMatch> ns = std::nullopt,
+                          std::optional<MoqtBinaryMatch> track = std::nullopt) {
+    std::vector<uint64_t> a;
+    for (auto v : actions) {
+      if (v < 0) throw InvalidClaimValueError("moqt action must be >= 0");
+      a.push_back(static_cast<uint64_t>(v));
+    }
+    return MoqtScope(std::move(a), std::move(ns), std::move(track));
+  }
+
+  [[nodiscard]] bool allowsAction(int action) const noexcept {
+    return moqt_actions::is_valid_action(action) &&
+           (action_mask_ & (1u << action)) != 0;
+  }
+
+  /**
+   * @brief Does this scope authorize the request?
+   *
+   * Only the dimensions an action addresses are evaluated: SETUP checks the
+   * action only; namespace-scoped actions check the namespace; track-scoped
+   * actions check both. A dimension the action addresses but the caller did
+   * not supply fails closed.
+   *
+   * The draft matches namespace-scoped actions on the namespace only (its
+   * `moqt_publisher_exact` vector grants PUBLISH_NAMESPACE under a scope
+   * with a track match). Those actions reach every track in the namespace,
+   * and SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS name a namespace *prefix*
+   * that reaches longer namespaces, so a relay MUST still authorize each
+   * track it forwards or accepts as SUBSCRIBE / PUBLISH. With
+   * `strict_namespace_actions`, a scope that restricts the track name never
+   * authorizes a namespace-scoped action, and a scope that pins the
+   * namespace length never authorizes a prefix subscription.
+   */
+  [[nodiscard]] bool authorizes(
+      int action, std::optional<MoqtNamespace> ns,
+      std::optional<MoqtBytes> track,
+      bool strict_namespace_actions = false) const noexcept {
+    if (!allowsAction(action)) return false;
+    const auto target = moqt_actions::target_of(action, track.has_value());
+    if (target == moqt_actions::Target::Session) return true;
+    if (!ns) return false;
+    if (namespace_ && !namespace_->matches(*ns)) return false;
+    if (target == moqt_actions::Target::Namespace) {
+      if (!strict_namespace_actions) return true;
+      if (track_) return false;
+      const bool prefix_request = action == moqt_actions::SUBSCRIBE_NAMESPACE ||
+                                  action == moqt_actions::SUBSCRIBE_TRACKS;
+      return !(prefix_request && namespace_ && namespace_->exactLength());
+    }
+    if (!track) return false;
+    return !track_ || track_->matches(*track);
+  }
+
+  [[nodiscard]] const std::vector<uint64_t>& actions() const noexcept {
+    return actions_;
+  }
+  [[nodiscard]] const std::optional<MoqtNamespaceMatch>& namespaceMatch()
+      const noexcept {
+    return namespace_;
+  }
+  [[nodiscard]] const std::optional<MoqtBinaryMatch>& trackMatch()
+      const noexcept {
+    return track_;
+  }
+
+  friend bool operator==(const MoqtScope& a, const MoqtScope& b) {
+    return a.actions_ == b.actions_ && a.namespace_ == b.namespace_ &&
+           a.track_ == b.track_;
+  }
+
+ private:
+  std::vector<uint64_t> actions_;
+  std::optional<MoqtNamespaceMatch> namespace_;
+  std::optional<MoqtBinaryMatch> track_;
+  uint32_t action_mask_ = 0;
+};
+
+/**
+ * @brief Decoded `moqt` claim: an OR over scopes.
+ */
+class MoqtClaims {
+ public:
+  MoqtClaims() = default;
+
+  static MoqtClaims create(size_t initial_capacity = 4) {
+    MoqtClaims c;
+    c.scopes_.reserve(initial_capacity);
+    return c;
+  }
+
+  void addScope(MoqtScope scope) { scopes_.push_back(std::move(scope)); }
+
+  template <std::ranges::range R>
+    requires std::integral<std::ranges::range_value_t<R>>
+  void addScope(const R& actions,
+                std::optional<MoqtNamespaceMatch> ns = std::nullopt,
+                std::optional<MoqtBinaryMatch> track = std::nullopt) {
+    scopes_.push_back(
+        MoqtScope::create(actions, std::move(ns), std::move(track)));
+  }
+
+  /// True when any scope authorizes the request (see
+  /// `MoqtScope::authorizes`). A claim marked unrecognized never authorizes.
+  [[nodiscard]] bool isAuthorized(
+      int action, std::optional<MoqtNamespace> ns,
+      std::optional<MoqtBytes> track,
+      bool strict_namespace_actions = false) const noexcept {
+    if (unrecognized_) return false;
+    return std::ranges::any_of(scopes_, [&](const MoqtScope& s) {
+      return s.authorizes(action, ns, track, strict_namespace_actions);
+    });
+  }
+
+  [[nodiscard]] const std::vector<MoqtScope>& getScopes() const noexcept {
+    return scopes_;
+  }
+  [[nodiscard]] size_t getScopeCount() const noexcept { return scopes_.size(); }
+  [[nodiscard]] bool empty() const noexcept { return scopes_.empty(); }
+  void clear() noexcept { scopes_.clear(); }
+
+  /**
+   * @brief Marks a claim whose map carried keys this implementation does not
+   *        understand (draft §"Extensibility"). Set only by the decoder for
+   *        claim sets nested in a composite claim; such a claim set is not
+   *        acceptable.
+   */
+  void markUnrecognized() noexcept { unrecognized_ = true; }
+  [[nodiscard]] bool isUnrecognized() const noexcept { return unrecognized_; }
+
+  friend bool operator==(const MoqtClaims& a, const MoqtClaims& b) {
+    return a.scopes_ == b.scopes_ && a.unrecognized_ == b.unrecognized_;
+  }
+
+ private:
+  std::vector<MoqtScope> scopes_;
+  bool unrecognized_ = false;
+};
+
+/**
+ * @brief Compile-time action set for role helpers.
  */
 template <int... Actions>
 class CompileTimeActionSet {
-  static constexpr std::array actions{Actions...};
-
+  static constexpr std::array<int, sizeof...(Actions)> actions_{Actions...};
   static_assert((moqt_actions::is_valid_action(Actions) && ...),
                 "All actions must be valid MOQT actions");
 
  public:
-  /**
-   * @brief Check if the set contains the given action at compile time
-   */
-  template <int Action>
-  static consteval bool contains() noexcept {
-    return ((Action == Actions) || ...);
-  }
-
-  /**
-   * @brief Check if the set contains the given action at runtime
-   */
-  [[nodiscard]] static bool contains(int action) noexcept {
+  [[nodiscard]] static constexpr bool contains(int action) noexcept {
     return ((action == Actions) || ...);
   }
-
-  /**
-   * @brief Get the size of the action set
-   */
   static constexpr size_t size() noexcept { return sizeof...(Actions); }
-
-  /**
-   * @brief Get the actions as a span
-   */
   [[nodiscard]] static constexpr std::span<const int> get_actions() noexcept {
-    return std::span<const int>{actions.data(), actions.size()};
+    return {actions_.data(), actions_.size()};
   }
 };
 
-/**
- * @brief Predefined compile-time action sets for common roles
- */
 namespace role_actions {
-// Publisher role: can publish content and claim namespaces
-constexpr auto publisher =
-    CompileTimeActionSet<moqt_actions::PUBLISH,
-                         moqt_actions::PUBLISH_NAMESPACE>{};
-
-// Subscriber role: can subscribe to content and fetch data
-constexpr auto subscriber =
-    CompileTimeActionSet<moqt_actions::SUBSCRIBE, moqt_actions::FETCH>{};
-
-// Full access role: all available actions
-constexpr auto full_access = CompileTimeActionSet<
-    moqt_actions::CLIENT_SETUP, moqt_actions::SERVER_SETUP,
-    moqt_actions::PUBLISH_NAMESPACE, moqt_actions::SUBSCRIBE_NAMESPACE,
-    moqt_actions::SUBSCRIBE, moqt_actions::REQUEST_UPDATE,
-    moqt_actions::PUBLISH, moqt_actions::FETCH, moqt_actions::TRACK_STATUS>{};
-
-// Read-only role: can only subscribe and fetch
-constexpr auto read_only =
-    CompileTimeActionSet<moqt_actions::SUBSCRIBE, moqt_actions::FETCH,
-                         moqt_actions::SUBSCRIBE_NAMESPACE>{};
+inline constexpr CompileTimeActionSet<moqt_actions::PUBLISH,
+                                      moqt_actions::PUBLISH_NAMESPACE>
+    publisher{};
+inline constexpr CompileTimeActionSet<moqt_actions::SUBSCRIBE,
+                                      moqt_actions::FETCH>
+    subscriber{};
+inline constexpr CompileTimeActionSet<
+    moqt_actions::SUBSCRIBE, moqt_actions::FETCH,
+    moqt_actions::SUBSCRIBE_NAMESPACE, moqt_actions::TRACK_STATUS>
+    read_only{};
+inline constexpr CompileTimeActionSet<
+    moqt_actions::SETUP, moqt_actions::PUBLISH_NAMESPACE,
+    moqt_actions::SUBSCRIBE_NAMESPACE, moqt_actions::SUBSCRIBE,
+    moqt_actions::REQUEST_UPDATE, moqt_actions::PUBLISH, moqt_actions::FETCH,
+    moqt_actions::TRACK_STATUS, moqt_actions::SUBSCRIBE_TRACKS>
+    full_access{};
 }  // namespace role_actions
 
 /**
- * @brief Template utility functions for compile-time role validation
- */
-template <typename ActionSet>
-constexpr bool validates_role(const ActionSet& role, int action) noexcept {
-  return role.contains(action);
-}
-
-template <int... AllowedActions>
-constexpr bool is_action_allowed(int action) noexcept {
-  constexpr auto action_set = CompileTimeActionSet<AllowedActions...>{};
-  return action_set.contains(action);
-}
-
-/**
- * @brief Main MOQT claims structure
- */
-class MoqtClaims {
- private:
-  std::vector<MoqtActionScope> scopes;
-  std::optional<std::chrono::seconds> revalidation_interval;
-
- public:
-  /**
-   * @brief Default constructor
-   */
-  MoqtClaims() = default;
-
-  /**
-   * @brief Constructor with initial capacity
-   */
-  explicit MoqtClaims(size_t initial_capacity) {
-    scopes.reserve(initial_capacity);
-  }
-
-  /**
-   * @brief Factory method for creating claims with capacity
-   */
-  static MoqtClaims create(size_t initial_capacity = 10) {
-    return MoqtClaims{initial_capacity};
-  }
-
-  /**
-   * @brief Add a scope with compound matches
-   */
-  template <std::ranges::range ActionRange>
-    requires MoqtActionType<std::ranges::range_value_t<ActionRange>>
-  void addScope(const ActionRange& actions, MoqtCompoundMatch namespace_match,
-                MoqtCompoundMatch track_match) {
-    scopes.emplace_back(MoqtActionScope::create(
-        actions, std::move(namespace_match), std::move(track_match)));
-  }
-
-  /**
-   * @brief Add a scope with single binary matches (convenience)
-   */
-  template <std::ranges::range ActionRange>
-    requires MoqtActionType<std::ranges::range_value_t<ActionRange>>
-  void addScope(const ActionRange& actions, MoqtBinaryMatch namespace_match,
-                MoqtBinaryMatch track_match) {
-    scopes.emplace_back(MoqtActionScope::create(
-        actions, std::move(namespace_match), std::move(track_match)));
-  }
-
-  /**
-   * @brief Add a pre-constructed scope
-   */
-  void addScope(MoqtActionScope scope) {
-    scopes.emplace_back(std::move(scope));
-  }
-
-  /**
-   * @brief Compile-time scope addition with action validation
-   */
-  template <int... Actions>
-  void addCompileTimeScope(MoqtBinaryMatch namespace_match,
-                           MoqtBinaryMatch track_match) {
-    static_assert((moqt_actions::is_valid_action(Actions) && ...),
-                  "All actions must be valid MOQT actions");
-
-    constexpr std::array action_array{Actions...};
-    scopes.emplace_back(MoqtActionScope::create(
-        action_array, std::move(namespace_match), std::move(track_match)));
-  }
-
-  /**
-   * @brief Compile-time scope addition with compound matches
-   */
-  template <int... Actions>
-  void addCompileTimeScope(MoqtCompoundMatch namespace_match,
-                           MoqtCompoundMatch track_match) {
-    static_assert((moqt_actions::is_valid_action(Actions) && ...),
-                  "All actions must be valid MOQT actions");
-
-    constexpr std::array action_array{Actions...};
-    scopes.emplace_back(MoqtActionScope::create(
-        action_array, std::move(namespace_match), std::move(track_match)));
-  }
-
-  /**
-   * @brief Check if the given action is authorized for the resource
-   */
-  template <MoqtActionType ActionT>
-  [[nodiscard]] bool isAuthorized(ActionT action,
-                                  std::string_view namespace_name,
-                                  std::string_view track_name) const noexcept {
-    return std::any_of(scopes.begin(), scopes.end(), [=](const auto& scope) {
-      return scope.authorizes(action, namespace_name, track_name);
-    });
-  }
-
-  /**
-   * @brief Get the number of scopes
-   */
-  [[nodiscard]] size_t getScopeCount() const noexcept { return scopes.size(); }
-
-  /**
-   * @brief Get read-only access to scopes
-   */
-  [[nodiscard]] const std::vector<MoqtActionScope>& getScopes() const noexcept {
-    return scopes;
-  }
-
-  /**
-   * @brief Set revalidation interval in seconds
-   */
-  void setRevalidationInterval(std::chrono::seconds interval) {
-    if (interval.count() <= 0) {
-      throw InvalidClaimValueError("Revalidation interval must be positive");
-    }
-    revalidation_interval = interval;
-  }
-
-  /**
-   * @brief Get revalidation interval
-   */
-  [[nodiscard]] std::optional<std::chrono::seconds> getRevalidationInterval()
-      const noexcept {
-    return revalidation_interval;
-  }
-
-  /**
-   * @brief Get revalidation interval in seconds (for compatibility)
-   */
-  [[nodiscard]] std::optional<int64_t> getRevalidationIntervalSeconds()
-      const noexcept {
-    if (revalidation_interval.has_value()) {
-      return revalidation_interval->count();
-    }
-    return std::nullopt;
-  }
-
-  /**
-   * @brief Clear all scopes
-   */
-  void clear() noexcept { scopes.clear(); }
-
-  /**
-   * @brief Check if claims are empty
-   */
-  [[nodiscard]] bool empty() const noexcept { return scopes.empty(); }
-
-  /**
-   * @brief Get total number of actions across all scopes
-   */
-  [[nodiscard]] size_t getTotalActionCount() const noexcept {
-    size_t total = 0;
-    for (const auto& scope : scopes) {
-      total += scope.action_count();
-    }
-    return total;
-  }
-};
-
-template <size_t N>
-consteval std::array<uint8_t, N - 1> string_to_binary(const char (&str)[N]) {
-  std::array<uint8_t, N - 1> result{};  // -1 to exclude null terminator
-  for (size_t i = 0; i < N - 1; ++i) {
-    result[i] = static_cast<uint8_t>(str[i]);
-  }
-  return result;
-}
-
-// Forward declaration
-struct EnhancedDpopClaims;
-
-/**
- * @brief Extended CAT claims structure including MOQT claims
+ * @brief MOQT claims attached to a CAT token.
  */
 struct ExtendedCatClaims {
-  std::optional<MoqtClaims> moqt;  ///< MOQT claims
-  ExtendedCatClaims() = default;
-  ExtendedCatClaims(const ExtendedCatClaims& other) = default;
-  ExtendedCatClaims(ExtendedCatClaims&&) noexcept = default;
-  ExtendedCatClaims& operator=(const ExtendedCatClaims& other) = default;
-  ExtendedCatClaims& operator=(ExtendedCatClaims&&) noexcept = default;
+  std::optional<MoqtClaims> moqt;  ///< `moqt` claim
 
   /**
-   * @brief Set MOQT claims
+   * @brief `moqt-reval` revalidation interval.
+   *
+   * The wire value is a CBOR number of seconds (int or float); it is stored
+   * rounded *down* to milliseconds; non-zero values below 1 ms are rejected.
+   * Zero means "MUST NOT be revalidated" (same as absent).
    */
+  std::optional<std::chrono::milliseconds> moqt_reval;
+
   void setMoqtClaims(MoqtClaims claims) { moqt = std::move(claims); }
-
-  /**
-   * @brief Get read-only access to MOQT claims
-   */
   [[nodiscard]] const MoqtClaims* getMoqtClaimsReadOnly() const noexcept {
-    return moqt.has_value() ? &moqt.value() : nullptr;
+    return moqt ? &*moqt : nullptr;
   }
-
-  /**
-   * @brief Get mutable access to MOQT claims (creates if doesn't exist)
-   */
   [[nodiscard]] MoqtClaims& getMoqtClaims() {
-    if (!moqt.has_value()) {
-      moqt = MoqtClaims{};
-    }
-    return moqt.value();
+    if (!moqt) moqt.emplace();
+    return *moqt;
   }
-
-  /**
-   * @brief Check if MOQT claims exist
-   */
   [[nodiscard]] bool hasMoqtClaims() const noexcept { return moqt.has_value(); }
+
+  /// Effective revalidation interval: nullopt when absent or zero.
+  [[nodiscard]] std::optional<std::chrono::milliseconds> revalidationInterval()
+      const noexcept {
+    if (!moqt_reval || moqt_reval->count() == 0) return std::nullopt;
+    return moqt_reval;
+  }
 };
 
 }  // namespace catapult

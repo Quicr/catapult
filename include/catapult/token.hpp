@@ -8,6 +8,7 @@
 #include <chrono>
 #include <concepts>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -286,65 +287,24 @@ class CatToken {
   CatToken& withMoqtClaims(MoqtClaims claims);
 
   /**
-   * @brief Add a MOQT scope with runtime-determined actions
+   * @brief Append one `moqt` scope.
    *
-   * Preferred when: actions come from configuration, user input, or are
-   * determined at runtime (e.g., loaded from a database or policy file).
-   *
-   * @param actions  Range of action integers (validated at runtime)
-   * @param namespace_match  Single match condition for namespace
-   * @param track_match  Single match condition for track
+   * @param actions  Range of MOQT action codes (`moqt_actions::*`)
+   * @param ns       Namespace match list; nullopt = any namespace
+   * @param track    Track-name match; nullopt = any track (requires `ns`)
    */
   template <std::ranges::range ActionRange>
-  CatToken& withMoqtActionsDynamic(const ActionRange& actions,
-                                   MoqtBinaryMatch namespace_match,
-                                   MoqtBinaryMatch track_match);
+  CatToken& withMoqtScope(const ActionRange& actions,
+                          std::optional<MoqtNamespaceMatch> ns = std::nullopt,
+                          std::optional<MoqtBinaryMatch> track = std::nullopt);
 
-  /**
-   * @brief Add a MOQT scope with runtime actions and compound matches
-   *
-   * Preferred when: actions are runtime-determined AND you need multiple
-   * AND-ed match conditions per dimension.
-   *
-   * @param actions  Range of action integers (validated at runtime)
-   * @param namespace_match  Compound match (AND of conditions) for namespace
-   * @param track_match  Compound match (AND of conditions) for track
-   */
-  template <std::ranges::range ActionRange>
-  CatToken& withMoqtActionsDynamic(const ActionRange& actions,
-                                   MoqtCompoundMatch namespace_match,
-                                   MoqtCompoundMatch track_match);
-
-  /**
-   * @brief Add a MOQT scope with compile-time validated actions
-   *
-   * Preferred when: the set of actions is known at compile time (e.g., a
-   * publisher always gets PUBLISH + ANNOUNCE). Actions are validated via
-   * static_assert — invalid actions produce a compile error, not a runtime
-   * exception.
-   *
-   * @tparam Actions  MOQT action constants (compile-time validated)
-   * @param namespace_match  Single match condition for namespace
-   * @param track_match  Single match condition for track
-   */
+  /// Append one `moqt` scope with compile-time validated actions.
   template <int... Actions>
-  CatToken& withMoqtActions(MoqtBinaryMatch namespace_match,
-                            MoqtBinaryMatch track_match);
+  CatToken& withMoqtActions(
+      std::optional<MoqtNamespaceMatch> ns = std::nullopt,
+      std::optional<MoqtBinaryMatch> track = std::nullopt);
 
-  /**
-   * @brief Add a MOQT scope with compile-time actions and compound matches
-   *
-   * Preferred when: actions are compile-time constants AND you need multiple
-   * AND-ed match conditions per dimension.
-   *
-   * @tparam Actions  MOQT action constants (compile-time validated)
-   * @param namespace_match  Compound match (AND of conditions) for namespace
-   * @param track_match  Compound match (AND of conditions) for track
-   */
-  template <int... Actions>
-  CatToken& withMoqtActions(MoqtCompoundMatch namespace_match,
-                            MoqtCompoundMatch track_match);
-
+  /// Set `moqt-reval`. Zero means "MUST NOT be revalidated".
   CatToken& withMoqtRevalidationInterval(std::chrono::seconds interval);
 
   /** @} */  // end of BuilderMethods group
@@ -447,40 +407,21 @@ using StandardClaimRegistry = ClaimRegistry<
 //
 
 template <std::ranges::range ActionRange>
-CatToken& CatToken::withMoqtActionsDynamic(const ActionRange& actions,
-                                           MoqtBinaryMatch namespace_match,
-                                           MoqtBinaryMatch track_match) {
-  auto& moqt_claims = extended.getMoqtClaims();
-  moqt_claims.addScope(actions, std::move(namespace_match),
-                       std::move(track_match));
-  return *this;
-}
-
-template <std::ranges::range ActionRange>
-CatToken& CatToken::withMoqtActionsDynamic(const ActionRange& actions,
-                                           MoqtCompoundMatch namespace_match,
-                                           MoqtCompoundMatch track_match) {
-  auto& moqt_claims = extended.getMoqtClaims();
-  moqt_claims.addScope(actions, std::move(namespace_match),
-                       std::move(track_match));
+CatToken& CatToken::withMoqtScope(const ActionRange& actions,
+                                  std::optional<MoqtNamespaceMatch> ns,
+                                  std::optional<MoqtBinaryMatch> track) {
+  extended.getMoqtClaims().addScope(actions, std::move(ns), std::move(track));
   return *this;
 }
 
 template <int... Actions>
-CatToken& CatToken::withMoqtActions(MoqtBinaryMatch namespace_match,
-                                    MoqtBinaryMatch track_match) {
-  auto& moqt_claims = extended.getMoqtClaims();
-  moqt_claims.template addCompileTimeScope<Actions...>(
-      std::move(namespace_match), std::move(track_match));
-  return *this;
-}
-
-template <int... Actions>
-CatToken& CatToken::withMoqtActions(MoqtCompoundMatch namespace_match,
-                                    MoqtCompoundMatch track_match) {
-  auto& moqt_claims = extended.getMoqtClaims();
-  moqt_claims.template addCompileTimeScope<Actions...>(
-      std::move(namespace_match), std::move(track_match));
+CatToken& CatToken::withMoqtActions(std::optional<MoqtNamespaceMatch> ns,
+                                    std::optional<MoqtBinaryMatch> track) {
+  static_assert(sizeof...(Actions) > 0, "at least one action required");
+  static_assert((moqt_actions::is_valid_action(Actions) && ...),
+                "All actions must be valid MOQT actions");
+  constexpr std::array<int, sizeof...(Actions)> actions{Actions...};
+  extended.getMoqtClaims().addScope(actions, std::move(ns), std::move(track));
   return *this;
 }
 
@@ -507,7 +448,7 @@ inline CatToken create_geo_token(const std::string& issuer,
   if (!coord.has_value()) {
     throw std::invalid_argument("Failed to create valid geographic coordinate");
   }
-  token.cat.catgeocoord = coord.value();
+  token.cat.catgeocoord = std::vector<GeoCoordinate>{coord.value()};
 
   return token;
 }
@@ -535,7 +476,7 @@ CatToken create_geo_token_fixed(const std::string& issuer,
   GeoCoordinate coord;
   coord.lat = lat;
   coord.lon = lon;
-  token.cat.catgeocoord = coord;
+  token.cat.catgeocoord = std::vector<GeoCoordinate>{coord};
 
   return token;
 }
@@ -586,7 +527,11 @@ class CatTokenBuilder {
   CatTokenBuilder& alpn(std::vector<std::vector<uint8_t>> protocols);
   CatTokenBuilder& headerMatches(CatHostHeaderMatchList h);
   CatTokenBuilder& countries(const std::vector<std::string>& iso3166);
+  /// Bind to a DPoP key by RFC 7638 JWK thumbprint (`cnf.jkt`).
   CatTokenBuilder& dpopThumbprint(std::vector<uint8_t> jkt);
+  /// Bind to a DPoP key by RFC 9679 COSE Key Thumbprint (`cnf.ckt`), the
+  /// draft-ietf-moq-c4m preferred method (`DpopProofSigner::ckt()`).
+  CatTokenBuilder& dpopCkt(std::span<const uint8_t> ckt);
   [[nodiscard]] CatToken build();
 };
 
@@ -674,13 +619,14 @@ inline CatTokenBuilder& CatTokenBuilder::subject(const std::string& sub) {
 
 inline CatTokenBuilder& CatTokenBuilder::geoCoordinate(
     double lat, double lon, std::optional<double> radius) {
-  // Builder path uses the validating factory: an out-of-range coord is
-  // silently dropped rather than committed. `CatToken::withGeoCoordinate`
-  // takes the raw ctor for callers that have already validated.
+  // An out-of-range zone is an error: silently dropping it would issue a
+  // token without the restriction the caller asked for.
   auto coord = GeoCoordinate::createSafe(lat, lon, radius);
-  if (coord.has_value()) {
-    token_.cat.catgeocoord = coord.value();
+  if (!coord.has_value()) {
+    throw InvalidClaimValueError("catgeocoord zone out of range");
   }
+  if (!token_.cat.catgeocoord) token_.cat.catgeocoord.emplace();
+  token_.cat.catgeocoord->push_back(*coord);
   return *this;
 }
 
@@ -727,6 +673,13 @@ inline CatTokenBuilder& CatTokenBuilder::dpopThumbprint(
     std::vector<uint8_t> jkt) {
   CatConfirmation cnf;
   cnf.jkt = std::move(jkt);
+  token_.withConfirmation(std::move(cnf));
+  return *this;
+}
+
+inline CatTokenBuilder& CatTokenBuilder::dpopCkt(std::span<const uint8_t> ckt) {
+  CatConfirmation cnf;
+  cnf.ckt = std::vector<uint8_t>(ckt.begin(), ckt.end());
   token_.withConfirmation(std::move(cnf));
   return *this;
 }

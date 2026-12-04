@@ -57,7 +57,7 @@ static CatToken CreateComplexToken() {
     por.identifier = {0x0A, 0x0B, 0x0C, 0x0D};
 
     CatConfirmation cnf;
-    cnf.jkt = {0xAA, 0xBB, 0xCC, 0xDD};
+    cnf.jkt = std::vector<uint8_t>(32, 0xAA);  // SHA-256 thumbprint size
 
     CatDpopSettings dpop;
     dpop.window_seconds = 300;
@@ -69,8 +69,10 @@ static CatToken CreateComplexToken() {
     CatRequestDirective req_claim;
     req_claim.raw = {'r', 'e', 'q'};
 
-    CatNipEntry nip_a{.tag = 260, .value = {0xC0, 0xA8, 0x01, 0x64}};
-    CatNipEntry nip_b{.tag = 260, .value = {0x0A, 0x00, 0x00, 0x00}};
+    // RFC 9164 address (tag 52) and prefix, as the decoder requires.
+    CatNipEntry nip_a{.tag = kRfc9164IPv4Tag, .value = {0xC0, 0xA8, 0x01, 0x64}};
+    CatNipEntry nip_b =
+        CatNipEntry::prefix(kRfc9164IPv4Tag, {0x0A, 0x00, 0x00, 0x00}, 8);
 
     return CatToken()
         .withIssuer("https://auth.example.com")

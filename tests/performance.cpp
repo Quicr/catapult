@@ -38,7 +38,7 @@ struct TestFixture {
 
         MoqtClaims moqt;
         std::vector<int> actions = {moqt_actions::PUBLISH, moqt_actions::SUBSCRIBE};
-        moqt.addScope(actions, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
+        moqt.addScope(actions);
         base_token.extended.setMoqtClaims(std::move(moqt));
 
         HmacSha256Algorithm hmac(hmac_key);
@@ -122,9 +122,15 @@ TEST_CASE("MOQT authorization check throughput", "[performance][moqt]") {
     std::vector<int> pub = {moqt_actions::PUBLISH};
     std::vector<int> sub = {moqt_actions::SUBSCRIBE};
     std::vector<int> fetch = {moqt_actions::FETCH};
-    moqt.addScope(pub, MoqtBinaryMatch::exact("live"), MoqtBinaryMatch::any());
-    moqt.addScope(sub, MoqtBinaryMatch::any(), MoqtBinaryMatch::prefix("public-"));
-    moqt.addScope(fetch, MoqtBinaryMatch::prefix("vod-"), MoqtBinaryMatch::any());
+    moqt.addScope(pub, MoqtNamespaceMatch::exactly({"live"}));
+    moqt.addScope(sub, MoqtNamespaceMatch({MoqtBinaryMatch::prefix("")}, false),
+                  MoqtBinaryMatch::prefix("public-"));
+    moqt.addScope(fetch, MoqtNamespaceMatch({MoqtBinaryMatch::prefix("vod-")}, false));
+
+    MoqtTrackNamespace live{"live"};
+    MoqtTrackNamespace any_ns{"any-ns"};
+    std::vector<std::string> tracks;
+    for (int t = 0; t < 100; ++t) tracks.push_back("track-" + std::to_string(t));
 
     constexpr size_t iterations = 1000000;
     size_t authorized = 0;
@@ -132,10 +138,12 @@ TEST_CASE("MOQT authorization check throughput", "[performance][moqt]") {
     auto start = std::chrono::high_resolution_clock::now();
 
     for (size_t i = 0; i < iterations; ++i) {
-        if (moqt.isAuthorized(moqt_actions::PUBLISH, "live", "track-" + std::to_string(i % 100))) {
+        if (moqt.isAuthorized(moqt_actions::PUBLISH, live.view(),
+                              moqtBytes(tracks[i % 100]))) {
             ++authorized;
         }
-        if (moqt.isAuthorized(moqt_actions::SUBSCRIBE, "any-ns", "public-track")) {
+        if (moqt.isAuthorized(moqt_actions::SUBSCRIBE, any_ns.view(),
+                              moqtBytes("public-track"))) {
             ++authorized;
         }
     }
@@ -152,75 +160,73 @@ TEST_CASE("MOQT authorization check throughput", "[performance][moqt]") {
     REQUIRE(ops_per_sec > 1000000);  // Expect >1M ops/sec for in-memory checks
 }
 
+namespace {
+
+struct DpopRequest {
+    MoqtTrackNamespace ns{"ns"};
+    std::string track = "track";
+    MoqtRequest view() const {
+        return {moqt_actions::PUBLISH, ns.view(), moqtBytes(track)};
+    }
+};
+
+double opsPerSec(size_t n, std::chrono::high_resolution_clock::time_point start) {
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::high_resolution_clock::now() - start)
+                  .count();
+    return (n * 1000.0) / static_cast<double>(ms > 0 ? ms : 1);
+}
+
+}  // namespace
+
 TEST_CASE("DPoP proof generation throughput", "[performance][dpop]") {
-    auto algo = std::make_unique<Es256Algorithm>();
-    DpopKeyPair keys(std::move(algo));
+    auto signer = DpopProofSigner::generate(ALG_ES256);
+    DpopRequest req;
+    const std::vector<uint8_t> token = {1, 2, 3, 4};
 
     constexpr size_t iterations = 10000;
     size_t generated = 0;
-
     auto start = std::chrono::high_resolution_clock::now();
-
     for (size_t i = 0; i < iterations; ++i) {
-        auto jti = moqt_dpop::generate_jti();
-        auto proof = keys.generate_proof(moqt_actions::PUBLISH, "ns", "track", "relay:4433", jti);
-        if (!proof.serialize().empty()) {
-            ++generated;
-        }
+        if (!signer.createProof(req.view(), token).empty()) ++generated;
     }
-
-    auto end = std::chrono::high_resolution_clock::now();
-    auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-    double ops_per_sec = (iterations * 1000.0) / duration_ms;
-
-    INFO("DPoP proofs generated: " << iterations);
-    INFO("Duration: " << duration_ms << " ms");
-    INFO("Throughput: " << ops_per_sec << " ops/sec");
-
+    double ops = opsPerSec(iterations, start);
+    INFO("Throughput: " << ops << " ops/sec");
     REQUIRE(generated == iterations);
-    REQUIRE(ops_per_sec > 500);  // Expect >500 ops/sec
+    REQUIRE(ops > 500);
 }
 
 TEST_CASE("DPoP proof validation throughput", "[performance][dpop]") {
-    auto algo = std::make_unique<Es256Algorithm>();
-    DpopKeyPair keys(std::move(algo));
-    std::string thumbprint = keys.get_public_key_thumbprint();
-
-    DpopValidationSettings settings;
-    settings.set_window(std::chrono::seconds{300});
-    settings.set_jti_processing(false);  // Disable JTI replay check for throughput test
-    DpopProofValidator validator(settings);
-    // Mandatory signature verification: configure the verifier bound to the
-    // key pair used to sign proofs below.
-    validator.set_cwt_verifier(&keys.get_algorithm());
-
-    auto jti = moqt_dpop::generate_jti();
-    auto proof = keys.generate_proof(moqt_actions::PUBLISH, "ns", "track", "relay:4433", jti);
-    std::string proof_str = proof.serialize();
-    std::string expected_uri = moqt_dpop::construct_moqt_uri("relay:4433", "ns", "track");
+    auto signer = DpopProofSigner::generate(ALG_ES256);
+    DpopRequest req;
+    const std::vector<uint8_t> token = {1, 2, 3, 4};
+    CatConfirmation cnf;
+    auto ckt = signer.ckt();
+    cnf.ckt = std::vector<uint8_t>(ckt.begin(), ckt.end());
 
     constexpr size_t iterations = 10000;
-    size_t valid = 0;
-
-    auto start = std::chrono::high_resolution_clock::now();
-
+    std::vector<std::vector<uint8_t>> proofs;
+    proofs.reserve(iterations);
     for (size_t i = 0; i < iterations; ++i) {
-        auto deserialized = DpopProof::deserialize(proof_str);
-        if (validator.validate_proof(deserialized, moqt_actions::PUBLISH, expected_uri, thumbprint)) {
+        proofs.push_back(signer.createProof(req.view(), token));
+    }
+
+    // Throughput from a single key: disable the per-key rate limit.
+    DpopValidatorConfig unlimited;
+    unlimited.per_key_proofs_per_second = 0;
+    DpopProofValidator validator(unlimited);
+    size_t valid = 0;
+    auto start = std::chrono::high_resolution_clock::now();
+    for (size_t i = 0; i < iterations; ++i) {
+        if (validator.validate(proofs[i], token, cnf, std::nullopt, req.view()) ==
+            DpopError::Ok) {
             ++valid;
         }
     }
-
-    auto end = std::chrono::high_resolution_clock::now();
-    auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-    double ops_per_sec = (iterations * 1000.0) / duration_ms;
-
-    INFO("DPoP validations: " << iterations);
-    INFO("Duration: " << duration_ms << " ms");
-    INFO("Throughput: " << ops_per_sec << " ops/sec");
-
+    double ops = opsPerSec(iterations, start);
+    INFO("Throughput: " << ops << " ops/sec");
     REQUIRE(valid == iterations);
-    REQUIRE(ops_per_sec > 500);  // Expect >500 ops/sec
+    REQUIRE(ops > 500);
 }
 
 TEST_CASE("Token creation throughput", "[performance][creation]") {
@@ -258,161 +264,110 @@ TEST_CASE("Token creation throughput", "[performance][creation]") {
     REQUIRE(ops_per_sec > 500);  // Expect >500 ops/sec
 }
 
-TEST_CASE("End-to-end relay validation throughput", "[performance][e2e]") {
-    // Setup: auth server keys
-    auto [auth_priv, auth_pub] = Es256Algorithm::generateSecureKeyPair();
-    Es256Algorithm auth_signer(auth_priv, auth_pub);
-    Es256Algorithm auth_verifier(auth_pub);
+namespace {
 
-    // Setup: client DPoP keys
-    auto client_algo = std::make_unique<Es256Algorithm>();
-    DpopKeyPair client_keys(std::move(client_algo));
+struct E2eSetup {
+    std::vector<uint8_t> auth_pub;
+    std::unique_ptr<Es256Algorithm> auth_verifier;
+    DpopProofSigner client = DpopProofSigner::generate(ALG_ES256);
+    std::vector<uint8_t> token_bytes;
+    DpopRequest req;
 
-    // Create token. Thumbprint is a hex string; bind via cnf.kid (§4.6.9).
-    auto token = CatToken::builder()
-        .issuer("auth.example.com")
-        .audience("relay.example.com")
-        .expiresIn(std::chrono::hours{1})
-        .build();
-    {
+    E2eSetup() {
+        auto [priv, pub] = Es256Algorithm::generateSecureKeyPair();
+        auth_pub = pub;
+        Es256Algorithm signer(priv, pub);
+        auth_verifier = std::make_unique<Es256Algorithm>(auth_pub);
+
+        auto token = CatToken::builder()
+            .issuer("auth.example.com")
+            .audience("relay.example.com")
+            .expiresIn(std::chrono::hours{1})
+            .build();
         CatConfirmation cnf;
-        cnf.kid = client_keys.get_public_key_thumbprint();
+        auto ckt = client.ckt();
+        cnf.ckt = std::vector<uint8_t>(ckt.begin(), ckt.end());
         token.dpop.cnf = std::move(cnf);
+        token.withMoqtScope(std::vector<int>{moqt_actions::PUBLISH},
+                            MoqtNamespaceMatch::exactly({"ns"}));
+        Cwt cwt(ALG_ES256, token);
+        token_bytes = cwt.createCwt(CwtMode::Signed, signer);
     }
 
-    MoqtClaims moqt;
-    std::vector<int> pub = {moqt_actions::PUBLISH};
-    moqt.addScope(pub, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
-    token.extended.setMoqtClaims(std::move(moqt));
+    PolicyContext ctx(const std::vector<uint8_t>& proof) const {
+        PolicyContext c;
+        c.presented_token = std::span<const uint8_t>(token_bytes);
+        c.dpop_proof_bytes = std::span<const uint8_t>(proof);
+        c.moqt_action = moqt_actions::PUBLISH;
+        c.moqt_namespace = req.ns.view();
+        c.moqt_track = moqtBytes(req.track);
+        return c;
+    }
+};
 
-    Cwt cwt(ALG_ES256, token);
-    std::string token_str = cwt.createCwtBase64(CwtMode::Signed, auth_signer);
+}  // namespace
 
-    DpopValidationSettings dpop_settings;
-    dpop_settings.set_window(std::chrono::seconds{300});
-    DpopProofValidator dpop_validator(dpop_settings);
-    dpop_validator.set_cwt_verifier(&client_keys.get_algorithm());
+TEST_CASE("End-to-end relay validation throughput", "[performance][e2e]") {
+    E2eSetup e;
+    DpopValidatorConfig unlimited;  // single-key throughput test
+    unlimited.per_key_proofs_per_second = 0;
+    auto dpop = std::make_shared<DpopProofValidator>(unlimited);
+    CatTokenValidator validator;
+    validator.withDpopValidator(dpop);
 
-    // Pre-generate proofs (client does this, not relay)
-    constexpr size_t iterations = 100000;
-    std::vector<DpopProof> proofs;
+    constexpr size_t iterations = 20000;
+    std::vector<std::vector<uint8_t>> proofs;
     proofs.reserve(iterations);
     for (size_t i = 0; i < iterations; ++i) {
-        auto jti = moqt_dpop::generate_jti();
-        proofs.push_back(client_keys.generate_proof(moqt_actions::PUBLISH, "ns", "track", "relay:4433", jti));
+        proofs.push_back(e.client.createProof(e.req.view(), e.token_bytes));
     }
 
     size_t authorized = 0;
-    std::string expected_uri = moqt_dpop::construct_moqt_uri("relay:4433", "ns", "track");
-
     auto start = std::chrono::high_resolution_clock::now();
-
     for (size_t i = 0; i < iterations; ++i) {
-        // Relay validation only (no proof generation)
-        auto validated = Cwt::validateCwtBase64(token_str, auth_verifier);
-
-        if (validated.payload.extended.hasMoqtClaims()) {
-            const auto* moqt_claims = validated.payload.extended.getMoqtClaimsReadOnly();
-            if (moqt_claims->isAuthorized(moqt_actions::PUBLISH, "ns", "track")) {
-                const auto& cnf = validated.payload.dpop.cnf;
-                if (cnf.has_value() && cnf->kid.has_value() &&
-                    dpop_validator.validate_proof(proofs[i], moqt_actions::PUBLISH, expected_uri,
-                            cnf->kid.value())) {
-                    ++authorized;
-                }
-            }
+        // Full relay path: issuer signature, claims, DPoP, scopes.
+        auto cwt = Cwt::validateCwt(e.token_bytes, *e.auth_verifier);
+        if (validator.tryValidate(cwt.payload, e.ctx(proofs[i])) ==
+            CatErrorCode::SUCCESS) {
+            ++authorized;
         }
     }
-
-    auto end = std::chrono::high_resolution_clock::now();
-    auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-    double ops_per_sec = (iterations * 1000.0) / duration_ms;
-
-    INFO("E2E validations: " << iterations);
-    INFO("Duration: " << duration_ms << " ms");
-    INFO("Throughput: " << ops_per_sec << " ops/sec");
-
+    double ops = opsPerSec(iterations, start);
+    INFO("Throughput: " << ops << " ops/sec");
     REQUIRE(authorized == iterations);
-    REQUIRE(ops_per_sec > 1000);  // Expect >1000 relay validations/sec
+    REQUIRE(ops > 1000);
 }
 
 TEST_CASE("End-to-end relay validation with token cache", "[performance][e2e][cache]") {
-    // Setup: auth server keys
-    auto [auth_priv, auth_pub] = Es256Algorithm::generateSecureKeyPair();
-    Es256Algorithm auth_signer(auth_priv, auth_pub);
-    Es256Algorithm auth_verifier(auth_pub);
+    // The relay verifies the issuer signature once per connection and reuses
+    // the decoded token; every MOQT action still pays a DPoP verification.
+    E2eSetup e;
+    DpopValidatorConfig unlimited;  // single-key throughput test
+    unlimited.per_key_proofs_per_second = 0;
+    auto dpop = std::make_shared<DpopProofValidator>(unlimited);
+    CatTokenValidator validator;
+    validator.withDpopValidator(dpop);
+    auto cached = Cwt::validateCwt(e.token_bytes, *e.auth_verifier);
 
-    // Setup: client DPoP keys
-    auto client_algo = std::make_unique<Es256Algorithm>();
-    DpopKeyPair client_keys(std::move(client_algo));
-
-    // Create token. Thumbprint is a hex string; bind via cnf.kid (§4.6.9).
-    auto token = CatToken::builder()
-        .issuer("auth.example.com")
-        .audience("relay.example.com")
-        .expiresIn(std::chrono::hours{1})
-        .build();
-    {
-        CatConfirmation cnf;
-        cnf.kid = client_keys.get_public_key_thumbprint();
-        token.dpop.cnf = std::move(cnf);
-    }
-
-    MoqtClaims moqt;
-    std::vector<int> pub = {moqt_actions::PUBLISH};
-    moqt.addScope(pub, MoqtBinaryMatch::any(), MoqtBinaryMatch::any());
-    token.extended.setMoqtClaims(std::move(moqt));
-
-    Cwt cwt(ALG_ES256, token);
-    std::string token_str = cwt.createCwtBase64(CwtMode::Signed, auth_signer);
-
-    DpopValidationSettings dpop_settings;
-    dpop_settings.set_window(std::chrono::seconds{300});
-    DpopProofValidator dpop_validator(dpop_settings);
-    dpop_validator.set_cwt_verifier(&client_keys.get_algorithm());
-
-    // Pre-generate proofs
-    constexpr size_t iterations = 100000;
-    std::vector<DpopProof> proofs;
+    constexpr size_t iterations = 20000;
+    std::vector<std::vector<uint8_t>> proofs;
     proofs.reserve(iterations);
     for (size_t i = 0; i < iterations; ++i) {
-        auto jti = moqt_dpop::generate_jti();
-        proofs.push_back(client_keys.generate_proof(moqt_actions::PUBLISH, "ns", "track", "relay:4433", jti));
+        proofs.push_back(e.client.createProof(e.req.view(), e.token_bytes));
     }
-
-    // Simulate token cache: validate once, reuse the result
-    auto cached_token = Cwt::validateCwtBase64(token_str, auth_verifier);
-    const auto* cached_moqt = cached_token.payload.extended.getMoqtClaimsReadOnly();
-    const std::string& cached_thumbprint = cached_token.payload.dpop.cnf->kid.value();
 
     size_t authorized = 0;
-    std::string expected_uri = moqt_dpop::construct_moqt_uri("relay:4433", "ns", "track");
-
     auto start = std::chrono::high_resolution_clock::now();
-
     for (size_t i = 0; i < iterations; ++i) {
-        // Cached validation: skip CWT signature verification
-        if (cached_moqt->isAuthorized(moqt_actions::PUBLISH, "ns", "track")) {
-            if (dpop_validator.validate_proof(proofs[i], moqt_actions::PUBLISH, expected_uri,
-                    cached_thumbprint)) {
-                ++authorized;
-            }
+        if (validator.tryValidate(cached.payload, e.ctx(proofs[i])) ==
+            CatErrorCode::SUCCESS) {
+            ++authorized;
         }
     }
-
-    auto end = std::chrono::high_resolution_clock::now();
-    auto duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-    double ops_per_sec = (iterations * 1000.0) / duration_ms;
-
-    INFO("Cached E2E validations: " << iterations);
-    INFO("Duration: " << duration_ms << " ms");
-    INFO("Throughput: " << ops_per_sec << " ops/sec");
-
+    double ops = opsPerSec(iterations, start);
+    INFO("Throughput: " << ops << " ops/sec");
     REQUIRE(authorized == iterations);
-    // CWT-cache eliminates issuer signature checks, but each DPoP proof still
-    // requires a full ECDSA verification per CTA-5007-B §4.6.9. Target reflects
-    // real per-proof crypto work — do not raise this without also weakening
-    // DPoP proof-of-possession guarantees. Additionally, stricter CBOR claim
-    // parsing (C-05 fix) adds per-token overhead.
-    REQUIRE(ops_per_sec > 10000);
+    // Each action is one ECDSA P-256 verification plus parsing; the target
+    // reflects that real per-proof crypto cost.
+    REQUIRE(ops > 5000);
 }

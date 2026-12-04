@@ -221,11 +221,14 @@ struct CatProofOfPossession {
 // CAT `catreplay` — replay-protection mode enum
 // ---------------------------------------------------------------------------
 
-/// CTA-5007-B §4.6.9 replay-protection modes.
+/// CTA-5007-B §4.6.9 replay-protection modes, as interpreted for MOQT by
+/// draft-ietf-moq-c4m §"Replay Protection without DPoP".
 enum class CatReplayMode : uint32_t {
-  None = 0,            ///< Recipient MAY replay
-  RejectOnReplay = 1,  ///< Recipient MUST reject duplicate CTI
-  RevokeOnReplay = 2,  ///< Recipient MUST revoke on duplicate CTI
+  None = 0,            ///< No replay protection
+  RejectOnReplay = 1,  ///< MOQT: single connection — cti bound to the first
+                       ///< connection; reuse there is allowed, elsewhere not
+  RevokeOnReplay = 2,  ///< Implementation-defined; here: single use, and a
+                       ///< replay revokes the cti
 };
 
 // ---------------------------------------------------------------------------
@@ -241,12 +244,47 @@ inline constexpr std::size_t kRfc9164IPv4Bytes = 4;
 /// Expected raw-address length in bytes for the RFC 9164 IPv6 tag.
 inline constexpr std::size_t kRfc9164IPv6Bytes = 16;
 
-/// One entry of `catnip`. `tag` is the CBOR tag identifier assigned by the
-/// draft (e.g. IPv4/IPv6/ASN); `value` is the tagged byte string. Consumers
-/// MUST NOT interpret the value without checking the tag.
+/// One entry of `catnip` (CTA-5007-B): an IP address, an IP prefix
+/// (RFC 9164 tagged `[prefix-length, address-bytes]`), an ASN, or an
+/// inclusive ASN range. A request satisfies `catnip` when it matches any
+/// entry.
 struct CatNipEntry {
-  uint64_t tag = 0;
-  std::vector<uint8_t> value;
+  enum class Kind : uint8_t { Address, Prefix, Asn, AsnRange };
+
+  uint64_t tag = 0;            ///< 52 (IPv4) or 54 (IPv6) for IP kinds
+  std::vector<uint8_t> value;  ///< full-length address (prefix: zero-padded)
+  Kind kind = Kind::Address;
+  uint8_t prefix_len = 0;  ///< Prefix only
+  uint32_t asn_lo = 0;     ///< Asn / AsnRange
+  uint32_t asn_hi = 0;     ///< AsnRange (== asn_lo for Asn)
+
+  static CatNipEntry prefix(uint64_t tag, std::vector<uint8_t> address,
+                            uint8_t len) {
+    CatNipEntry e{tag, std::move(address)};
+    e.kind = Kind::Prefix;
+    e.prefix_len = len;
+    return e;
+  }
+  static CatNipEntry asn(uint32_t n) {
+    CatNipEntry e;
+    e.kind = Kind::Asn;
+    e.asn_lo = e.asn_hi = n;
+    return e;
+  }
+  static CatNipEntry asnRange(uint32_t lo, uint32_t hi) {
+    CatNipEntry e;
+    e.kind = Kind::AsnRange;
+    e.asn_lo = lo;
+    e.asn_hi = hi;
+    return e;
+  }
+
+  /// Throws `InvalidClaimValueError` unless the entry is one the decoder
+  /// accepts: RFC 9164 tag 52 (IPv4) or 54 (IPv6) with a full-length
+  /// address, a prefix length within the address and no bits set past it,
+  /// or an ASN range with `lo <= hi`. The builder and the encoder call it,
+  /// so no token is issued that a relay would refuse to parse.
+  void validate() const;
 };
 
 // ---------------------------------------------------------------------------
@@ -303,23 +341,34 @@ struct CatHostHeaderMatchList {
 // RFC 8747 `cnf` — confirmation claim
 // ---------------------------------------------------------------------------
 
+/// `cnf` confirmation-method labels.
+namespace cnf_labels {
+inline constexpr int64_t COSE_KEY = 1;  ///< RFC 8747 §3.2 COSE_Key
+inline constexpr int64_t KID = 3;       ///< RFC 8747 §3.4 key identifier
+inline constexpr int64_t CKT = 5;       ///< RFC 9679 COSE Key Thumbprint
+inline constexpr int64_t JKT = 323;     ///< CTA-5007-B JWK SHA-256 thumbprint
+}  // namespace cnf_labels
+
 /**
- * @brief RFC 8747 §3.1 confirmation claim.
+ * @brief RFC 8747 `cnf` confirmation claim.
  *
- * Common forms carried today:
- *  - `jkt`  (label 3): SHA-256 thumbprint of a JWK (byte string).
- *  - `kid`  (label 3): key identifier when `jwk` is absent.
- *  - raw thumbprint bytes: used when a JWK is referenced by digest only.
- *
- * We currently model the two forms most CAT deployments emit. Additional
- * forms (`jwk`, `x5u`) round-trip as opaque map bytes in `raw` and can be
- * introspected via [[cnf-jwk-decoding]].
+ * draft-ietf-moq-c4m §"Token Binding": relays MUST support `ckt` and SHOULD
+ * support `jkt`. A COSE_Key confirmation is treated as equivalent to the
+ * `ckt` of that key. `kid` is decoded but cannot be enforced by the library
+ * (it needs an out-of-band key lookup), so a token bound only by `kid` fails
+ * DPoP validation closed. Any other confirmation method is rejected at decode
+ * time: the token is bound to a key we cannot check.
  */
 struct CatConfirmation {
-  std::optional<std::vector<uint8_t>> jkt;  ///< JWK SHA-256 thumbprint
-  std::optional<std::string> kid;           ///< key identifier
-  std::optional<std::vector<uint8_t>>
-      raw;  ///< opaque map bytes for unknown forms
+  std::optional<std::vector<uint8_t>> ckt;       ///< 32-byte SHA-256
+  std::optional<std::vector<uint8_t>> jkt;       ///< 32-byte SHA-256
+  std::optional<std::vector<uint8_t>> kid;       ///< opaque key id
+  std::optional<std::vector<uint8_t>> cose_key;  ///< encoded COSE_Key
+
+  /// True when the claim names a key the DPoP validator can check.
+  [[nodiscard]] bool hasVerifiableKey() const noexcept {
+    return ckt.has_value() || jkt.has_value() || cose_key.has_value();
+  }
 };
 
 // ---------------------------------------------------------------------------
@@ -327,21 +376,23 @@ struct CatConfirmation {
 // ---------------------------------------------------------------------------
 
 /**
- * @brief draft-ietf-moq-c4m-01 `catdpop` — DPoP proof requirements delivered
- *        inside a CAT token. Wire form is a CBOR map with integer labels:
+ * @brief CTA-5007-B §4.8 `catdpop` — DPoP proof requirements carried in the
+ *        token (draft-ietf-moq-c4m §"Token Binding").
  *
- *        - `0`: window-seconds (uint) — DPoP proof acceptance window.
- *        - `1`: honor_jti (bool)     — whether the resource server MUST
- *          track replay of the proof `jti` for the duration of the window.
+ *        - `-1`: crit — keys the recipient MUST understand.
+ *        - `0`: window (uint seconds, > 0) — proof `iat` freshness window;
+ *          the relay default applies when absent.
+ *        - `1`: jti (uint 0/1; a CBOR bool is also accepted) — whether the
+ *          relay MUST perform `cti` replay detection on proofs.
  *
- *        See draft-ietf-moq-c4m-01 §"CAT-DPoP Claim" for authoritative
- *        semantics. Additional map labels are reserved for future draft
- *        revisions; unknown labels are ignored on decode.
+ *        Unknown keys are ignored unless listed in `crit`; a critical key
+ *        this library does not implement rejects the token.
  */
 struct CatDpopSettings {
-  std::optional<int64_t> window_seconds;    ///< label 0: DPoP acceptance window
-  std::optional<bool> honor_jti;            ///< label 1: replay-track the jti
-  std::optional<std::vector<uint8_t>> raw;  ///< opaque residual bytes
+  std::optional<int64_t> window_seconds;  ///< label 0: DPoP acceptance window
+  std::optional<bool> honor_jti;          ///< label 1: replay-detect proof cti
+  std::optional<std::vector<int64_t>> crit;  ///< label -1: must-understand keys
+  std::optional<std::vector<uint8_t>> raw;   ///< opaque residual bytes
 };
 
 // ---------------------------------------------------------------------------
@@ -492,7 +543,9 @@ struct CatClaims {
   std::optional<std::vector<std::vector<uint8_t>>> catalpn;  ///< ALPN byte strs
   std::optional<CatHostHeaderMatchList> cath;                ///< header matches
   std::optional<std::vector<std::string>> catgeoiso3166;
-  std::optional<GeoCoordinate> catgeocoord;  ///< [lat, lon, radius]
+  /// CTA-5007-B `catgeocoord`: one or more zones `[lat, lon, ?radius]`; the
+  /// request must fall inside any of them.
+  std::optional<std::vector<GeoCoordinate>> catgeocoord;
   std::optional<GeohashClaimValue> geohash;
   std::optional<GeoAltitude> catgeoalt;        ///< [alt, ?deviation]
   std::optional<std::vector<uint8_t>> cattpk;  ///< pubkey thumbprint

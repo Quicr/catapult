@@ -20,6 +20,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "internal/keyed_hash.hpp"
 #include "store_capabilities.hpp"
 
 namespace catapult {
@@ -71,8 +72,11 @@ class ReplayStore {
    *   enforced here — callers should validate size upstream if needed).
    * @param now Caller's current timestamp. Passed in so the validator's
    *   sense of "now" and the store's sense of "now" cannot drift.
-   * @param window Replay window: a jti seen within this many seconds ago
-   *   is a replay.
+   * @param window How long this entry must be retained: until
+   *   `now + window`, a second admission of `jti` is a replay. Windows may
+   *   differ per call (e.g. per-token DPoP windows); implementations MUST
+   *   honour each entry's own retention and MUST NOT expire it early
+   *   because a later call used a shorter window.
    * @return `Admitted` if `jti` is fresh (and recorded);
    *         `Replay` if `jti` was already recorded within the window;
    *         `StoreExhausted` if the store is at capacity and cannot record
@@ -84,7 +88,11 @@ class ReplayStore {
                                   std::chrono::seconds window) = 0;
 
   /**
-   * @brief Drop entries older than `now - window`.
+   * @brief Drop entries whose retention has elapsed.
+   *
+   * `window` is an upper bound on any retention the caller has used; it
+   * lets backends that only store admission times purge safely.
+   * Backends that store a per-entry expiry may ignore it.
    *
    * Optional maintenance hook. `admit()` implementations are expected to
    * perform their own housekeeping; this is exposed so operators can drive
@@ -216,9 +224,14 @@ class InMemoryReplayStore final : public ReplayStore {
 
   struct Shard {
     mutable std::mutex mu;
-    std::unordered_map<std::string, std::chrono::system_clock::time_point>
+    // jti -> expiry (admission time + that call's window).
+    std::unordered_map<std::string, std::chrono::system_clock::time_point,
+                       internal::KeyedStringHash, std::equal_to<>>
         entries;
     std::size_t admits_since_cleanup = 0;
+    // Last exhaustive sweep at capacity; limits full scans to one per
+    // second so a store kept full cannot make every admit O(n).
+    std::chrono::system_clock::time_point last_full_sweep{};
     std::size_t max_entries = 0;
 
     void purgeExpiredLocked(std::chrono::system_clock::time_point now,

@@ -40,10 +40,12 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "error.hpp"
 
@@ -99,6 +101,22 @@ class KeyResolver {
    */
   virtual const CryptographicAlgorithm& resolve(std::string_view kid,
                                                 int64_t alg) const = 0;
+
+  /**
+   * @brief May the key registered for (kid, alg) sign tokens for `iss`?
+   *
+   * Called by `Cwt::validateCwt(bytes, resolver)` after the signature has
+   * verified. In a key set shared by several issuers, binding each key to
+   * its issuer stops one tenant's key from minting tokens that claim to come
+   * from another. The default allows any issuer.
+   */
+  virtual bool allowsIssuer(std::string_view kid, int64_t alg,
+                            std::optional<std::string_view> iss) const {
+    (void)kid;
+    (void)alg;
+    (void)iss;
+    return true;
+  }
 };
 
 /**
@@ -142,11 +160,16 @@ class StaticKeyResolver final : public KeyResolver {
    *   rotate signing algorithms without changing key material).
    * @param algorithm Verifier. Ownership is shared with the resolver.
    */
+  /// Register a verification key. When `issuers` is non-empty, tokens
+  /// verified with this key must carry an `iss` from that list.
   void add(std::string kid, int64_t alg,
-           std::shared_ptr<const CryptographicAlgorithm> algorithm);
+           std::shared_ptr<const CryptographicAlgorithm> algorithm,
+           std::vector<std::string> issuers = {});
 
   const CryptographicAlgorithm& resolve(std::string_view kid,
                                         int64_t alg) const override;
+  bool allowsIssuer(std::string_view kid, int64_t alg,
+                    std::optional<std::string_view> iss) const override;
 
   /**
    * @brief Number of registered (kid, alg) entries.
@@ -175,9 +198,11 @@ class StaticKeyResolver final : public KeyResolver {
     }
   };
 
-  std::unordered_map<Key, std::shared_ptr<const CryptographicAlgorithm>,
-                     KeyHash>
-      entries_;
+  struct Entry {
+    std::shared_ptr<const CryptographicAlgorithm> algorithm;
+    std::vector<std::string> issuers;  ///< empty: any issuer
+  };
+  std::unordered_map<Key, Entry, KeyHash> entries_;
 };
 
 }  // namespace catapult

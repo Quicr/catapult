@@ -2,7 +2,7 @@
  * @file authorization_policy.cpp
  * @brief Tests for the AuthorizationPolicyHook enforcement contract.
  *
- * The library-side rule: any token carrying `catpor`, `catdpop`, `catif`,
+ * The library-side rule: any token carrying `catpor`, `catif`,
  * `catr`, `catgeoiso3166`, `geohash`, or `catgeoalt` MUST be rejected
  * unless an operator-supplied policy has explicitly accepted the claim.
  * Silently admitting would let a misconfigured relay believe it was
@@ -41,7 +41,6 @@ CatToken baseToken() {
 class RecordingPolicy final : public AuthorizationPolicyHook {
  public:
   bool por_seen = false;
-  bool dpop_seen = false;
   bool if_seen = false;
   bool r_seen = false;
   bool iso_seen = false;
@@ -49,7 +48,6 @@ class RecordingPolicy final : public AuthorizationPolicyHook {
   bool geoalt_seen = false;
 
   bool accept_por = true;
-  bool accept_dpop = true;
   bool accept_if = true;
   bool accept_r = true;
   bool accept_iso = true;
@@ -69,11 +67,6 @@ class RecordingPolicy final : public AuthorizationPolicyHook {
     if (ctx.client_ip) last_client_ip = std::string{*ctx.client_ip};
     last_moqt_action = ctx.moqt_action;
     return accept_por;
-  }
-  bool acceptDpopBinding(const CatDpopSettings&,
-                         const PolicyContext&) override {
-    dpop_seen = true;
-    return accept_dpop;
   }
   bool acceptRequestDirective(std::string_view claim,
                               const CatRequestDirective&,
@@ -153,24 +146,16 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     CHECK(policy.por_seen);
   }
 
-  TEST_CASE("catdpop is gated by the hook") {
+  TEST_CASE("catdpop without cnf is an issuer error") {
+    // `catdpop` only parameterises DPoP proofs for a `cnf`-bound token;
+    // on its own it binds nothing, so the token is rejected.
     auto token = baseToken();
     CatDpopSettings settings;
     settings.window_seconds = 60;
     settings.honor_jti = true;
     token.dpop.catdpop = settings;
-
-    // No hook: fail closed.
     CatTokenValidator no_hook;
-    CHECK_THROWS_AS(no_hook.validate(token), MissingRequiredClaimError);
-
-    // Rejecting hook: invalid-claim error, hook was consulted.
-    RecordingPolicy policy;
-    policy.accept_dpop = false;
-    CatTokenValidator validator;
-    validator.withAuthorizationPolicy(&policy);
-    CHECK_THROWS_AS(validator.validate(token), InvalidClaimValueError);
-    CHECK(policy.dpop_seen);
+    CHECK_THROWS_AS(no_hook.validate(token), InvalidClaimValueError);
   }
 
   TEST_CASE("catif and catr are dispatched by claim name") {
@@ -276,9 +261,6 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     token.cat.catpor = por;
     token.cat.catgeoiso3166 = std::vector<std::string>{"US"};
     token.cat.catgeoalt = GeoAltitude{100};
-    CatDpopSettings settings;
-    settings.window_seconds = 30;
-    token.dpop.catdpop = settings;
     CatRequestDirective d;
     d.raw = {0xa0};
     token.request.catif = d;
@@ -318,7 +300,6 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     CHECK_NOTHROW(validator.validate(token));
     CHECK(policy.iso_seen);
     CHECK_FALSE(policy.por_seen);
-    CHECK_FALSE(policy.dpop_seen);
     CHECK_FALSE(policy.if_seen);
     CHECK_FALSE(policy.r_seen);
     CHECK_FALSE(policy.geohash_seen);
@@ -345,7 +326,8 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     std::string client_ip = "203.0.113.9";
     ctx.client_id = client_id;
     ctx.client_ip = client_ip;
-    ctx.moqt_action = 7;
+    ctx.moqt_action = moqt_actions::SETUP;
+    token.withMoqtScope(std::vector<int>{moqt_actions::SETUP});
 
     CHECK_NOTHROW(validator.validate(token, ctx));
     CHECK(policy.por_seen);
@@ -354,7 +336,7 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     REQUIRE(policy.last_client_ip.has_value());
     CHECK(*policy.last_client_ip == client_ip);
     REQUIRE(policy.last_moqt_action.has_value());
-    CHECK(*policy.last_moqt_action == 7);
+    CHECK(*policy.last_moqt_action == moqt_actions::SETUP);
   }
 
   TEST_CASE("Single-arg validate supplies an empty PolicyContext") {
@@ -410,23 +392,27 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     RecordingPolicy policy;
     CatTokenValidator validator;
     validator.withAuthorizationPolicy(&policy);
-    validator.withRequiredContextFields(RequiredPolicyContextFields::all());
+    // Every field except a verified DPoP proof (this token is not
+    // `cnf`-bound, so the validator never produces one).
+    auto required = RequiredPolicyContextFields::all();
+    required.dpop_proof = false;
+    validator.withRequiredContextFields(required);
+    // A request naming a MOQT action needs a `moqt` claim to enable it.
+    token.withMoqtScope(std::vector<int>{moqt_actions::FETCH});
 
     PolicyContext ctx;
     std::string client_id = "session-1";
     std::string client_ip = "203.0.113.9";
-    std::string ns = "example/live";
+    MoqtTrackNamespace ns{"example", "live"};
     std::string track = "audio";
     std::string session = "conn-42";
-    DpopPayload payload{7, "example/live", "audio"};
-    // The required-fields check only inspects the pointer for non-null.
     ctx.client_id = client_id;
     ctx.client_ip = client_ip;
-    ctx.dpop_proof = &payload;
-    ctx.moqt_action = 7;
-    ctx.moqt_namespace = ns;
-    ctx.moqt_track = track;
+    ctx.moqt_action = moqt_actions::FETCH;
+    ctx.moqt_namespace = ns.view();
+    ctx.moqt_track = moqtBytes(track);
     ctx.session_id = session;
+    ctx.connection_id = session;
     ctx.request_time = std::chrono::system_clock::now();
 
     CHECK_NOTHROW(validator.validate(token, ctx));
@@ -446,11 +432,12 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
   }
 
   TEST_CASE(
-      "Required context fields: missing dpop_proof pointer is rejected") {
+      "Required context fields: missing verified DPoP proof is rejected") {
     auto token = baseToken();
-    CatDpopSettings settings;
-    settings.window_seconds = 60;
-    token.dpop.catdpop = settings;
+    CatProofOfPossession por;
+    por.probability = 1.0;
+    por.identifier = {0x01};
+    token.cat.catpor = por;
 
     RecordingPolicy policy;
     CatTokenValidator validator;
@@ -459,9 +446,9 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     required.dpop_proof = true;
     validator.withRequiredContextFields(required);
 
-    PolicyContext ctx;  // dpop_proof stays nullptr
+    PolicyContext ctx;  // no cnf, so no verified proof
     CHECK_THROWS_AS(validator.validate(token, ctx), MissingRequiredClaimError);
-    CHECK_FALSE(policy.dpop_seen);
+    CHECK_FALSE(policy.por_seen);
   }
 
   TEST_CASE("MOQT scopes gate the request when tuple is supplied") {
@@ -472,16 +459,16 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     auto token = baseToken();
     std::vector<int> pub{moqt_actions::PUBLISH};
     MoqtClaims moqt;
-    moqt.addScope(pub, MoqtBinaryMatch::exact("live"), MoqtBinaryMatch::any());
+    moqt.addScope(pub, MoqtNamespaceMatch::exactly({"live"}));
     token.extended.setMoqtClaims(std::move(moqt));
 
     CatTokenValidator validator;
     PolicyContext ctx;
     ctx.moqt_action = moqt_actions::SUBSCRIBE;
-    std::string ns = "live";
+    MoqtTrackNamespace ns{"live"};
     std::string track = "audio";
-    ctx.moqt_namespace = ns;
-    ctx.moqt_track = track;
+    ctx.moqt_namespace = ns.view();
+    ctx.moqt_track = moqtBytes(track);
     CHECK_THROWS_AS(validator.validate(token, ctx), InvalidClaimValueError);
   }
 
@@ -489,16 +476,16 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     auto token = baseToken();
     std::vector<int> pub{moqt_actions::PUBLISH};
     MoqtClaims moqt;
-    moqt.addScope(pub, MoqtBinaryMatch::exact("live"), MoqtBinaryMatch::any());
+    moqt.addScope(pub, MoqtNamespaceMatch::exactly({"live"}));
     token.extended.setMoqtClaims(std::move(moqt));
 
     CatTokenValidator validator;
     PolicyContext ctx;
     ctx.moqt_action = moqt_actions::PUBLISH;
-    std::string ns = "live";
+    MoqtTrackNamespace ns{"live"};
     std::string track = "audio";
-    ctx.moqt_namespace = ns;
-    ctx.moqt_track = track;
+    ctx.moqt_namespace = ns.view();
+    ctx.moqt_track = moqtBytes(track);
     CHECK_NOTHROW(validator.validate(token, ctx));
   }
 
@@ -509,7 +496,7 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     auto token = baseToken();
     std::vector<int> pub{moqt_actions::PUBLISH};
     MoqtClaims moqt;
-    moqt.addScope(pub, MoqtBinaryMatch::exact("live"), MoqtBinaryMatch::any());
+    moqt.addScope(pub, MoqtNamespaceMatch::exactly({"live"}));
     token.extended.setMoqtClaims(std::move(moqt));
 
     CatTokenValidator validator;
@@ -526,7 +513,7 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     auto token = baseToken();
     std::vector<int> pub{moqt_actions::PUBLISH};
     MoqtClaims moqt;
-    moqt.addScope(pub, MoqtBinaryMatch::exact("live"), MoqtBinaryMatch::any());
+    moqt.addScope(pub, MoqtNamespaceMatch::exactly({"live"}));
     token.extended.setMoqtClaims(std::move(moqt));
 
     CatTokenValidator validator;
@@ -542,7 +529,7 @@ TEST_SUITE("AuthorizationPolicyHook — validator wiring") {
     auto token = baseToken();
     std::vector<int> pub{moqt_actions::PUBLISH};
     MoqtClaims moqt;
-    moqt.addScope(pub, MoqtBinaryMatch::exact("live"), MoqtBinaryMatch::any());
+    moqt.addScope(pub, MoqtNamespaceMatch::exactly({"live"}));
     token.extended.setMoqtClaims(std::move(moqt));
 
     CatTokenValidator validator;

@@ -2,6 +2,8 @@
 
 #include <sstream>
 
+#include "catapult/async_store.hpp"
+
 namespace catapult {
 
 namespace {
@@ -33,9 +35,9 @@ std::string capabilitiesMessage(const char* subject,
 
 }  // namespace
 
-void requireFleetCapableReplayBackend(const ReplayStore& store,
-                                      FleetRequirements requirements) {
-  const auto caps = store.capabilities();
+namespace {
+void requireReplayCapabilities(const StoreCapabilities& caps,
+                               FleetRequirements requirements) {
   const bool ok = (!requirements.require_cluster_atomicity ||
                    caps.atomicity == StoreAtomicity::ClusterWide) &&
                   (!requirements.require_persistent ||
@@ -46,6 +48,17 @@ void requireFleetCapableReplayBackend(const ReplayStore& store,
     throw InsufficientBackendCapabilitiesError(
         capabilitiesMessage("Replay", caps));
   }
+}
+}  // namespace
+
+void requireFleetCapableReplayBackend(const ReplayStore& store,
+                                      FleetRequirements requirements) {
+  requireReplayCapabilities(store.capabilities(), requirements);
+}
+
+void requireFleetCapableReplayBackend(const AsyncReplayStore& store,
+                                      FleetRequirements requirements) {
+  requireReplayCapabilities(store.capabilities(), requirements);
 }
 
 InMemoryReplayStore::InMemoryReplayStore(std::size_t max_entries,
@@ -58,7 +71,12 @@ InMemoryReplayStore::InMemoryReplayStore(std::size_t max_entries,
   // See `InMemoryPolicyCache`: tiny caps fall back to one shard so the
   // combined cap is exactly `max_entries` and per-shard mechanics do
   // not diverge from a caller's mental model of a single bounded store.
-  active_shards_ = effective < kShardCount ? 1 : kShardCount;
+  // Shard only when every shard gets a meaningful slice: with a per-shard
+  // cap, a small store split 16 ways would refuse entries long before it
+  // is full, depending on where the keyed hash happens to place them.
+  static constexpr std::size_t kMinEntriesPerShard = 1024;
+  active_shards_ =
+      effective < kShardCount * kMinEntriesPerShard ? 1 : kShardCount;
   const std::size_t per_shard = effective / active_shards_;
   const std::size_t remainder = effective % active_shards_;
   for (std::size_t i = 0; i < kShardCount; ++i) {
@@ -72,7 +90,9 @@ InMemoryReplayStore::InMemoryReplayStore(std::size_t max_entries,
 
 std::size_t InMemoryReplayStore::shardIndex(
     std::string_view jti) const noexcept {
-  return std::hash<std::string_view>{}(jti) % active_shards_;
+  return static_cast<std::size_t>(
+      (internal::sipHash13(jti, internal::processHashKey()) >> 32) %
+      active_shards_);
 }
 
 ReplayAdmitResult InMemoryReplayStore::admit(
@@ -90,29 +110,35 @@ ReplayAdmitResult InMemoryReplayStore::admit(
 
   if (auto it = shard.entries.find(std::string(jti));
       it != shard.entries.end()) {
-    if (now - it->second < window) {
+    if (now < it->second) {
       return ReplayAdmitResult::Replay;
     }
-    // Prior sighting is outside the window — refresh the timestamp in
-    // place and admit. This keeps the entry alive as a live record of
-    // the current use rather than adding a second one.
-    it->second = now;
+    // Prior sighting has expired — re-arm the entry in place rather than
+    // adding a second one.
+    it->second = now + window;
     return ReplayAdmitResult::Admitted;
   }
 
   // Fresh jti. Enforce the per-shard cap BEFORE inserting so an
   // exhausted shard cannot be tricked into overshooting by a single
-  // slot on the mutating path. Cap-recovery must be exhaustive here —
-  // we cannot admit an entry when the sharded cap is genuinely full,
-  // and the incremental sweep might miss a reclaimable slot.
+  // slot on the mutating path. At capacity, sweep exhaustively at most
+  // once per second and otherwise reclaim a bounded batch: a client that
+  // keeps the store full must not turn every admit into an O(n) scan
+  // under the shard lock.
   if (shard.entries.size() >= shard.max_entries) {
-    shard.purgeExpiredLocked(now, window);
+    if (now - shard.last_full_sweep >= std::chrono::seconds(1)) {
+      shard.last_full_sweep = now;
+      shard.purgeExpiredLocked(now, window);
+    } else {
+      static constexpr std::size_t kCapacityBudget = 256;
+      shard.purgeIncrementalLocked(now, window, kCapacityBudget);
+    }
     if (shard.entries.size() >= shard.max_entries) {
       return ReplayAdmitResult::StoreExhausted;
     }
   }
 
-  shard.entries.emplace(std::string(jti), now);
+  shard.entries.emplace(std::string(jti), now + window);
   ++shard.admits_since_cleanup;
   if (shard.admits_since_cleanup >= cleanup_interval_) {
     shard.admits_since_cleanup = 0;
@@ -142,10 +168,11 @@ std::size_t InMemoryReplayStore::size() const {
   return total;
 }
 
+// Entries carry their own expiry, so the caller's window is not needed.
 void InMemoryReplayStore::Shard::purgeExpiredLocked(
-    std::chrono::system_clock::time_point now, std::chrono::seconds window) {
+    std::chrono::system_clock::time_point now, std::chrono::seconds) {
   for (auto it = entries.begin(); it != entries.end();) {
-    if (now - it->second > window) {
+    if (now >= it->second) {
       it = entries.erase(it);
     } else {
       ++it;
@@ -154,7 +181,7 @@ void InMemoryReplayStore::Shard::purgeExpiredLocked(
 }
 
 void InMemoryReplayStore::Shard::purgeIncrementalLocked(
-    std::chrono::system_clock::time_point now, std::chrono::seconds window,
+    std::chrono::system_clock::time_point now, std::chrono::seconds,
     std::size_t budget) {
   // Bounded sweep. `unordered_map` iteration order is unspecified, so
   // this is a probabilistic drain — over many admits the whole shard
@@ -163,7 +190,7 @@ void InMemoryReplayStore::Shard::purgeIncrementalLocked(
   // slot is reclaimable, still uses the full sweep.
   auto it = entries.begin();
   for (std::size_t i = 0; i < budget && it != entries.end(); ++i) {
-    if (now - it->second > window) {
+    if (now >= it->second) {
       it = entries.erase(it);
     } else {
       ++it;

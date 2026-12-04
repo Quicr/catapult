@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <memory>
+#include <mutex>
 #include <regex>
 #include <string>
 #include <string_view>
@@ -9,6 +11,7 @@
 #include "catapult/base64.hpp"
 #include "catapult/crypto.hpp"
 #include "catapult/error.hpp"
+#include "catapult/internal/keyed_hash.hpp"
 #include "catapult/internal/parse_limits.hpp"
 
 namespace catapult {
@@ -240,6 +243,28 @@ bool isRegexPatternSafe(const std::string& pattern);
 // point must screen the pattern with isRegexPatternSafe before compiling;
 // otherwise a malicious issuer can turn a policy check into an unbounded CPU
 // consumption vector on the relay hot path.
+// Compiling a std::regex is far costlier than matching it, and the same
+// handful of patterns recur on every request carrying a given token. Cache
+// compiled patterns process-wide; the cache is bounded and simply reset when
+// full, so an issuer minting many distinct patterns cannot grow it. Matching
+// a shared const std::regex from several threads is safe.
+std::shared_ptr<const std::regex> compiledRegex(const std::string& pattern) {
+  static std::mutex mu;
+  static std::unordered_map<std::string, std::shared_ptr<const std::regex>,
+                            internal::KeyedStringHash, std::equal_to<>>
+      cache;
+  constexpr size_t kMaxCachedPatterns = 256;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    if (auto it = cache.find(pattern); it != cache.end()) return it->second;
+  }
+  auto re = std::make_shared<const std::regex>(pattern);  // may throw
+  std::lock_guard<std::mutex> lock(mu);
+  if (cache.size() >= kMaxCachedPatterns) cache.clear();
+  cache.emplace(pattern, re);
+  return re;
+}
+
 bool matchComponent(UriMatchType type, const std::vector<uint8_t>& value_bytes,
                     const std::string& component) {
   std::string value(value_bytes.begin(), value_bytes.end());
@@ -256,12 +281,15 @@ bool matchComponent(UriMatchType type, const std::vector<uint8_t>& value_bytes,
     case UriMatchType::Contains:
       return component.find(value) != std::string::npos;
     case UriMatchType::Regex: {
-      if (!isRegexPatternSafe(value)) {
+      // std::regex matching recurses per input character in common
+      // implementations; bound the input so a long attacker-supplied URI or
+      // header cannot exhaust the stack.
+      constexpr size_t kMaxRegexInput = 2048;
+      if (!isRegexPatternSafe(value) || component.size() > kMaxRegexInput) {
         return false;
       }
       try {
-        std::regex re(value);
-        return std::regex_match(component, re);
+        return std::regex_match(component, *compiledRegex(value));
       } catch (const std::regex_error&) {
         return false;
       }
@@ -279,6 +307,11 @@ bool matchComponent(UriMatchType type, const std::vector<uint8_t>& value_bytes,
 }
 
 }  // namespace
+
+bool matchesUriComponent(const UriComponentMatch& match,
+                         std::string_view value) {
+  return matchComponent(match.type, match.value, std::string(value));
+}
 
 bool matchesCatu(const CatUriMatchMap& catu, const ParsedUri& parsed) {
   for (const auto& [label_raw, match] : catu.components) {
