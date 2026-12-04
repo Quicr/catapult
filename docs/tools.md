@@ -136,8 +136,9 @@ the tool works in scripts:
 The web tool (`tools/web/index.html`) has tabs for Keys, Generate token,
 DPoP proof and Validate. Each tab shows its input on the left and its output
 on the right, with Copy and Download on every key, token, proof and result,
-and a Session panel lists everything created so far. It runs in one of two
-ways.
+and a Session panel lists everything created so far. **Clear** on a tab
+resets that tab; **Start new test** in the Session panel clears every tab and
+the session list. It runs in one of two ways.
 
 **In the browser, with WebAssembly.** `tools/web/build_wasm.sh` compiles
 OpenSSL, catapult, `c4m_generate` and `c4m_validate` to WebAssembly and
