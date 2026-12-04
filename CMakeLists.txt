@@ -77,6 +77,7 @@ endif()
 # Create library
 set(CATAPULT_SOURCES
     src/base64.cpp
+    src/cbor_reader.cpp
     src/claims.cpp
     src/composite.cpp
     src/crypto.cpp
@@ -443,6 +444,7 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         tests/moqt_relay_flow.cpp
         tests/hardening.cpp
         tests/key_material.cpp
+        tests/cbor_reader.cpp
         tests/parse_limits.cpp
         tests/policy_cache.cpp
         tests/reference_policies.cpp

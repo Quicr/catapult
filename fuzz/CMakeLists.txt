@@ -14,6 +14,7 @@ set(CATAPULT_FUZZ_FLAGS
 
 set(CATAPULT_FUZZ_TARGETS
     fuzz_strict_cbor
+    fuzz_cbor_reader
     fuzz_cwt_decode_payload
     fuzz_cwt_header
     fuzz_base64url
