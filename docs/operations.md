@@ -38,9 +38,21 @@ rotation safe.
    after removal means the drain was too short; re-add the key.
 
 **Compromise of an issuer key:** remove it everywhere at once (accepting
-that valid tokens die with it), revoke outstanding `cti` values where the
-usage store supports it (`usageStateKey(iss, cti)`), and rotate. Streams end
-at their next `revalidate()`, so a short `moqt-reval` bounds exposure.
+that valid tokens die with it) and rotate. Removing the key stops **new**
+admissions only. It does not end streams already admitted under it:
+
+- `revalidate()` re-checks the token's claims (`exp`, `nbf`, `moqt-reval`,
+  scope) but not the key that signed it, and `ValidatedCatToken` does not
+  record which key that was.
+- Revoking a `cti` (`usageStateKey(iss, cti)`) ends a stream at its next
+  `revalidate()` only if the token carries both `cti` and a `catreplay`
+  mode. A token forged with the stolen key need carry neither, nor
+  `moqt-reval`, and can set any `exp`.
+
+So the relay must end those sessions itself: record the `kid` each
+connection was admitted under (`Cwt::decodeHeader(token).kid`) and, on
+compromise, close every connection admitted under the removed `kid`. Short
+token lifetimes bound how long an unclosed session can last.
 
 **DPoP client keys** are not rotated by the relay: a client gets a new key
 by obtaining a new token bound to it.
