@@ -8,6 +8,8 @@
 set -euo pipefail
 
 BUILD_DIR=${1:?usage: $0 <build-dir>}
+# Absolute, because the scenarios run from a temporary directory.
+BUILD_DIR=$(cd "$BUILD_DIR" && pwd)
 GEN="$BUILD_DIR/c4m_generate"
 VAL="$BUILD_DIR/c4m_validate"
 WORK=$(mktemp -d)
