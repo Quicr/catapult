@@ -347,15 +347,20 @@ TEST_CASE("A copied HMAC key outlives the original") {
 }
 
 TEST_CASE("Enc_structure matches libcbor's encoding at every head size") {
-  // Expected bytes from libcbor, an independent encoder.
-  auto reference = [](const std::vector<uint8_t>& prot,
-                      const std::vector<uint8_t>& aad) {
+  // Expected bytes from libcbor, an independent encoder. An empty vector's
+  // data() may be null, which libcbor hands to memcpy: pass a real pointer.
+  static const uint8_t kNone = 0;
+  auto ptr = [](const std::vector<uint8_t>& v) {
+    return v.empty() ? &kNone : v.data();
+  };
+  auto reference = [&](const std::vector<uint8_t>& prot,
+                       const std::vector<uint8_t>& aad) {
     cbor_item_t* a = cbor_new_definite_array(3);
     REQUIRE(cbor_array_push(a, cbor_move(cbor_build_string("Encrypt0"))));
     REQUIRE(cbor_array_push(
-        a, cbor_move(cbor_build_bytestring(prot.data(), prot.size()))));
+        a, cbor_move(cbor_build_bytestring(ptr(prot), prot.size()))));
     REQUIRE(cbor_array_push(
-        a, cbor_move(cbor_build_bytestring(aad.data(), aad.size()))));
+        a, cbor_move(cbor_build_bytestring(ptr(aad), aad.size()))));
     unsigned char* buf = nullptr;
     size_t cap = 0;
     const size_t n = cbor_serialize_alloc(a, &buf, &cap);
