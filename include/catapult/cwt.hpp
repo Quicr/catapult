@@ -185,6 +185,15 @@ class Cwt {
   static CwtHeader decodeHeader(std::span<const uint8_t> cwtBytes);
 
   /**
+   * @brief decodeHeader() with caller-supplied parse limits, which bound
+   *        the whole token. Pass the same limits as to validateCwt().
+   * @throws InvalidParseLimitsError if `limits` exceed the ceilings in
+   *         `parse_limits.hpp`
+   */
+  static CwtHeader decodeHeader(std::span<const uint8_t> cwtBytes,
+                                const ParseLimits& limits);
+
+  /**
    * @brief Validate a COSE_Sign1 CWT from raw CBOR bytes (RFC 8392)
    * @param cwtBytes Raw CBOR-encoded CWT bytes
    * @param algorithm Cryptographic algorithm implementation
@@ -194,6 +203,20 @@ class Cwt {
    */
   static Cwt validateCwt(std::span<const uint8_t> cwtBytes,
                          const class CryptographicAlgorithm& algorithm);
+
+  /**
+   * @brief validateCwt() with caller-supplied parse limits.
+   *
+   * `max_decoded_cbor_bytes` and `max_cbor_depth` bound the whole token.
+   * The limits are checked first (see `parse_limits.hpp`); the claims
+   * inside keep the default bounds, since a larger signature does not
+   * make the claims any larger.
+   *
+   * @throws InvalidParseLimitsError if `limits` exceed the ceilings
+   */
+  static Cwt validateCwt(std::span<const uint8_t> cwtBytes,
+                         const class CryptographicAlgorithm& algorithm,
+                         const ParseLimits& limits);
 
   /**
    * @brief Validate a COSE_Sign1 CWT with a KeyResolver.
@@ -210,6 +233,14 @@ class Cwt {
    */
   static Cwt validateCwt(std::span<const uint8_t> cwtBytes,
                          const class KeyResolver& resolver);
+
+  /**
+   * @brief The KeyResolver overload with caller-supplied parse limits,
+   *        applied to the header read and the validation alike.
+   */
+  static Cwt validateCwt(std::span<const uint8_t> cwtBytes,
+                         const class KeyResolver& resolver,
+                         const ParseLimits& limits);
 
   /**
    * @brief Which configured signers a multi-signed CWT must carry.

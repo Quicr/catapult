@@ -8,9 +8,12 @@
  * forms, unrecognised tags in the protected header).
  */
 
+#include "catapult/internal/parse_limits.hpp"
+
 #include <cbor.h>
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <memory>
 #include <span>
 #include <vector>
@@ -20,7 +23,7 @@
 #include "catapult/cwt.hpp"
 #include "catapult/dpop.hpp"
 #include "catapult/error.hpp"
-#include "catapult/internal/parse_limits.hpp"
+#include "catapult/key_resolver.hpp"
 #include "catapult/parse_limits.hpp"
 #include "catapult/uri.hpp"
 
@@ -54,6 +57,38 @@ std::vector<uint8_t> buildTaggedCoseSign1(std::vector<uint8_t> protHdr,
   return out;
 }
 
+// Signs like a post-quantum scheme would, as far as sizes go: an
+// ML-DSA-65-sized signature (3,309 bytes, FIPS 204) built by repeating an
+// HMAC tag. It reports PS256's COSE id so the token takes the COSE_Sign1
+// path. Test only; it has none of ML-DSA's security.
+class Mldsa65SizedAlgorithm final : public CryptographicAlgorithm {
+ public:
+  static constexpr size_t kSignatureBytes = 3309;
+  int64_t algorithmId() const override { return ALG_PS256; }
+
+ protected:
+  std::vector<uint8_t> signImpl(std::span<const uint8_t> data) const override {
+    const auto tag = mac_.sign(data);
+    std::vector<uint8_t> sig(kSignatureBytes);
+    for (size_t i = 0; i < sig.size(); ++i) sig[i] = tag[i % tag.size()];
+    return sig;
+  }
+  bool verifyImpl(std::span<const uint8_t> data,
+                  std::span<const uint8_t> signature) const override {
+    const auto expected = signImpl(data);
+    return std::equal(expected.begin(), expected.end(), signature.begin(),
+                      signature.end());
+  }
+
+ private:
+  HmacSha256Algorithm mac_{std::vector<uint8_t>(32, 0x42)};
+};
+
+std::vector<uint8_t> smallMacToken(const HmacSha256Algorithm& key) {
+  return Cwt(ALG_HMAC256_256, CatToken().withIssuer("issuer"))
+      .createCwt(CwtMode::MACed, key);
+}
+
 }  // namespace
 
 TEST_SUITE("CTA-5007-B parse boundary hardening") {
@@ -69,8 +104,8 @@ TEST_SUITE("CTA-5007-B parse boundary hardening") {
   }
 
   TEST_CASE("Cwt::decodeHeader rejects a COSE input exceeding the size cap") {
-    std::vector<uint8_t> oversized(
-        catapult::internal::kMaxDecodedCborBytes + 1, 0x00);
+    std::vector<uint8_t> oversized(catapult::internal::kMaxDecodedCborBytes + 1,
+                                   0x00);
     CHECK_THROWS_AS(Cwt::decodeHeader(std::span<const uint8_t>(oversized)),
                     InvalidCborError);
   }
@@ -92,8 +127,9 @@ TEST_SUITE("CTA-5007-B parse boundary hardening") {
                     InvalidTokenFormatError);
   }
 
-  TEST_CASE("UriMatcher surfaces regex compile failures instead of silently"
-            " accepting the claim") {
+  TEST_CASE(
+      "UriMatcher surfaces regex compile failures instead of silently"
+      " accepting the claim") {
     UriMatcher matcher;
     UriPattern bad{UriPatternType::Regex, "([unclosed"};
     CHECK_THROWS_AS(matcher.addPattern(bad), InvalidClaimValueError);
@@ -163,5 +199,57 @@ TEST_SUITE("Public ParseLimits configuration") {
     HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 0x00));
     CHECK_THROWS_AS(Cwt::validateCwtBase64("ignored", hmac, bad),
                     InvalidParseLimitsError);
+  }
+
+  TEST_CASE("The raw-bytes validateCwt honours tightened limits") {
+    HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 0x07));
+    const auto token = smallMacToken(hmac);
+    ParseLimits exact = ParseLimits::defaults();
+    exact.max_decoded_cbor_bytes = token.size();
+    ParseLimits tight = exact;
+    tight.max_decoded_cbor_bytes = token.size() - 1;
+
+    CHECK_NOTHROW(Cwt::validateCwt(token, hmac));
+    CHECK_NOTHROW(Cwt::validateCwt(token, hmac, exact));
+    CHECK_THROWS_AS(Cwt::validateCwt(token, hmac, tight), InvalidCborError);
+    CHECK_NOTHROW(Cwt::decodeHeader(token, exact));
+    CHECK_THROWS_AS(Cwt::decodeHeader(token, tight), InvalidCborError);
+
+    StaticKeyResolver resolver;
+    resolver.add(
+        "", ALG_HMAC256_256,
+        std::make_shared<HmacSha256Algorithm>(std::vector<uint8_t>(32, 0x07)));
+    CHECK_NOTHROW(Cwt::validateCwt(token, resolver, exact));
+    CHECK_THROWS_AS(Cwt::validateCwt(token, resolver, tight), InvalidCborError);
+
+    ParseLimits shallow = ParseLimits::defaults();
+    shallow.max_cbor_depth = 1;  // the COSE array holds a map
+    CHECK_THROWS_AS(Cwt::validateCwt(token, hmac, shallow), InvalidCborError);
+  }
+
+  TEST_CASE("The raw-bytes overloads refuse limits above the ceiling") {
+    HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 0x07));
+    const auto token = smallMacToken(hmac);
+    ParseLimits loose = ParseLimits::defaults();
+    loose.max_decoded_cbor_bytes = kAbsoluteMaxDecodedCborBytes + 1;
+    CHECK_THROWS_AS(Cwt::validateCwt(token, hmac, loose),
+                    InvalidParseLimitsError);
+    CHECK_THROWS_AS(Cwt::decodeHeader(token, loose), InvalidParseLimitsError);
+  }
+
+  TEST_CASE("A token with an ML-DSA-65-sized signature exceeds the ceiling") {
+    // Pins today's behaviour for docs/pqc-readiness.md: a 3,309-byte
+    // signature plus a small claim set is over the 3,200-byte decoded
+    // ceiling, so no ParseLimits can admit it. Raising the ceiling for
+    // post-quantum tokens changes this test, deliberately.
+    Mldsa65SizedAlgorithm pq;
+    const auto token = Cwt(ALG_PS256, CatToken().withIssuer("issuer"))
+                           .createCwt(CwtMode::Signed, pq);
+    CHECK(token.size() > Mldsa65SizedAlgorithm::kSignatureBytes);
+    CHECK(token.size() > kAbsoluteMaxDecodedCborBytes);
+    CHECK_THROWS_AS(Cwt::validateCwt(token, pq), InvalidCborError);
+    ParseLimits widest = ParseLimits::defaults();
+    widest.max_decoded_cbor_bytes = kAbsoluteMaxDecodedCborBytes;
+    CHECK_THROWS_AS(Cwt::validateCwt(token, pq, widest), InvalidCborError);
   }
 }

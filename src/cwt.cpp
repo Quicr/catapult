@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <typeinfo>
 
 #include "catapult/base64.hpp"
@@ -35,6 +36,31 @@ const internal::StrictCborOptions& singleRecipientEnvelope() {
   }();
   return o;
 }
+
+// Envelope options under caller-supplied limits: the shared set when the
+// limits are the defaults, so the common path builds nothing; otherwise a
+// copy carrying the caller's byte and depth caps. Only the envelope takes
+// the caller's byte cap: a larger signature (post-quantum ones run to
+// several KB) grows the envelope, not the headers or the claims.
+class EnvelopeOptions {
+ public:
+  explicit EnvelopeOptions(const ParseLimits& limits) {
+    validateParseLimits(limits);
+    const auto& shared = singleRecipientEnvelope();
+    if (limits.max_decoded_cbor_bytes != shared.max_bytes ||
+        limits.max_cbor_depth != shared.max_depth) {
+      custom_ = shared;
+      custom_->max_bytes = limits.max_decoded_cbor_bytes;
+      custom_->max_depth = limits.max_cbor_depth;
+    }
+  }
+  const internal::StrictCborOptions& get() const {
+    return custom_ ? *custom_ : singleRecipientEnvelope();
+  }
+
+ private:
+  std::optional<internal::StrictCborOptions> custom_;
+};
 
 const internal::StrictCborOptions& multiSignedEnvelope() {
   static const internal::StrictCborOptions o = [] {
@@ -356,9 +382,9 @@ struct CoseToBeSigned {
 // returns its payload. Returns nullopt for a three-element body
 // (COSE_Encrypt0), which the general path handles.
 std::optional<std::span<const uint8_t>> verifySingleCose(
-    std::span<const uint8_t> cwtBytes,
-    const CryptographicAlgorithm& algorithm) {
-  internal::validateStrict(cwtBytes, singleRecipientEnvelope());
+    std::span<const uint8_t> cwtBytes, const CryptographicAlgorithm& algorithm,
+    const internal::StrictCborOptions& envelope) {
+  internal::validateStrict(cwtBytes, envelope);
   internal::CborReader r(cwtBytes);
   std::optional<uint64_t> tag;
   if (r.peekType() == internal::CborType::Tag) tag = r.readTag();
@@ -4068,8 +4094,14 @@ std::string Cwt::createCwtBase64(
 }
 
 CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes) {
+  return decodeHeader(cwtBytes, ParseLimits::defaults());
+}
+
+CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes,
+                            const ParseLimits& limits) {
   // Views into the token: no tree, no copies until the kid and typ strings.
-  internal::validateStrict(cwtBytes, singleRecipientEnvelope());
+  const EnvelopeOptions envelope(limits);
+  internal::validateStrict(cwtBytes, envelope.get());
   internal::CborReader r(cwtBytes);
   if (r.peekType() == internal::CborType::Tag) (void)r.readTag();
   if (r.peekType() != internal::CborType::Array) {
@@ -4213,11 +4245,18 @@ CwtHeader internal::decodeHeaderReference(std::span<const uint8_t> cwtBytes) {
 
 Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
                      const CryptographicAlgorithm& algorithm) {
+  return validateCwt(cwtBytes, algorithm, ParseLimits::defaults());
+}
+
+Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
+                     const CryptographicAlgorithm& algorithm,
+                     const ParseLimits& limits) {
+  const EnvelopeOptions envelope(limits);
   try {
     CAT_LOG_DEBUG("Validating CWT token of {} bytes", cwtBytes.size());
 
     // COSE_Sign1 / COSE_Mac0: verified on views into the token, no copies.
-    if (auto payload = verifySingleCose(cwtBytes, algorithm)) {
+    if (auto payload = verifySingleCose(cwtBytes, algorithm, envelope.get())) {
       Cwt verified(algorithm.algorithmId(), decodePayload(*payload));
       CAT_LOG_DEBUG("CWT validation successful");
       return verified;
@@ -4229,8 +4268,8 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
     // producer emitted a tag, it must be 16 (COSE_Encrypt0), 17
     // (COSE_Mac0), or 18 (COSE_Sign1); anything else is rejected before
     // we spend any crypto.
-    auto env = catapult::internal::loadStrictCoseEnvelope(
-        cwtBytes, singleRecipientEnvelope());
+    auto env =
+        catapult::internal::loadStrictCoseEnvelope(cwtBytes, envelope.get());
     CborItemPtr coseItem = std::move(env.item);
     std::optional<uint64_t> coseTag = env.tag;
 
@@ -4497,7 +4536,7 @@ Cwt Cwt::validateCwtBase64(const std::string& encodedCwt,
                   cwtBytes.size(), limits.max_decoded_cbor_bytes);
     throw InvalidTokenFormatError();
   }
-  return validateCwt(cwtBytes, algorithm);
+  return validateCwt(cwtBytes, algorithm, limits);
 }
 
 // Resolver-based overloads. Extract routing metadata from the protected
@@ -4505,10 +4544,15 @@ Cwt Cwt::validateCwtBase64(const std::string& encodedCwt,
 // with a MissingKeyError before we spend crypto work on an untrusted key.
 Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
                      const KeyResolver& resolver) {
-  const auto header = decodeHeader(cwtBytes);
+  return validateCwt(cwtBytes, resolver, ParseLimits::defaults());
+}
+
+Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
+                     const KeyResolver& resolver, const ParseLimits& limits) {
+  const auto header = decodeHeader(cwtBytes, limits);
   const std::string kid = header.kid.value_or(std::string{});
   const auto& algorithm = resolver.resolve(kid, header.alg);
-  Cwt cwt = validateCwt(cwtBytes, algorithm);
+  Cwt cwt = validateCwt(cwtBytes, algorithm, limits);
   // The key verified the token; now check it may speak for this issuer.
   std::optional<std::string_view> iss;
   if (cwt.payload.core.iss) iss = *cwt.payload.core.iss;
@@ -4538,7 +4582,7 @@ Cwt Cwt::validateCwtBase64(const std::string& encodedCwt,
                   cwtBytes.size(), limits.max_decoded_cbor_bytes);
     throw InvalidTokenFormatError();
   }
-  return validateCwt(cwtBytes, resolver);
+  return validateCwt(cwtBytes, resolver, limits);
 }
 
 Cwt Cwt::validateMultiSignedCwt(
