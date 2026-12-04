@@ -138,7 +138,9 @@ void checkCoseHeaderBuckets(std::span<const uint8_t> protected_bytes,
   CborItemPtr prot;
   if (!protected_bytes.empty()) {
     try {
-      prot = catapult::internal::loadStrict(protected_bytes);
+      prot = catapult::internal::loadStrict(
+          protected_bytes,
+          catapult::internal::StrictCborOptions::signedTokenInput());
     } catch (const InvalidCborError&) {
       throw InvalidTokenFormatError();
     }
@@ -1319,7 +1321,7 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
   // whitelisted here so a well-formed dual-stack policy round-trips;
   // per-entry semantic validation of the tag/value combination remains
   // the CLAIM_CATNIP switch's responsibility below.
-  catapult::internal::StrictCborOptions opts;
+  auto opts = catapult::internal::StrictCborOptions::signedTokenInput();
   opts.allowed_tags = {kRfc9164IPv4Tag, kRfc9164IPv6Tag};
   auto item = catapult::internal::loadStrict(cborData, opts);
   return decodeClaimSet(item.get(), 0);
@@ -2611,8 +2613,10 @@ CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes) {
   // bytes, and unrecognised CBOR tags.
   CborItemPtr headerItem;
   try {
-    headerItem = catapult::internal::loadStrict(std::span<const uint8_t>(
-        protectedHeaderBytes.data(), protectedHeaderBytes.size()));
+    headerItem = catapult::internal::loadStrict(
+        std::span<const uint8_t>(protectedHeaderBytes.data(),
+                                 protectedHeaderBytes.size()),
+        catapult::internal::StrictCborOptions::signedTokenInput());
   } catch (const InvalidCborError&) {
     throw InvalidTokenFormatError();
   }
@@ -2839,7 +2843,9 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
     // indefinite-length maps, duplicate keys, and trailing bytes.
     CborItemPtr headerItem;
     try {
-      headerItem = catapult::internal::loadStrict(protectedHeaderBytes);
+      headerItem = catapult::internal::loadStrict(
+          protectedHeaderBytes,
+          catapult::internal::StrictCborOptions::signedTokenInput());
     } catch (const InvalidCborError&) {
       throw;
     }
@@ -3034,9 +3040,10 @@ Cwt Cwt::validateMultiSignedCwt(
     // protected header", not "malformed CBOR".
     if (!protectedHeaderBytes.empty()) {
       try {
-        CborItemPtr outerHeaderItem =
-            catapult::internal::loadStrict(std::span<const uint8_t>(
-                protectedHeaderBytes.data(), protectedHeaderBytes.size()));
+        CborItemPtr outerHeaderItem = catapult::internal::loadStrict(
+            std::span<const uint8_t>(protectedHeaderBytes.data(),
+                                     protectedHeaderBytes.size()),
+            catapult::internal::StrictCborOptions::signedTokenInput());
         if (!outerHeaderItem || !cbor_isa_map(outerHeaderItem.get())) {
           throw InvalidTokenFormatError();
         }
@@ -3113,9 +3120,10 @@ Cwt Cwt::validateMultiSignedCwt(
         // Per-signature protected header: strict parse.
         CborItemPtr sigHeaderItem;
         try {
-          sigHeaderItem =
-              catapult::internal::loadStrict(std::span<const uint8_t>(
-                  sigProtectedHeader.data(), sigProtectedHeader.size()));
+          sigHeaderItem = catapult::internal::loadStrict(
+              std::span<const uint8_t>(sigProtectedHeader.data(),
+                                       sigProtectedHeader.size()),
+              catapult::internal::StrictCborOptions::signedTokenInput());
         } catch (const InvalidCborError&) {
           throw InvalidTokenFormatError();
         }

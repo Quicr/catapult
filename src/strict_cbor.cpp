@@ -292,7 +292,7 @@ void canonicalizeMapOrder(cbor_item_t* item) {
 StrictCoseEnvelope loadStrictCoseEnvelope(
     std::span<const uint8_t> data,
     std::initializer_list<uint64_t> allowed_tags) {
-  StrictCborOptions opts;
+  StrictCborOptions opts = StrictCborOptions::signedTokenInput();
   // The outer COSE tag itself is legal only under this specific call, so
   // widen the allowlist to the caller's expected tag(s) — everything else
   // still falls under the strict-by-default policy.

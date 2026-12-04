@@ -69,6 +69,30 @@ std::vector<uint8_t> mac0(const std::function<void(CborWriter&)>& prot,
   return out.take();
 }
 
+// COSE_Mac0 with a caller-built protected header and payload.
+std::vector<uint8_t> mac0Payload(const std::function<void(CborWriter&)>& prot,
+                                 const std::function<void(CborWriter&)>& body) {
+  CborWriter p, payload;
+  prot(p);
+  body(payload);
+  CborWriter mac_input;
+  mac_input.array(4);
+  mac_input.text("MAC0");
+  mac_input.bytes(p.data());
+  mac_input.bytes({});
+  mac_input.bytes(payload.data());
+  HmacSha256Algorithm hmac(kMacKey);
+  auto tag = hmac.sign(mac_input.data());
+  CborWriter out;
+  out.tag(17);
+  out.array(4);
+  out.bytes(p.data());
+  out.map(0);
+  out.bytes(payload.data());
+  out.bytes(tag);
+  return out.take();
+}
+
 void algHeader(CborWriter& w, int extra = 0) {
   w.map(1 + extra);
   w.integer(1);
@@ -196,6 +220,76 @@ TEST_SUITE("Deterministic CBOR (RFC 8949 §4.2)") {
     CHECK(back.cat.catgeocoord->front().lat == 1.5);
     CHECK(back.cat.catgeocoord->front().lon == -0.25);
     CHECK(back.cat.catpor->probability == 0.5);
+  }
+}
+
+TEST_SUITE("Tokens from other issuers") {
+  // moqx writes moqt-reval, cti, iss, exp and moqt in that order and its
+  // protected header as {typ, alg}. Neither is RFC 8949 length-first order;
+  // neither RFC 8392 nor RFC 9052 requires it, and the tag covers the bytes.
+  TEST_CASE("Claims and header keys in any order are accepted") {
+    const int64_t exp = nowS() + 600;
+    auto token = mac0Payload(
+        [](CborWriter& w) {
+          w.map(2);
+          w.integer(16);
+          w.text("CAT");
+          w.integer(1);
+          w.integer(ALG_HMAC256_256);
+        },
+        [&](CborWriter& w) {
+          w.map(5);
+          w.integer(CLAIM_MOQT_REVAL);
+          w.integer(300);
+          w.integer(CLAIM_CTI);
+          w.bytes(std::vector<uint8_t>{'i', 'd'});
+          w.integer(CLAIM_ISS);
+          w.text("auth.example");
+          w.integer(CLAIM_EXP);
+          w.integer(exp);
+          w.integer(CLAIM_MOQT);  // {0: [[[6], [h'live']]]}
+          w.map(1);
+          w.integer(0);
+          w.array(1);
+          w.array(2);
+          w.array(1);
+          w.integer(moqt_actions::PUBLISH);
+          w.array(1);
+          w.bytes(std::vector<uint8_t>{'l', 'i', 'v', 'e'});
+        });
+    HmacSha256Algorithm hmac(kMacKey);
+    Cwt cwt = Cwt::validateCwt(token, hmac);
+    CHECK(cwt.payload.core.iss == "auth.example");
+    CHECK(cwt.payload.core.exp == exp);
+    CHECK(cwt.payload.core.cti == std::vector<uint8_t>{'i', 'd'});
+    const auto* moqt = cwt.payload.extended.getMoqtClaimsReadOnly();
+    REQUIRE(moqt != nullptr);
+    const MoqtTrackNamespace live{"live"};
+    CHECK(moqt->isAuthorized(moqt_actions::PUBLISH, live.view(),
+                             moqtBytes("x")));
+    CHECK(cwt.payload.extended.revalidationInterval() ==
+          std::chrono::milliseconds(300000));
+  }
+
+  TEST_CASE("Duplicate keys and non-shortest integers are still rejected") {
+    HmacSha256Algorithm hmac(kMacKey);
+    auto dup = mac0Payload([](CborWriter& w) { algHeader(w); },
+                           [](CborWriter& w) {
+                             w.map(2);
+                             w.integer(CLAIM_ISS);
+                             w.text("a");
+                             w.integer(CLAIM_ISS);
+                             w.text("b");
+                           });
+    CHECK_THROWS(Cwt::validateCwt(dup, hmac));
+    // {1: "a"} with the key written in two bytes (0x18 0x01).
+    auto wide = mac0Payload([](CborWriter& w) { algHeader(w); },
+                            [](CborWriter& w) {
+                              w.map(1);
+                              w.raw(std::vector<uint8_t>{0x18, 0x01});
+                              w.text("a");
+                            });
+    CHECK_THROWS(Cwt::validateCwt(wide, hmac));
   }
 }
 
