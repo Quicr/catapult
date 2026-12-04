@@ -7,7 +7,6 @@
 #include <unordered_map>
 
 #include "catapult/crypto.hpp"
-#include "catapult/key_resolver.hpp"
 
 namespace catapult {
 
@@ -30,7 +29,7 @@ struct DigestHash {
 struct VerifiedTokenCache::Shard {
   struct Entry {
     Digest digest;
-    std::shared_ptr<const Cwt> cwt;
+    std::shared_ptr<const VerifiedCwt> cwt;
     Clock::time_point expires_at;
   };
   std::mutex mu;
@@ -38,20 +37,14 @@ struct VerifiedTokenCache::Shard {
   std::unordered_map<Digest, std::list<Entry>::iterator, DigestHash> index;
 };
 
-VerifiedTokenCache::VerifiedTokenCache(
-    std::shared_ptr<const KeyResolver> resolver)
-    : VerifiedTokenCache(std::move(resolver), Options{}) {}
+VerifiedTokenCache::VerifiedTokenCache(CwtVerifier verifier)
+    : VerifiedTokenCache(std::move(verifier), Options{}) {}
 
-VerifiedTokenCache::VerifiedTokenCache(
-    std::shared_ptr<const KeyResolver> resolver, Options options)
-    : resolver_(std::move(resolver)), options_(options) {
-  if (!resolver_) {
-    throw std::invalid_argument("VerifiedTokenCache needs a KeyResolver");
-  }
+VerifiedTokenCache::VerifiedTokenCache(CwtVerifier verifier, Options options)
+    : verifier_(std::move(verifier)), options_(options) {
   if (options_.shards == 0) {
     throw std::invalid_argument("VerifiedTokenCache needs at least one shard");
   }
-  validateParseLimits(options_.limits);
   per_shard_capacity_ =
       (options_.capacity + options_.shards - 1) / options_.shards;
   shards_ = std::make_unique<Shard[]>(options_.shards);
@@ -67,13 +60,13 @@ VerifiedTokenCache::Shard& VerifiedTokenCache::shardFor(
 }
 
 bool VerifiedTokenCache::cacheable(
-    std::span<const uint8_t> cwtBytes) const noexcept {
+    std::span<const uint8_t> token) const noexcept {
   return per_shard_capacity_ != 0 &&
-         cwtBytes.size() <= options_.limits.max_decoded_cbor_bytes;
+         token.size() <= verifier_.limits().max_decoded_cbor_bytes;
 }
 
-std::shared_ptr<const Cwt> VerifiedTokenCache::lookup(const Digest& digest,
-                                                      Clock::time_point now) {
+std::shared_ptr<const VerifiedCwt> VerifiedTokenCache::lookup(
+    const Digest& digest, Clock::time_point now) {
   Shard& shard = shardFor(digest);
   std::lock_guard<std::mutex> lock(shard.mu);
   const auto it = shard.index.find(digest);
@@ -88,12 +81,12 @@ std::shared_ptr<const Cwt> VerifiedTokenCache::lookup(const Digest& digest,
 }
 
 void VerifiedTokenCache::store(const Digest& digest,
-                               const std::shared_ptr<const Cwt>& cwt,
+                               const std::shared_ptr<const VerifiedCwt>& cwt,
                                Clock::time_point now) {
   // Lifetime: until `exp` or `max_ttl`, whichever is sooner. Compared in
   // seconds so that a far-future `exp` cannot overflow the clock.
   Clock::time_point expires_at = now + options_.max_ttl;
-  if (const auto& exp = cwt->payload.core.exp) {
+  if (const auto& exp = cwt->claims.core.exp) {
     const int64_t nowSec =
         std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch())
             .count();
@@ -121,49 +114,26 @@ void VerifiedTokenCache::store(const Digest& digest,
   }
 }
 
-std::shared_ptr<const Cwt> VerifiedTokenCache::validate(
-    std::span<const uint8_t> cwtBytes, Clock::time_point now) {
-  auto verify = [&] {
-    return std::make_shared<const Cwt>(
-        Cwt::validateCwt(cwtBytes, *resolver_, options_.limits));
+VerifiedTokenCache::Outcome VerifiedTokenCache::verify(
+    std::span<const uint8_t> token, Clock::time_point now) {
+  auto verifyNow = [&]() -> Outcome {
+    auto cwt = verifier_.verify(token);
+    if (!cwt) return Outcome::error(cwt.error());
+    return Outcome(std::make_shared<const VerifiedCwt>(std::move(cwt).value()));
   };
-  if (!cacheable(cwtBytes)) {
+  if (!cacheable(token)) {
     misses_.fetch_add(1, std::memory_order_relaxed);
-    return verify();
+    return verifyNow();
   }
   Digest digest;
-  hashSha256Into(cwtBytes, digest);
+  hashSha256Into(token, digest);
   if (auto hit = lookup(digest, now)) {
     hits_.fetch_add(1, std::memory_order_relaxed);
-    return hit;
+    return Outcome(std::move(hit));
   }
   misses_.fetch_add(1, std::memory_order_relaxed);
-  auto cwt = verify();  // throws on failure: nothing is cached
-  store(digest, cwt, now);
-  return cwt;
-}
-
-std::shared_ptr<const Cwt> VerifiedTokenCache::tryValidate(
-    std::span<const uint8_t> cwtBytes, Clock::time_point now,
-    Cwt::Rejection* why) {
-  auto verify = [&]() -> std::shared_ptr<const Cwt> {
-    auto cwt = Cwt::tryValidateCwt(cwtBytes, *resolver_, options_.limits, why);
-    if (!cwt) return nullptr;
-    return std::make_shared<const Cwt>(std::move(*cwt));
-  };
-  if (!cacheable(cwtBytes)) {
-    misses_.fetch_add(1, std::memory_order_relaxed);
-    return verify();
-  }
-  Digest digest;
-  hashSha256Into(cwtBytes, digest);
-  if (auto hit = lookup(digest, now)) {
-    hits_.fetch_add(1, std::memory_order_relaxed);
-    return hit;
-  }
-  misses_.fetch_add(1, std::memory_order_relaxed);
-  auto cwt = verify();
-  if (cwt) store(digest, cwt, now);
+  auto cwt = verifyNow();
+  if (cwt) store(digest, *cwt, now);  // rejections are never cached
   return cwt;
 }
 

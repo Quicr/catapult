@@ -209,19 +209,17 @@ static void BM_VerifiedTokenCache_Hit_ES256(benchmark::State& state) {
   token.core.exp =
       std::chrono::system_clock::to_time_t(now + std::chrono::hours(1));
 
-  Cwt cwt(ALG_ES256, token);
-  cwt.withKeyId("es256-key");
-  auto cwtBytes = cwt.createCwt(CwtMode::Signed, signer);
+  auto cwtBytes = issueCwt(token, signer, {.kid = "es256-key"});
   auto span = std::span<const uint8_t>(cwtBytes.data(), cwtBytes.size());
 
   auto resolver = std::make_shared<StaticKeyResolver>();
   resolver->add("es256-key", ALG_ES256,
                 std::make_shared<Es256Algorithm>(keyPair.second));
-  VerifiedTokenCache cache(resolver);
-  (void)cache.validate(span);
+  VerifiedTokenCache cache{CwtVerifier(resolver)};
+  (void)cache.verify(span);
 
   for (auto _ : state) {
-    auto validated = cache.validate(span);
+    auto validated = cache.verify(span);
     benchmark::DoNotOptimize(validated);
   }
 

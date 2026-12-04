@@ -19,7 +19,6 @@
 #include "catapult/error.hpp"
 #include "catapult/internal/cbor_writer.hpp"
 #include "catapult/key_resolver.hpp"
-#include "catapult/verified_token_cache.hpp"
 
 using namespace catapult;
 using catapult::internal::CborWriter;
@@ -273,26 +272,5 @@ TEST_SUITE("tryValidateCwt") {
     CHECK_FALSE(
         Cwt::tryValidateCwt(macWithKid("k2"), resolver, {}, &w).has_value());
     CHECK(w == Rejection::UnknownKey);
-  }
-
-  TEST_CASE("VerifiedTokenCache::tryValidate caches only successes") {
-    auto resolver = std::make_shared<StaticKeyResolver>();
-    resolver->add("k1", ALG_HMAC256_256,
-                  std::make_shared<HmacSha256Algorithm>(kMacKey));
-    VerifiedTokenCache cache(resolver);
-    auto bad = macWithKid("k1");
-    bad.back() ^= 1;
-    Rejection w = Rejection{};
-    CHECK(cache.tryValidate(bad, std::chrono::system_clock::now(), &w) ==
-          nullptr);
-    CHECK(w == Rejection::BadSignature);
-    CHECK(cache.size() == 0);
-
-    const auto good = macWithKid("k1");
-    const auto first = cache.tryValidate(good);
-    REQUIRE(first != nullptr);
-    CHECK(cache.tryValidate(good) == first);
-    CHECK(cache.validate(good) == first);
-    CHECK(cache.stats().hits == 2);
   }
 }
