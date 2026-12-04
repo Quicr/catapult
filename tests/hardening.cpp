@@ -271,7 +271,34 @@ TEST_SUITE("Tokens from other issuers") {
           std::chrono::milliseconds(300000));
   }
 
-  TEST_CASE("Duplicate keys and non-shortest integers are still rejected") {
+  TEST_CASE("Wide integers and float64 numbers are accepted") {
+    // {1: "a", 4: exp} with key 1 written as 0x18 0x01 and exp as a uint64,
+    // plus moqt-reval 300.0 as a float64: valid CBOR, valid per the draft.
+    const int64_t exp = nowS() + 600;
+    auto token = mac0Payload([](CborWriter& w) { algHeader(w); },
+                             [&](CborWriter& w) {
+                               w.map(3);
+                               w.raw(std::vector<uint8_t>{0x18, 0x01});
+                               w.text("a");
+                               w.integer(CLAIM_EXP);
+                               std::vector<uint8_t> u64 = {0x1b};
+                               for (int i = 7; i >= 0; --i) {
+                                 u64.push_back(static_cast<uint8_t>(exp >> (8 * i)));
+                               }
+                               w.raw(u64);
+                               w.integer(CLAIM_MOQT_REVAL);
+                               // 300.0 as float64
+                               w.raw(std::vector<uint8_t>{0xfb, 0x40, 0x72, 0xc0,
+                                                          0, 0, 0, 0, 0});
+                             });
+    HmacSha256Algorithm hmac(kMacKey);
+    const auto t = Cwt::validateCwt(token, hmac).payload;
+    CHECK(t.core.iss == "a");
+    CHECK(t.core.exp == exp);
+    CHECK(t.extended.revalidationInterval() == std::chrono::milliseconds(300000));
+  }
+
+  TEST_CASE("Duplicate keys and undefined are still rejected") {
     HmacSha256Algorithm hmac(kMacKey);
     auto dup = mac0Payload([](CborWriter& w) { algHeader(w); },
                            [](CborWriter& w) {
@@ -282,14 +309,24 @@ TEST_SUITE("Tokens from other issuers") {
                              w.text("b");
                            });
     CHECK_THROWS(Cwt::validateCwt(dup, hmac));
-    // {1: "a"} with the key written in two bytes (0x18 0x01).
-    auto wide = mac0Payload([](CborWriter& w) { algHeader(w); },
-                            [](CborWriter& w) {
-                              w.map(1);
-                              w.raw(std::vector<uint8_t>{0x18, 0x01});
-                              w.text("a");
-                            });
-    CHECK_THROWS(Cwt::validateCwt(wide, hmac));
+    // The same key 1 twice, once in one byte and once in two (0x18 0x01).
+    auto wide_dup = mac0Payload([](CborWriter& w) { algHeader(w); },
+                                [](CborWriter& w) {
+                                  w.map(2);
+                                  w.integer(CLAIM_ISS);
+                                  w.text("a");
+                                  w.raw(std::vector<uint8_t>{0x18, 0x01});
+                                  w.text("b");
+                                });
+    CHECK_THROWS(Cwt::validateCwt(wide_dup, hmac));
+    // {1: undefined}
+    auto undef = mac0Payload([](CborWriter& w) { algHeader(w); },
+                             [](CborWriter& w) {
+                               w.map(1);
+                               w.integer(CLAIM_ISS);
+                               w.raw(std::vector<uint8_t>{0xf7});
+                             });
+    CHECK_THROWS(Cwt::validateCwt(undef, hmac));
   }
 }
 

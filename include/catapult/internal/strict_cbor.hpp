@@ -79,15 +79,19 @@ struct StrictCborOptions {
   }
 
   /// Options for signed or MACed input produced by other implementations
-  /// (CWT envelopes, protected headers, claim sets). RFC 8392 and RFC 9052
-  /// do not require deterministic encoding and the signature covers the
-  /// exact bytes, so map key order is not enforced: issuers that write
-  /// claims in their own order (moqx writes `cnf` before `iss`) must still
-  /// interoperate. Duplicate keys, indefinite lengths, non-shortest heads
-  /// and unexpected tags are still rejected.
+  /// (CWT envelopes, protected headers, claim sets); the same rules DPoP
+  /// proofs use. RFC 8392 and RFC 9052 do not require deterministic
+  /// encoding and the signature covers the exact bytes, so encoding choices
+  /// are not enforced: claims in the issuer's own order (moqx writes `cnf`
+  /// before `iss`), integers in a wider head than needed, or a `number`
+  /// claim such as `moqt-reval` sent as a float64 must still interoperate.
+  /// Duplicate keys (including the same integer in two widths), indefinite
+  /// lengths, `undefined` and unexpected tags are still rejected.
   static StrictCborOptions signedTokenInput() noexcept {
     StrictCborOptions o;
     o.require_canonical_map_order = false;
+    o.require_shortest_integer = false;
+    o.require_preferred_floats = false;
     return o;
   }
 
