@@ -90,21 +90,36 @@ KNOWN_DIVERGENCES = {
     ),
 }
 
-# cat-token error names -> c4m_validate error_type values.
+# cat-token error names -> c4m_validate outcomes: an error_type, or, for a
+# token CwtVerifier rejected, "rejection:<CwtRejection label>".
 ERROR_MAP = {
     "TokenExpired": {"TokenExpiredError"},
     "TokenNotYetValid": {"TokenNotYetValidError"},
-    "InvalidIssuer": {"InvalidIssuerError"},
+    "InvalidIssuer": {"InvalidIssuerError", "rejection:issuer_not_allowed"},
     "InvalidAudience": {"InvalidAudienceError"},
-    "SignatureVerificationFailed": {"SignatureVerificationError", "CryptoError"},
+    "SignatureVerificationFailed": {"rejection:bad_signature"},
     "InvalidTokenFormat": {
         "InvalidTokenFormatError",
         "InvalidCborError",
         "InvalidClaimValueError",
-        "SignatureVerificationError",
-        "CryptoError",
+        "rejection:malformed_cbor",
+        "rejection:bad_structure",
+        "rejection:bad_header",
+        "rejection:missing_algorithm",
+        "rejection:algorithm_mismatch",
+        "rejection:unsupported_algorithm",
+        "rejection:bad_signature",
+        "rejection:bad_claims",
+        "rejection:too_large",
     },
 }
+
+
+def outcome(res):
+    """The ERROR_MAP key a c4m_validate result stands for."""
+    if res.get("rejection"):
+        return "rejection:" + res["rejection"]
+    return res.get("error_type")
 
 # SubjectPublicKeyInfo prefix for an uncompressed P-256 point.
 P256_SPKI_PREFIX = bytes.fromhex(
@@ -320,7 +335,7 @@ def check_validation(r, vectors):
             r.record(v["id"], res["valid"], describe(res))
         else:
             want = ERROR_MAP.get(spec.get("expected_error"), set())
-            ok = not res["valid"] and (not want or res.get("error_type") in want)
+            ok = not res["valid"] and (not want or outcome(res) in want)
             r.record(
                 v["id"],
                 ok,
