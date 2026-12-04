@@ -104,6 +104,8 @@ details summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-
 #session { margin: 18px 0 30px; background: var(--panel); border: 1px solid var(--border);
   border-radius: 8px; padding: 14px 16px; }
 #session h2 { font-size: 15px; margin: 0 0 2px; }
+.session-head { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-wrap: wrap; }
 #session > p { margin: 0 0 10px; color: var(--muted); font-size: 13px; }
 table.items { width: 100%; border-collapse: collapse; }
 table.items td { padding: 7px 6px; border-top: 1px solid var(--border); vertical-align: middle; }
@@ -152,7 +154,8 @@ table.items td.acts button { margin-left: 4px; }
       <div class="wide"><p class="hint">Issuer keys sign tokens: ES256, PS256 or HS256
         (shared secret). DPoP client keys sign proofs: ES256, ES384 or EdDSA.</p></div>
     </div>
-    <div class="row"><button class="primary" id="k-run">Generate key</button></div>
+    <div class="row"><button class="primary" id="k-run">Generate key</button>
+      <button class="secondary" id="k-clear" type="button">Clear</button></div>
   </div>
   <div class="pane">
     <div class="pane-title"><span class="tag">Output</span>Generated key</div>
@@ -194,7 +197,8 @@ table.items td.acts button { margin-left: 4px; }
       <div class="wide"><label for="t-dpop_key">Bind to a DPoP client key (private PEM, optional)</label>
         <textarea id="t-dpop_key" class="short"></textarea></div>
     </div>
-    <div class="row"><button class="primary" id="t-run">Generate token</button></div>
+    <div class="row"><button class="primary" id="t-run">Generate token</button>
+      <button class="secondary" id="t-clear" type="button">Clear</button></div>
   </div>
   <div class="pane">
     <div class="pane-title"><span class="tag">Output</span>Generated token</div>
@@ -216,7 +220,8 @@ table.items td.acts button { margin-left: 4px; }
         <input id="p-namespace" placeholder="live/sports"></div>
       <div><label for="p-track">Track</label><input id="p-track" placeholder="video"></div>
     </div>
-    <div class="row"><button class="primary" id="p-run">Create proof</button></div>
+    <div class="row"><button class="primary" id="p-run">Create proof</button>
+      <button class="secondary" id="p-clear" type="button">Clear</button></div>
   </div>
   <div class="pane">
     <div class="pane-title"><span class="tag">Output</span>Generated proof</div>
@@ -265,8 +270,12 @@ table.items td.acts button { margin-left: 4px; }
 
 <!-- ======================= SESSION ======================= -->
 <section id="session">
-  <h2>Session</h2>
-  <p>Everything generated in this browser tab. Nothing is saved: reloading the page clears it.</p>
+  <div class="session-head">
+    <h2>Session</h2>
+    <button class="secondary" id="s-reset" type="button">Start new test</button>
+  </div>
+  <p>Everything generated in this browser tab. Nothing is saved: reloading the page clears it.
+     <b>Start new test</b> clears every tab and this list; <b>Clear</b> on a tab clears only that tab.</p>
   <table class="items"><tbody id="s-rows"></tbody></table>
 </section>
 </div>
@@ -512,11 +521,34 @@ $("p-run").addEventListener("click", async () => {
 });
 
 // --------------------------------------------------------------------------- validate
-$("v-clear").addEventListener("click", () => {
-  for (const id of ["token", "key", "iss", "aud", "namespace", "track", "now", "proof"]) $("v-" + id).value = "";
-  $("v-action").value = "";
-  for (const id of ["skip_dpop", "signature_only", "decode_only"]) $("v-" + id).checked = false;
-  $("v-out").replaceChildren(el("div", "empty", "The verdict, what was checked, and the token's claims appear here."));
+// --------------------------------------------------------------------------- clearing
+// Each output's empty-state text, captured at load so Clear restores it.
+const EMPTY_TEXT = {};
+for (const id of ["k", "t", "p", "v"]) EMPTY_TEXT[id] = $(id + "-out").textContent.trim();
+
+// Reset one tab: its inputs back to their initial values, its output empty.
+function clearTab(prefix) {
+  const tab = { k: "keys", t: "token", p: "proof", v: "validate" }[prefix];
+  for (const e of $(tab).querySelectorAll(".pane:first-child input, .pane:first-child textarea, .pane:first-child select")) {
+    if (e.type === "checkbox") e.checked = e.defaultChecked;
+    else if (e.tagName === "SELECT") {
+      const d = [...e.options].findIndex((o) => o.defaultSelected);
+      e.selectedIndex = d < 0 ? 0 : d;
+    } else e.value = e.defaultValue;
+  }
+  if (prefix === "p") $("p-action").value = "PUBLISH";
+  $(prefix + "-out").replaceChildren(el("div", "empty", EMPTY_TEXT[prefix]));
+}
+for (const p of ["k", "t", "p", "v"]) $(p + "-clear").addEventListener("click", () => clearTab(p));
+
+$("s-reset").addEventListener("click", () => {
+  if (Object.keys(S).length && !confirm("Clear every key, token, proof and result on this page?")) return;
+  for (const p of ["k", "t", "p", "v"]) clearTab(p);
+  for (const k of Object.keys(S)) delete S[k];
+  lastKey = null;
+  renderSession();
+  showTab("keys");
+  toast("Ready for a new test");
 });
 $("v-run").addEventListener("click", async () => {
   const out = $("v-out"), done = busy(out, $("v-run"));
