@@ -150,6 +150,18 @@ class CryptographicAlgorithm {
   }
 
   /**
+   * @brief Verify a signature over the concatenation of `parts`, without
+   *        joining them in a heap buffer.
+   *
+   * Used for COSE Sig_structure / MAC_structure input, whose pieces are
+   * views into the received token.
+   */
+  bool verifyParts(std::span<const std::span<const uint8_t>> parts,
+                   std::span<const uint8_t> signature) const {
+    return verifyPartsImpl(parts, signature);
+  }
+
+  /**
    * @brief Encrypt data with the algorithm
    * @param data Data to encrypt
    * @param iv Initialization vector (for AEAD algorithms)
@@ -225,6 +237,10 @@ class CryptographicAlgorithm {
       std::span<const uint8_t> data) const = 0;
   virtual bool verifyImpl(std::span<const uint8_t> data,
                           std::span<const uint8_t> signature) const = 0;
+  /// Default: gather `parts` into a stack buffer (heap only above 4 KiB)
+  /// and call `verifyImpl`. Streaming algorithms override it.
+  virtual bool verifyPartsImpl(std::span<const std::span<const uint8_t>> parts,
+                               std::span<const uint8_t> signature) const;
   virtual std::vector<uint8_t> encryptImpl(std::span<const uint8_t> data,
                                            std::span<const uint8_t> iv,
                                            std::span<const uint8_t> aad) const;
@@ -349,6 +365,8 @@ class Es256Algorithm : public CryptographicAlgorithm {
   std::vector<uint8_t> signImpl(std::span<const uint8_t> data) const override;
   bool verifyImpl(std::span<const uint8_t> data,
                   std::span<const uint8_t> signature) const override;
+  bool verifyPartsImpl(std::span<const std::span<const uint8_t>> parts,
+                       std::span<const uint8_t> signature) const override;
   int64_t algorithmId() const override;
 };
 
@@ -429,6 +447,8 @@ class Ps256Algorithm : public CryptographicAlgorithm {
   std::vector<uint8_t> signImpl(std::span<const uint8_t> data) const override;
   bool verifyImpl(std::span<const uint8_t> data,
                   std::span<const uint8_t> signature) const override;
+  bool verifyPartsImpl(std::span<const std::span<const uint8_t>> parts,
+                       std::span<const uint8_t> signature) const override;
   int64_t algorithmId() const override;
 };
 

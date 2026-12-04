@@ -13,6 +13,7 @@
 #include "catapult/dpop.hpp"
 #include "catapult/internal/cbor_extract.hpp"
 #include "catapult/internal/cbor_owned.hpp"
+#include "catapult/internal/cbor_reader.hpp"
 #include "catapult/internal/parse_limits.hpp"
 #include "catapult/internal/strict_cbor.hpp"
 #include "catapult/key_resolver.hpp"
@@ -203,6 +204,210 @@ void checkCoseHeaderBuckets(std::span<const uint8_t> protected_bytes,
   };
   if (prot) collect(prot.get(), true);
   collect(unprotected, false);
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy COSE_Sign1 / COSE_Mac0 verification
+// ---------------------------------------------------------------------------
+
+// A COSE header label: an integer in the COSE range or a text string.
+struct HeaderLabel {
+  bool is_int;
+  int64_t number;
+  std::string_view text;
+  bool operator==(const HeaderLabel& o) const noexcept {
+    return is_int == o.is_int && (is_int ? number == o.number : text == o.text);
+  }
+};
+
+// Same range rule as decodeAlgCborValue().
+bool readCoseInt(internal::CborReader& r, int64_t& out) {
+  const auto t = r.peekType();
+  if (t != internal::CborType::Uint && t != internal::CborType::Negint) {
+    return false;
+  }
+  int64_t v = 0;
+  try {
+    v = r.readInt();
+  } catch (const InvalidCborError&) {
+    return false;  // beyond int64
+  }
+  if (v < kMinCoseAlgId || v > kMaxCoseAlgId) return false;
+  out = v;
+  return true;
+}
+
+HeaderLabel readHeaderLabel(internal::CborReader& r) {
+  HeaderLabel l{};
+  if (readCoseInt(r, l.number)) {
+    l.is_int = true;
+    return l;
+  }
+  if (r.peekType() == internal::CborType::Text) {
+    l.text = r.readText();
+    return l;
+  }
+  throw InvalidTokenFormatError();
+}
+
+bool protectedHas(std::span<const uint8_t> prot, const HeaderLabel& label) {
+  if (prot.empty()) return false;
+  internal::CborReader r(prot);
+  const size_t n = r.readMapHeader();
+  for (size_t i = 0; i < n; ++i) {
+    if (readHeaderLabel(r) == label) return true;
+    r.skip();
+  }
+  return false;
+}
+
+// RFC 9052 §3 header rules (see checkCoseHeaderBuckets) on views, plus the
+// protected `alg`. Returns the alg, 0 when absent.
+int64_t checkHeadersZeroCopy(std::span<const uint8_t> prot,
+                             std::span<const uint8_t> unprot) {
+  int64_t alg = 0;
+  if (!prot.empty()) {
+    try {
+      internal::validateStrict(prot,
+                               internal::StrictCborOptions::signedTokenInput());
+    } catch (const InvalidCborError&) {
+      throw InvalidTokenFormatError();
+    }
+    internal::CborReader r(prot);
+    if (r.peekType() != internal::CborType::Map) {
+      throw InvalidTokenFormatError();
+    }
+    const size_t n = r.readMapHeader();
+    for (size_t i = 0; i < n; ++i) {
+      const HeaderLabel l = readHeaderLabel(r);
+      if (l.is_int && l.number == 2) {
+        throw InvalidClaimValueError(
+            "COSE 'crit' header parameter names an unsupported extension");
+      }
+      if (l.is_int && l.number == 1) {
+        if (!readCoseInt(r, alg)) throw InvalidTokenFormatError();
+        continue;
+      }
+      r.skip();
+    }
+  }
+  internal::CborReader u(unprot);
+  const size_t n = u.readMapHeader();
+  for (size_t i = 0; i < n; ++i) {
+    const HeaderLabel l = readHeaderLabel(u);
+    if (l.is_int && l.number == 2) {
+      throw InvalidClaimValueError(
+          "COSE 'crit' header parameter names an unsupported extension");
+    }
+    if (l.is_int && l.number == 1) {
+      throw InvalidClaimValueError(
+          "COSE 'alg' must be in the protected header");
+    }
+    if (protectedHas(prot, l)) {
+      throw InvalidClaimValueError(
+          "COSE header parameter appears in both header buckets");
+    }
+    u.skip();
+  }
+  return alg;
+}
+
+void putCborHead(uint8_t major, uint64_t v, uint8_t* out, size_t& at) {
+  const auto m = static_cast<uint8_t>(major << 5);
+  if (v < 24) {
+    out[at++] = static_cast<uint8_t>(m | v);
+    return;
+  }
+  const int n = v <= 0xFF ? 1 : v <= 0xFFFF ? 2 : v <= 0xFFFFFFFFull ? 4 : 8;
+  out[at++] = static_cast<uint8_t>(m | (n == 1   ? 24
+                                        : n == 2 ? 25
+                                        : n == 4 ? 26
+                                                 : 27));
+  for (int i = n - 1; i >= 0; --i)
+    out[at++] = static_cast<uint8_t>(v >> (8 * i));
+}
+
+// The ToBeSigned / ToBeMaced bytes, [context, protected, h'', payload], as
+// four pieces: two small heads written here and two views into the token.
+struct CoseToBeSigned {
+  std::array<uint8_t, 24> head{};
+  std::array<uint8_t, 10> mid{};
+  std::array<std::span<const uint8_t>, 4> parts;
+
+  CoseToBeSigned(std::string_view context, std::span<const uint8_t> prot,
+                 std::span<const uint8_t> payload) {
+    size_t h = 0;
+    putCborHead(4, 4, head.data(), h);  // array(4)
+    putCborHead(3, context.size(), head.data(), h);
+    std::memcpy(head.data() + h, context.data(), context.size());
+    h += context.size();
+    putCborHead(2, prot.size(), head.data(), h);
+    size_t m = 0;
+    putCborHead(2, 0, mid.data(), m);  // external_aad: h''
+    putCborHead(2, payload.size(), mid.data(), m);
+    parts = {std::span<const uint8_t>(head.data(), h), prot,
+             std::span<const uint8_t>(mid.data(), m), payload};
+  }
+};
+
+// Verifies a COSE_Sign1 or COSE_Mac0 token on views into `cwtBytes`
+// without allocating, checking header and algorithm before any crypto, and
+// returns its payload. Returns nullopt for a three-element body
+// (COSE_Encrypt0), which the general path handles.
+std::optional<std::span<const uint8_t>> verifySingleCose(
+    std::span<const uint8_t> cwtBytes,
+    const CryptographicAlgorithm& algorithm) {
+  internal::validateStrict(cwtBytes, singleRecipientEnvelope());
+  internal::CborReader r(cwtBytes);
+  std::optional<uint64_t> tag;
+  if (r.peekType() == internal::CborType::Tag) tag = r.readTag();
+  if (r.peekType() != internal::CborType::Array) {
+    throw InvalidTokenFormatError();
+  }
+  const size_t elements = r.readArrayHeader();
+  if (elements == 3) return std::nullopt;
+  if (elements != 4) throw InvalidTokenFormatError();
+  if (r.peekType() != internal::CborType::Bytes) {
+    throw InvalidTokenFormatError();
+  }
+  const auto prot = r.readBytes();
+  if (r.peekType() != internal::CborType::Map) {
+    throw InvalidTokenFormatError();
+  }
+  const auto unprot = r.readRawItem();
+  if (r.peekType() != internal::CborType::Bytes) {
+    throw InvalidTokenFormatError();
+  }
+  const auto payload = r.readBytes();
+  if (r.peekType() != internal::CborType::Bytes) {
+    throw InvalidTokenFormatError();  // COSE_Sign is not handled here
+  }
+  const auto signature = r.readBytes();
+
+  const int64_t headerAlg = checkHeadersZeroCopy(prot, unprot);
+  // Algorithm checks come before any crypto, so a token naming another
+  // algorithm costs no verification work.
+  if (headerAlg == 0) {
+    throw CryptoError("Token missing required algorithm header");
+  }
+  if (headerAlg != algorithm.algorithmId()) {
+    throw CryptoError(
+        "Token algorithm does not match provided verification algorithm");
+  }
+  const bool isMac = headerAlg == ALG_HMAC256_256;
+  if (!isMac && headerAlg != ALG_ES256 && headerAlg != ALG_PS256) {
+    throw CryptoError("Unknown algorithm ID in token header");
+  }
+  if (tag.has_value() && *tag != (isMac ? 17u : 18u)) {
+    throw InvalidTokenFormatError();
+  }
+  const CoseToBeSigned tbs(isMac ? "MAC0" : "Signature1", prot, payload);
+  if (!algorithm.verifyParts(tbs.parts, signature)) {
+    throw SignatureVerificationError(
+        isMac ? "COSE_Mac0 tag verification failed"
+              : "COSE_Sign1 signature verification failed");
+  }
+  return payload;
 }
 
 // CTA-5007-B `catnip` entry: RFC 9164 tagged address (52/54 bstr) or
@@ -1211,6 +1416,9 @@ class ClaimProcessor {
 };
 
 Cwt::Cwt(int64_t alg, const CatToken& token) : header(alg), payload(token) {}
+
+Cwt::Cwt(int64_t alg, CatToken&& token)
+    : header(alg), payload(std::move(token)) {}
 
 Cwt& Cwt::withKeyId(const std::string& kid) {
   header.kid = kid;
@@ -2705,8 +2913,15 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
   try {
     CAT_LOG_DEBUG("Validating CWT token of {} bytes", cwtBytes.size());
 
-    // Outer COSE envelope: strict loader with the RFC 8152 single-
-    // recipient tags whitelisted. This is the single strict-CBOR
+    // COSE_Sign1 / COSE_Mac0: verified on views into the token, no copies.
+    if (auto payload = verifySingleCose(cwtBytes, algorithm)) {
+      Cwt verified(algorithm.algorithmId(), decodePayload(*payload));
+      CAT_LOG_DEBUG("CWT validation successful");
+      return verified;
+    }
+
+    // COSE_Encrypt0. Outer COSE envelope: strict loader with the RFC 8152
+    // single- recipient tags whitelisted. This is the single strict-CBOR
     // boundary for the outer body — no ad-hoc raw parse remains. If the
     // producer emitted a tag, it must be 16 (COSE_Encrypt0), 17
     // (COSE_Mac0), or 18 (COSE_Sign1); anything else is rejected before
@@ -2927,7 +3142,7 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
       throw CryptoError("Unknown algorithm ID in token header");
     }
 
-    Cwt validatedCwt(algId, decodedPayload);
+    Cwt validatedCwt(algId, std::move(decodedPayload));
 
     if (isMultiSigned) {
       validatedCwt.signatures = std::move(validatedSignatures);

@@ -337,6 +337,30 @@ std::vector<uint8_t> createJwtSigningInput(
   return std::vector<uint8_t>(signingInput.begin(), signingInput.end());
 }
 
+bool CryptographicAlgorithm::verifyPartsImpl(
+    std::span<const std::span<const uint8_t>> parts,
+    std::span<const uint8_t> signature) const {
+  size_t total = 0;
+  for (const auto& part : parts) total += part.size();
+  // Tokens are a few hundred bytes: gather on the stack, not the heap.
+  constexpr size_t kStackBytes = 4096;
+  if (total <= kStackBytes) {
+    std::array<uint8_t, kStackBytes> buf;
+    size_t at = 0;
+    for (const auto& part : parts) {
+      if (!part.empty()) std::memcpy(buf.data() + at, part.data(), part.size());
+      at += part.size();
+    }
+    return verifyImpl({buf.data(), total}, signature);
+  }
+  std::vector<uint8_t> joined;
+  joined.reserve(total);
+  for (const auto& part : parts) {
+    joined.insert(joined.end(), part.begin(), part.end());
+  }
+  return verifyImpl(joined, signature);
+}
+
 //
 // HmacSha256Algorithm
 //
@@ -656,44 +680,31 @@ std::vector<uint8_t> es256DerToRaw(std::span<const uint8_t> der) {
   return raw;
 }
 
-std::vector<uint8_t> es256RawToDer(std::span<const uint8_t> raw) {
+// DER `SEQUENCE { INTEGER r, INTEGER s }` for a raw 64-byte r || s, written
+// into `out` (72 bytes is the most it can take). Returns the length. Done by
+// hand so verification allocates nothing: each INTEGER drops leading zero
+// bytes and gains one zero byte back if its top bit is set.
+size_t es256RawToDer(std::span<const uint8_t> raw,
+                     std::array<uint8_t, 72>& out) {
   if (raw.size() != kEs256RawSignatureBytes) {
     throw CryptoError("ES256 raw signature must be exactly 64 bytes");
   }
-  BIGNUM* r = BN_bin2bn(raw.data(), kEs256ComponentBytes, nullptr);
-  BIGNUM* s = BN_bin2bn(raw.data() + kEs256ComponentBytes, kEs256ComponentBytes,
-                        nullptr);
-  if (!r || !s) {
-    if (r) BN_free(r);
-    if (s) BN_free(s);
-    throw CryptoError("Failed to allocate BIGNUM for ES256 signature");
+  size_t at = 2;  // room for the SEQUENCE header
+  for (size_t part = 0; part < 2; ++part) {
+    const uint8_t* v = raw.data() + part * kEs256ComponentBytes;
+    size_t skip = 0;
+    while (skip < kEs256ComponentBytes - 1 && v[skip] == 0) ++skip;
+    const size_t len = kEs256ComponentBytes - skip;
+    const bool pad = (v[skip] & 0x80) != 0;
+    out[at++] = 0x02;  // INTEGER
+    out[at++] = static_cast<uint8_t>(len + (pad ? 1 : 0));
+    if (pad) out[at++] = 0x00;
+    std::memcpy(out.data() + at, v + skip, len);
+    at += len;
   }
-  ECDSA_SIG* sig = ECDSA_SIG_new();
-  if (!sig) {
-    BN_free(r);
-    BN_free(s);
-    throw CryptoError("Failed to allocate ECDSA_SIG");
-  }
-  // ECDSA_SIG_set0 takes ownership of r and s.
-  if (ECDSA_SIG_set0(sig, r, s) != 1) {
-    BN_free(r);
-    BN_free(s);
-    ECDSA_SIG_free(sig);
-    throw CryptoError("Failed to populate ECDSA_SIG");
-  }
-  int derLen = i2d_ECDSA_SIG(sig, nullptr);
-  if (derLen <= 0) {
-    ECDSA_SIG_free(sig);
-    throw CryptoError("Failed to determine DER ECDSA size");
-  }
-  std::vector<uint8_t> der(static_cast<size_t>(derLen));
-  uint8_t* out = der.data();
-  int written = i2d_ECDSA_SIG(sig, &out);
-  ECDSA_SIG_free(sig);
-  if (written != derLen) {
-    throw CryptoError("Failed to serialize DER ECDSA signature");
-  }
-  return der;
+  out[0] = 0x30;  // SEQUENCE; content is at most 70 bytes, a short length
+  out[1] = static_cast<uint8_t>(at - 2);
+  return at;
 }
 }  // namespace
 
@@ -733,6 +744,13 @@ std::vector<uint8_t> Es256Algorithm::signImpl(
 
 bool Es256Algorithm::verifyImpl(std::span<const uint8_t> data,
                                 std::span<const uint8_t> signature) const {
+  const std::span<const uint8_t> parts[] = {data};
+  return verifyPartsImpl(parts, signature);
+}
+
+bool Es256Algorithm::verifyPartsImpl(
+    std::span<const std::span<const uint8_t>> parts,
+    std::span<const uint8_t> signature) const {
   if (!pImpl_->publicKey) {
     return false;
   }
@@ -743,12 +761,8 @@ bool Es256Algorithm::verifyImpl(std::span<const uint8_t> data,
     return false;
   }
 
-  std::vector<uint8_t> derSignature;
-  try {
-    derSignature = es256RawToDer(signature);
-  } catch (const CryptoError&) {
-    return false;
-  }
+  std::array<uint8_t, 72> der;
+  const size_t der_len = es256RawToDer(signature, der);
 
   auto mdctx = EvpMdCtxWrapper(EVP_MD_CTX_new());
   if (!mdctx.get()) return false;
@@ -757,14 +771,12 @@ bool Es256Algorithm::verifyImpl(std::span<const uint8_t> data,
                            pImpl_->publicKey.get()) <= 0) {
     return false;
   }
-
-  if (EVP_DigestVerifyUpdate(mdctx.get(), data.data(), data.size()) <= 0) {
-    return false;
+  for (const auto& part : parts) {
+    if (EVP_DigestVerifyUpdate(mdctx.get(), part.data(), part.size()) <= 0) {
+      return false;
+    }
   }
-
-  int result = EVP_DigestVerifyFinal(mdctx.get(), derSignature.data(),
-                                     derSignature.size());
-  return result == 1;
+  return EVP_DigestVerifyFinal(mdctx.get(), der.data(), der_len) == 1;
 }
 
 int64_t Es256Algorithm::algorithmId() const { return ALG_ES256; }
@@ -982,6 +994,13 @@ std::vector<uint8_t> Ps256Algorithm::signImpl(
 
 bool Ps256Algorithm::verifyImpl(std::span<const uint8_t> data,
                                 std::span<const uint8_t> signature) const {
+  const std::span<const uint8_t> parts[] = {data};
+  return verifyPartsImpl(parts, signature);
+}
+
+bool Ps256Algorithm::verifyPartsImpl(
+    std::span<const std::span<const uint8_t>> parts,
+    std::span<const uint8_t> signature) const {
   if (!pImpl_->publicKey) return false;
 
   // PS256 signatures are exactly `modulus/8` bytes. Reject anything else
@@ -1004,9 +1023,10 @@ bool Ps256Algorithm::verifyImpl(std::span<const uint8_t> data,
   } catch (const CryptoError&) {
     return false;
   }
-
-  if (EVP_DigestVerifyUpdate(mdctx.get(), data.data(), data.size()) <= 0) {
-    return false;
+  for (const auto& part : parts) {
+    if (EVP_DigestVerifyUpdate(mdctx.get(), part.data(), part.size()) <= 0) {
+      return false;
+    }
   }
   return EVP_DigestVerifyFinal(mdctx.get(), signature.data(),
                                signature.size()) == 1;

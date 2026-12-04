@@ -125,6 +125,8 @@ class Cwt {
    * @param token CAT token payload
    */
   Cwt(int64_t alg, const CatToken& token);
+  /// As above, taking ownership of the token instead of copying it.
+  Cwt(int64_t alg, CatToken&& token);
 
   /**
    * @brief Set the key ID in the header
