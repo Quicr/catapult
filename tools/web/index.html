@@ -1,0 +1,557 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>C4M Token Tool</title>
+<style>
+:root {
+  --bg: #f4f6f9; --panel: #ffffff; --panel-2: #f8f9fb; --text: #1b2130;
+  --muted: #5b6477; --border: #d8dce4; --accent: #2457c5; --accent-text: #fff;
+  --ok-bg: #e3f4e8; --ok: #146a37; --bad-bg: #fbe8e8; --bad: #a01c1c;
+  --warn-bg: #fdf3dc; --warn: #845400; --code-bg: #f1f3f7; --focus: #8fb0ff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11141a; --panel: #1a1e26; --panel-2: #161a21; --text: #e3e6ee;
+    --muted: #98a1b3; --border: #2d3340; --accent: #6d9bff; --accent-text: #0b1020;
+    --ok-bg: #12301f; --ok: #82dca6; --bad-bg: #381616; --bad: #ff9f9f;
+    --warn-bg: #33270e; --warn: #f2c565; --code-bg: #12161d; --focus: #4d6fc2;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.92em; }
+.wrap { max-width: 1240px; margin: 0 auto; padding: 0 16px; }
+header { padding: 20px 0 6px; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+header p { margin: 0; color: var(--muted); max-width: 70ch; }
+#backend { font-size: 13px; color: var(--muted); margin-top: 6px; }
+
+nav { display: flex; gap: 4px; margin-top: 14px; flex-wrap: wrap; }
+nav button { border: 1px solid var(--border); border-bottom: none; background: transparent;
+  color: var(--muted); padding: 9px 16px; border-radius: 8px 8px 0 0; cursor: pointer;
+  font: inherit; }
+nav button.active { background: var(--panel); color: var(--text); font-weight: 600; }
+nav .step { display: inline-block; min-width: 20px; height: 20px; line-height: 20px;
+  border-radius: 10px; background: var(--code-bg); color: var(--muted); font-size: 12px;
+  text-align: center; margin-right: 6px; }
+
+.tab { display: none; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 0 8px 8px 8px; }
+.tab.active { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 900px) { .tab.active { grid-template-columns: minmax(0, 1fr); } }
+.pane { padding: 16px; min-width: 0; }
+.pane + .pane { border-left: 1px solid var(--border); background: var(--panel-2); }
+@media (max-width: 900px) { .pane + .pane { border-left: none; border-top: 1px solid var(--border); } }
+.pane-title { display: flex; align-items: center; gap: 8px; margin: 0 0 12px;
+  font-size: 13px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase;
+  color: var(--muted); }
+.pane-title .tag { padding: 2px 8px; border-radius: 4px; background: var(--code-bg); }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+.wide { grid-column: 1 / -1; }
+label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+input, select, textarea { width: 100%; padding: 7px 9px; font: inherit; color: var(--text);
+  background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+input:focus, select:focus, textarea:focus, button:focus-visible { outline: 2px solid var(--focus);
+  outline-offset: 1px; }
+textarea { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 13px;
+  min-height: 80px; resize: vertical; }
+textarea.short { min-height: 44px; }
+.hint { font-size: 13px; color: var(--muted); margin: 5px 0 0; }
+.checks { display: flex; gap: 16px; flex-wrap: wrap; }
+.checks label { display: flex; gap: 6px; align-items: center; color: var(--text);
+  font-size: 14px; margin: 0; }
+.checks input { width: auto; }
+.row { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; align-items: center; }
+button { font: inherit; cursor: pointer; border-radius: 6px; }
+button.primary { background: var(--accent); color: var(--accent-text); border: none;
+  padding: 9px 16px; font-weight: 600; }
+button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--border);
+  padding: 8px 12px; }
+button.small { background: transparent; color: var(--accent); border: 1px solid var(--border);
+  padding: 3px 9px; font-size: 13px; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.empty { color: var(--muted); border: 1px dashed var(--border); border-radius: 8px;
+  padding: 22px 16px; text-align: center; }
+.banner { border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+.banner .big { font-size: 20px; font-weight: 800; }
+.banner .why { margin-top: 2px; word-break: break-word; }
+.banner.ok { background: var(--ok-bg); color: var(--ok); }
+.banner.bad { background: var(--bad-bg); color: var(--bad); }
+.banner.warn { background: var(--warn-bg); color: var(--warn); }
+.out { margin-bottom: 14px; }
+.out-head { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; flex-wrap: wrap; }
+.out-head h3 { margin: 0; font-size: 14px; flex: 1; min-width: 120px; }
+.meta { font-size: 13px; color: var(--muted); }
+pre.value { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px;
+  padding: 10px; margin: 0; overflow: auto; max-height: 360px; font-size: 13px;
+  white-space: pre-wrap; word-break: break-all; }
+ul.items { list-style: none; margin: 0; padding: 0; }
+ul.items li { padding: 3px 0 3px 22px; position: relative; }
+ul.items.passed li::before { content: "✓"; position: absolute; left: 2px; color: var(--ok);
+  font-weight: 700; }
+ul.items.planned li::before { content: "•"; position: absolute; left: 6px; color: var(--muted); }
+ul.items.warned li { color: var(--warn); }
+ul.items.warned li::before { content: "!"; position: absolute; left: 6px; font-weight: 800; }
+details summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-bottom: 6px; }
+
+#session { margin: 18px 0 30px; background: var(--panel); border: 1px solid var(--border);
+  border-radius: 8px; padding: 14px 16px; }
+#session h2 { font-size: 15px; margin: 0 0 2px; }
+#session > p { margin: 0 0 10px; color: var(--muted); font-size: 13px; }
+table.items { width: 100%; border-collapse: collapse; }
+table.items td { padding: 7px 6px; border-top: 1px solid var(--border); vertical-align: middle; }
+table.items td.name { font-weight: 600; width: 190px; }
+table.items td.state { color: var(--muted); font-size: 13px; }
+table.items td.acts { text-align: right; white-space: nowrap; }
+table.items td.acts button { margin-left: 4px; }
+@media (max-width: 700px) {
+  table.items td { display: block; border-top: none; padding: 2px 0; }
+  table.items tr { display: block; border-top: 1px solid var(--border); padding: 8px 0; }
+  table.items td.acts { text-align: left; }
+  table.items td.acts button { margin: 4px 4px 0 0; }
+}
+.toast { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+  background: var(--text); color: var(--bg); padding: 8px 14px; border-radius: 6px;
+  font-size: 14px; opacity: 0; transition: opacity 0.2s; pointer-events: none; }
+.toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <h1>C4M Token Tool</h1>
+  <p>Generate and validate CAT-4-MOQT (draft-ietf-moq-c4m) tokens with catapult.
+     Fill in the <b>Input</b> side of a tab; the result appears on its
+     <b>Output</b> side, and everything you create is listed under
+     <b>Session</b> at the bottom.</p>
+  <div id="backend"></div>
+</header>
+
+<nav>
+  <button data-tab="keys"><span class="step">1</span>Keys</button>
+  <button data-tab="token"><span class="step">2</span>Generate token</button>
+  <button data-tab="proof"><span class="step">3</span>DPoP proof</button>
+  <button data-tab="validate" class="active"><span class="step">4</span>Validate</button>
+</nav>
+
+<!-- ======================= KEYS ======================= -->
+<section class="tab" id="keys">
+  <div class="pane">
+    <div class="pane-title"><span class="tag">Input</span>New key</div>
+    <div class="grid">
+      <div><label for="k-alg">Algorithm</label>
+        <select id="k-alg"><option>ES256</option><option>ES384</option>
+        <option>PS256</option><option>EdDSA</option><option>HS256</option></select></div>
+      <div class="wide"><p class="hint">Issuer keys sign tokens: ES256, PS256 or HS256
+        (shared secret). DPoP client keys sign proofs: ES256, ES384 or EdDSA.</p></div>
+    </div>
+    <div class="row"><button class="primary" id="k-run">Generate key</button></div>
+  </div>
+  <div class="pane">
+    <div class="pane-title"><span class="tag">Output</span>Generated key</div>
+    <div id="k-out"><div class="empty">The new key appears here.</div></div>
+  </div>
+</section>
+
+<!-- ======================= TOKEN ======================= -->
+<section class="tab" id="token">
+  <div class="pane">
+    <div class="pane-title"><span class="tag">Input</span>Token claims</div>
+    <div class="grid">
+      <div class="wide"><label for="t-key">Issuer private key (PEM) or HS256 secret (hex)</label>
+        <textarea id="t-key" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+        <p class="hint">Create one on the Keys tab, or paste your own.</p></div>
+      <div><label for="t-alg">Algorithm</label>
+        <select id="t-alg"><option value="">From the key</option><option>ES256</option>
+        <option>PS256</option><option>HS256</option></select></div>
+      <div><label for="t-kid">Key id (kid)</label><input id="t-kid"></div>
+      <div><label for="t-iss">Issuer</label><input id="t-iss" placeholder="auth.example"></div>
+      <div><label for="t-aud">Audiences (one per line)</label>
+        <textarea id="t-aud" class="short" placeholder="relay.example"></textarea></div>
+      <div><label for="t-sub">Subject</label><input id="t-sub"></div>
+      <div><label for="t-cti">Token id (cti)</label><input id="t-cti"></div>
+      <div><label for="t-exp_in">Expires in (seconds from now)</label>
+        <input id="t-exp_in" inputmode="numeric" placeholder="3600"></div>
+      <div><label for="t-nbf">Not before (Unix time, seconds)</label>
+        <input id="t-nbf" inputmode="numeric" placeholder="empty = valid now">
+        <p class="hint">Now is <code id="t-now"></code>.
+          <button class="small" id="t-nbf-now" type="button">+1 hour</button></p></div>
+      <div><label for="t-reval">moqt-reval (seconds)</label><input id="t-reval" inputmode="numeric"></div>
+      <div><label for="t-format">Token encoding</label>
+        <select id="t-format"><option value="base64">base64url</option><option value="hex">hex</option></select></div>
+      <div class="wide"><label for="t-scopes">MOQT scopes, one per line: ACTIONS:NAMESPACE:TRACK</label>
+        <textarea id="t-scopes" class="short" placeholder="publish,subscribe:live/*:video"></textarea>
+        <p class="hint"><code>x</code> exact, <code>x*</code> prefix, <code>*x</code> suffix,
+          <code>*</code> any field. A trailing <code>/*</code> allows more namespace fields.
+          Empty namespace or track means any.</p></div>
+      <div class="wide"><label for="t-dpop_key">Bind to a DPoP client key (private PEM, optional)</label>
+        <textarea id="t-dpop_key" class="short"></textarea></div>
+    </div>
+    <div class="row"><button class="primary" id="t-run">Generate token</button></div>
+  </div>
+  <div class="pane">
+    <div class="pane-title"><span class="tag">Output</span>Generated token</div>
+    <div id="t-out"><div class="empty">The signed token and its decoded claims appear here.</div></div>
+  </div>
+</section>
+
+<!-- ======================= PROOF ======================= -->
+<section class="tab" id="proof">
+  <div class="pane">
+    <div class="pane-title"><span class="tag">Input</span>Request to prove</div>
+    <div class="grid">
+      <div class="wide"><label for="p-dpop_key">DPoP client private key (PEM)</label>
+        <textarea id="p-dpop_key"></textarea></div>
+      <div class="wide"><label for="p-token">Token the proof goes with</label>
+        <textarea id="p-token" class="short"></textarea></div>
+      <div><label for="p-action">MOQT action</label><select id="p-action"></select></div>
+      <div><label for="p-namespace">Namespace (fields split by /)</label>
+        <input id="p-namespace" placeholder="live/sports"></div>
+      <div><label for="p-track">Track</label><input id="p-track" placeholder="video"></div>
+    </div>
+    <div class="row"><button class="primary" id="p-run">Create proof</button></div>
+  </div>
+  <div class="pane">
+    <div class="pane-title"><span class="tag">Output</span>Generated proof</div>
+    <div id="p-out"><div class="empty">The DPoP proof appears here.</div></div>
+  </div>
+</section>
+
+<!-- ======================= VALIDATE ======================= -->
+<section class="tab active" id="validate">
+  <div class="pane">
+    <div class="pane-title"><span class="tag">Input</span>Token to check</div>
+    <div class="grid">
+      <div class="wide"><label for="v-token">Token (base64url, base64 or hex)</label>
+        <textarea id="v-token" placeholder="0oRMowEm..."></textarea></div>
+      <div class="wide"><label for="v-key">Issuer public key (PEM) or HS256 secret (hex)</label>
+        <textarea id="v-key" class="short" placeholder="-----BEGIN PUBLIC KEY-----"></textarea></div>
+      <div><label for="v-iss">Accepted issuers (one per line)</label>
+        <textarea id="v-iss" class="short"></textarea></div>
+      <div><label for="v-aud">Accepted audiences (one per line)</label>
+        <textarea id="v-aud" class="short"></textarea></div>
+      <div><label for="v-action">MOQT action</label>
+        <select id="v-action"><option value="">(no scope check)</option></select></div>
+      <div><label for="v-namespace">Namespace (fields split by /)</label>
+        <input id="v-namespace" placeholder="live/sports"></div>
+      <div><label for="v-track">Track</label><input id="v-track" placeholder="video"></div>
+      <div><label for="v-now">Validate as of (Unix time)</label>
+        <input id="v-now" inputmode="numeric" placeholder="empty = now"></div>
+      <div class="wide"><label for="v-proof">DPoP proof (for tokens bound with cnf)</label>
+        <textarea id="v-proof" class="short"></textarea></div>
+      <div class="wide checks">
+        <label><input type="checkbox" id="v-skip_dpop"> Ignore DPoP binding</label>
+        <label><input type="checkbox" id="v-signature_only"> Signature only</label>
+        <label><input type="checkbox" id="v-decode_only"> Decode only (no checks, no key)</label>
+      </div>
+    </div>
+    <div class="row">
+      <button class="primary" id="v-run">Validate</button>
+      <button class="secondary" id="v-clear" type="button">Clear</button>
+    </div>
+  </div>
+  <div class="pane">
+    <div class="pane-title"><span class="tag">Output</span>Validation result</div>
+    <div id="v-out"><div class="empty">The verdict, what was checked, and the token's claims appear here.</div></div>
+  </div>
+</section>
+
+<!-- ======================= SESSION ======================= -->
+<section id="session">
+  <h2>Session</h2>
+  <p>Everything generated in this browser tab. Nothing is saved: reloading the page clears it.</p>
+  <table class="items"><tbody id="s-rows"></tbody></table>
+</section>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------------------
+// Backend: the page calls api(name, request). When a WebAssembly build of the
+// tools is loaded it defines window.C4M_BACKEND and everything runs in the
+// browser; otherwise requests go to the c4m_web.py server.
+// ---------------------------------------------------------------------------
+async function api(name, body) {
+  if (window.C4M_BACKEND) return window.C4M_BACKEND.call(name, body);
+  const res = await fetch("/api/" + name, { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+const ACTIONS = ["SETUP", "PUBLISH_NAMESPACE", "SUBSCRIBE_NAMESPACE", "SUBSCRIBE",
+  "REQUEST_UPDATE", "PUBLISH", "FETCH", "TRACK_STATUS", "SUBSCRIBE_TRACKS"];
+const $ = (id) => document.getElementById(id);
+for (const sel of [$("v-action"), $("p-action")]) for (const a of ACTIONS) sel.add(new Option(a, a));
+$("p-action").value = "PUBLISH";
+$("backend").textContent = window.C4M_BACKEND
+  ? "Runs entirely in your browser (WebAssembly). Keys and tokens never leave this page."
+  : "Running against the local c4m_web.py server.";
+
+function nowSec() { return Math.floor(Date.now() / 1000); }
+function tickNow() { $("t-now").textContent = nowSec(); }
+tickNow(); setInterval(tickNow, 1000);
+$("t-nbf-now").addEventListener("click", () => { $("t-nbf").value = nowSec() + 3600; });
+
+// --------------------------------------------------------------------------- tabs
+function showTab(tab) {
+  document.querySelectorAll("nav button").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".tab").forEach((s) => s.classList.toggle("active", s.id === tab));
+}
+document.querySelectorAll("nav button").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+
+// --------------------------------------------------------------------------- helpers
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove("show"), 1600);
+}
+async function copy(text, what) {
+  try { await navigator.clipboard.writeText(text); }
+  catch (_) {
+    const ta = el("textarea"); ta.value = text; document.body.append(ta); ta.select();
+    document.execCommand("copy"); ta.remove();
+  }
+  toast(what + " copied");
+}
+function download(text, filename) {
+  const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+  const a = el("a"); a.href = url; a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function btn(label, onClick, cls) {
+  const b = el("button", cls || "small", label); b.type = "button"; b.addEventListener("click", onClick); return b;
+}
+// One labelled output value with Copy / Download / extra buttons.
+function valueBlock(title, text, opts) {
+  opts = opts || {};
+  const box = el("div", "out");
+  const head = el("div", "out-head");
+  head.append(el("h3", "", title));
+  if (opts.meta) head.append(el("span", "meta", opts.meta));
+  head.append(btn("Copy", () => copy(text, title)));
+  if (opts.file) head.append(btn("Download", () => download(text, opts.file)));
+  for (const [label, fn] of opts.extra || []) head.append(btn(label, fn));
+  box.append(head, el("pre", "value", text));
+  return box;
+}
+function listBlock(title, items, cls) {
+  const box = el("div", "out");
+  const head = el("div", "out-head"); head.append(el("h3", "", title));
+  const ul = el("ul", "items " + cls);
+  for (const i of items) ul.append(el("li", "", i));
+  box.append(head, ul);
+  return box;
+}
+function banner(kind, big, why) {
+  const b = el("div", "banner " + kind);
+  b.append(el("div", "big", big));
+  if (why) b.append(el("div", "why", why));
+  return b;
+}
+function busy(out, button) {
+  out.replaceChildren(el("div", "empty", "Working…"));
+  button.disabled = true;
+  return () => { button.disabled = false; };
+}
+function collect(prefix, names) {
+  const o = {};
+  for (const n of names) { const e = $(prefix + "-" + n); o[n] = e.type === "checkbox" ? e.checked : e.value; }
+  return o;
+}
+
+// --------------------------------------------------------------------------- session
+const SESSION = [
+  { id: "issuer_private", name: "Issuer private key", file: "issuer.key",
+    use: ["Use to sign tokens", () => { $("t-key").value = S.issuer_private.value; showTab("token"); }] },
+  { id: "issuer_public", name: "Issuer public key", file: "issuer.pub",
+    use: ["Use to validate", () => { $("v-key").value = S.issuer_public.value; showTab("validate"); }] },
+  { id: "client_private", name: "DPoP client private key", file: "client.key",
+    use: ["Use for binding / proofs", () => { $("t-dpop_key").value = $("p-dpop_key").value = S.client_private.value; showTab("token"); }] },
+  { id: "client_public", name: "DPoP client public key", file: "client.pub" },
+  { id: "token", name: "Token", file: "token.txt",
+    use: ["Validate it", () => { $("v-token").value = $("p-token").value = S.token.value; showTab("validate"); }] },
+  { id: "proof", name: "DPoP proof", file: "proof.txt",
+    use: ["Validate with it", () => { $("v-proof").value = S.proof.value; showTab("validate"); }] },
+  { id: "result", name: "Last validation result", file: "validation.json" },
+];
+const S = {};
+function setItem(id, value, note) {
+  S[id] = { value, note, at: new Date() };
+  renderSession();
+}
+function renderSession() {
+  const rows = [];
+  for (const item of SESSION) {
+    const tr = el("tr");
+    const v = S[item.id];
+    tr.append(el("td", "name", item.name));
+    tr.append(el("td", "state", v ? `${v.note} · ${v.at.toLocaleTimeString()}` : "not created yet"));
+    const acts = el("td", "acts");
+    if (v) {
+      acts.append(btn("Copy", () => copy(v.value, item.name)));
+      acts.append(btn("Download", () => download(v.value, item.file)));
+      if (item.use) acts.append(btn(item.use[0], item.use[1]));
+    }
+    tr.append(acts);
+    rows.push(tr);
+  }
+  $("s-rows").replaceChildren(...rows);
+}
+renderSession();
+
+// --------------------------------------------------------------------------- keys
+let lastKey = null;
+$("k-run").addEventListener("click", async () => {
+  const out = $("k-out"), done = busy(out, $("k-run"));
+  try {
+    const r = await api("keygen", { alg: $("k-alg").value });
+    lastKey = r;
+    const parts = [banner("ok", r.alg + " key created",
+      r.secret_hex ? "A shared secret: the same value signs and validates."
+                   : "Keep the private key secret; share the public key with relays.")];
+    const asIssuer = () => {
+      if (r.secret_hex) {
+        setItem("issuer_private", r.secret_hex, "HS256 secret");
+        setItem("issuer_public", r.secret_hex, "HS256 secret");
+      } else {
+        setItem("issuer_private", r.private_key_pem, r.alg);
+        setItem("issuer_public", r.public_key_pem, r.alg);
+      }
+      $("t-key").value = S.issuer_private.value;
+      if (r.alg === "HS256") $("t-alg").value = "HS256";
+      $("v-key").value = S.issuer_public.value;
+      toast("Saved as the issuer key"); showTab("token");
+    };
+    const asClient = () => {
+      setItem("client_private", r.private_key_pem, r.alg);
+      setItem("client_public", r.public_key_pem, r.alg);
+      $("t-dpop_key").value = $("p-dpop_key").value = r.private_key_pem;
+      toast("Saved as the DPoP client key"); showTab("token");
+    };
+    const row = el("div", "row");
+    const issuerOk = ["ES256", "PS256", "HS256"].includes(r.alg);
+    const clientOk = ["ES256", "ES384", "EdDSA"].includes(r.alg);
+    const b1 = btn("Use as issuer key", asIssuer, "primary"); b1.disabled = !issuerOk;
+    const b2 = btn("Use as DPoP client key", asClient, "secondary"); b2.disabled = !clientOk;
+    row.append(b1, b2);
+    row.style.marginTop = "0"; row.style.marginBottom = "14px";
+    parts.push(row);
+    if (r.secret_hex) parts.push(valueBlock("Shared secret (hex)", r.secret_hex, { file: "hs256.secret" }));
+    if (r.private_key_pem) parts.push(valueBlock("Private key (PEM)", r.private_key_pem, { file: r.alg.toLowerCase() + ".key" }));
+    if (r.public_key_pem) parts.push(valueBlock("Public key (PEM)", r.public_key_pem, { file: r.alg.toLowerCase() + ".pub" }));
+    if (r.ckt_hex) parts.push(valueBlock("cnf.ckt thumbprint (hex)", r.ckt_hex, { meta: "what a bound token carries" }));
+    out.replaceChildren(...parts);
+  } catch (e) { out.replaceChildren(banner("bad", "Could not create the key", e.message)); }
+  finally { done(); }
+});
+
+// --------------------------------------------------------------------------- token
+$("t-run").addEventListener("click", async () => {
+  const out = $("t-out"), done = busy(out, $("t-run"));
+  try {
+    const req = collect("t", ["key", "alg", "kid", "iss", "aud", "sub", "cti", "exp_in", "nbf",
+      "reval", "format", "scopes", "dpop_key"]);
+    const r = await api("token", req);
+    setItem("token", r.token, `${r.alg}, ${r.size} bytes, ${r.format}`);
+    const sendToValidate = () => {
+      $("v-token").value = r.token;
+      if (req.iss && !$("v-iss").value) $("v-iss").value = req.iss;
+      if (req.aud && !$("v-aud").value) $("v-aud").value = req.aud;
+      if (S.issuer_public && !$("v-key").value) $("v-key").value = S.issuer_public.value;
+      showTab("validate");
+    };
+    const toProof = () => { $("p-token").value = r.token; showTab("proof"); };
+    out.replaceChildren(
+      banner("ok", "Token created", `${r.envelope} · ${r.alg}${r.kid ? " · kid " + r.kid : ""} · ${r.size} bytes`
+        + (req.dpop_key.trim() ? " · bound to the DPoP client key (needs a proof)" : "")),
+      valueBlock("Token (" + r.format + ")", r.token, { file: "token." + (r.format === "hex" ? "hex" : "b64"),
+        extra: [["Validate it", sendToValidate], ["Make a DPoP proof", toProof]] }),
+      valueBlock("Decoded claims", JSON.stringify(r.claims, null, 2), { file: "claims.json" }));
+  } catch (e) { out.replaceChildren(banner("bad", "Could not create the token", e.message)); }
+  finally { done(); }
+});
+
+// --------------------------------------------------------------------------- proof
+$("p-run").addEventListener("click", async () => {
+  const out = $("p-out"), done = busy(out, $("p-run"));
+  try {
+    const req = collect("p", ["dpop_key", "token", "action", "namespace", "track"]);
+    const r = await api("proof", req);
+    const what = `${r.action} ${req.namespace || "(no namespace)"} / ${req.track || "(no track)"}`;
+    setItem("proof", r.proof, `${r.alg}, ${what}`);
+    const sendToValidate = () => {
+      $("v-proof").value = r.proof;
+      $("v-token").value = req.token;
+      $("v-action").value = req.action;
+      $("v-namespace").value = req.namespace;
+      $("v-track").value = req.track;
+      if (S.issuer_public && !$("v-key").value) $("v-key").value = S.issuer_public.value;
+      showTab("validate");
+    };
+    out.replaceChildren(
+      banner("ok", "Proof created", `${r.alg} proof for ${what} · ${r.size} bytes`),
+      valueBlock("DPoP proof (" + r.format + ")", r.proof, { file: "proof.b64",
+        extra: [["Validate with it", sendToValidate]] }));
+  } catch (e) { out.replaceChildren(banner("bad", "Could not create the proof", e.message)); }
+  finally { done(); }
+});
+
+// --------------------------------------------------------------------------- validate
+$("v-clear").addEventListener("click", () => {
+  for (const id of ["token", "key", "iss", "aud", "namespace", "track", "now", "proof"]) $("v-" + id).value = "";
+  $("v-action").value = "";
+  for (const id of ["skip_dpop", "signature_only", "decode_only"]) $("v-" + id).checked = false;
+  $("v-out").replaceChildren(el("div", "empty", "The verdict, what was checked, and the token's claims appear here."));
+});
+$("v-run").addEventListener("click", async () => {
+  const out = $("v-out"), done = busy(out, $("v-run"));
+  try {
+    const r = await api("validate", collect("v", ["token", "key", "iss", "aud", "action", "namespace",
+      "track", "now", "proof", "skip_dpop", "signature_only", "decode_only"]));
+    setItem("result", JSON.stringify(r, null, 2), r.result || (r.valid ? "VALID" : "INVALID"));
+    const parts = [];
+    if (r.valid) {
+      parts.push(banner("ok", "VALID", r.warnings && r.warnings.length
+        ? "Passed every check that ran; see the warnings for what did not run."
+        : "Passed every check below."));
+    } else if ((r.result || "").startsWith("DECODED")) {
+      parts.push(banner("warn", "DECODED, NOT VERIFIED", "Signature and claims were not checked."));
+    } else {
+      parts.push(banner("bad", "INVALID", `Stopped at the ${r.stage} step: ${r.error_type}: ${r.error}`));
+    }
+    if (r.checks && r.checks.length) {
+      parts.push(r.valid
+        ? listBlock("Checked and passed", r.checks, "passed")
+        : listBlock("Checks that were run (it failed at the error above)", r.checks, "planned"));
+    }
+    if (r.warnings && r.warnings.length) parts.push(listBlock("Warnings", r.warnings, "warned"));
+    if (r.header && Object.keys(r.header).length)
+      parts.push(valueBlock("Token header", JSON.stringify(r.header, null, 2), { meta: "not authenticated" }));
+    if (r.claims)
+      parts.push(valueBlock("Claims", JSON.stringify(r.claims, null, 2), { file: "claims.json",
+        meta: r.claims_verified ? "signature verified" : "UNVERIFIED" }));
+    const raw = el("details");
+    raw.append(el("summary", "", "Full result (JSON)"),
+      valueBlock("Result", JSON.stringify(r, null, 2), { file: "validation.json" }));
+    parts.push(raw);
+    out.replaceChildren(...parts);
+  } catch (e) { out.replaceChildren(banner("bad", "Could not run the validator", e.message)); }
+  finally { done(); }
+});
+</script>
+</body>
+</html>
