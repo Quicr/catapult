@@ -82,7 +82,44 @@ CatToken& CatToken::withGeoAltitude(GeoAltitude altitude) {
   return *this;
 }
 
+void CatNipEntry::validate() const {
+  switch (kind) {
+    case Kind::Asn:
+      return;
+    case Kind::AsnRange:
+      if (asn_lo > asn_hi) {
+        throw InvalidClaimValueError("'catnip' ASN range is empty");
+      }
+      return;
+    case Kind::Address:
+    case Kind::Prefix:
+      break;
+  }
+  if (tag != kRfc9164IPv4Tag && tag != kRfc9164IPv6Tag) {
+    throw InvalidClaimValueError(
+        "'catnip' entry uses an unrecognised tag (only RFC 9164 52/54)");
+  }
+  const size_t width =
+      tag == kRfc9164IPv4Tag ? kRfc9164IPv4Bytes : kRfc9164IPv6Bytes;
+  if (value.size() != width) {
+    throw InvalidClaimValueError(
+        "'catnip' address length does not match its tag (RFC 9164 §3)");
+  }
+  if (kind == Kind::Address) return;
+  if (prefix_len > width * 8) {
+    throw InvalidClaimValueError("'catnip' prefix is longer than its address");
+  }
+  // Every bit past the prefix must be zero; the wire form cannot carry them.
+  for (size_t bit = prefix_len; bit < width * 8; ++bit) {
+    if (value[bit / 8] & (0x80u >> (bit % 8))) {
+      throw InvalidClaimValueError(
+          "'catnip' prefix has bits set past its length");
+    }
+  }
+}
+
 CatToken& CatToken::withNetworkInterfaces(std::vector<CatNipEntry> nips) {
+  for (const auto& e : nips) e.validate();
   cat.catnip = std::move(nips);
   return *this;
 }

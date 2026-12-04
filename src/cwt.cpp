@@ -702,6 +702,8 @@ class CborMapBuilder {
     auto key = cbor_build_uint64_owned(claim_id);
     auto arr = cbor_new_definite_array_owned(nips.size());
     for (const auto& e : nips) {
+      // Never write an entry the decoder (and so every relay) rejects.
+      e.validate();
       CborItemPtr item;
       switch (e.kind) {
         case CatNipEntry::Kind::Asn:

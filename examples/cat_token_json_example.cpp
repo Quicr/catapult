@@ -41,8 +41,8 @@ CatToken create_sample_token() {
   por.identifier = {0x01, 0x02, 0x03};
 
   CatUriMatchMap catu;
-  catu.components[3] = UriComponentMatch{UriMatchType::Prefix,
-                                         {'/', 'a', 'p', 'i'}};
+  catu.components[3] =
+      UriComponentMatch{UriMatchType::Prefix, {'/', 'a', 'p', 'i'}};
 
   token.cat.catv = 1u;
   token.cat.catu = catu;
@@ -59,8 +59,11 @@ CatToken create_sample_token() {
   token.cat.catgeoalt = GeoAltitude{50};  // meters
 
   // Network claims
-  CatNipEntry nip_a{.tag = 260, .value = {0xC0, 0xA8, 0x01, 0x00}};
-  CatNipEntry nip_b{.tag = 260, .value = {0x0A, 0x00, 0x00, 0x00}};
+  // RFC 9164 prefixes: 192.168.1.0/24 and 10.0.0.0/8.
+  CatNipEntry nip_a =
+      CatNipEntry::prefix(kRfc9164IPv4Tag, {0xC0, 0xA8, 0x01, 0x00}, 24);
+  CatNipEntry nip_b =
+      CatNipEntry::prefix(kRfc9164IPv4Tag, {0x0A, 0x00, 0x00, 0x00}, 8);
   token.cat.catnip = std::vector<CatNipEntry>{nip_a, nip_b};
   token.cat.catm = std::vector<std::string>{"GET", "POST", "PUT"};
   token.cat.catalpn = std::vector<std::vector<uint8_t>>{
@@ -363,8 +366,8 @@ void show_claim_type_examples() {
   cat_token.cat.catv = 1u;
   {
     CatUriMatchMap catu2;
-    catu2.components[3] = UriComponentMatch{UriMatchType::Prefix,
-                                            {'/', 'r', 'e', 's'}};
+    catu2.components[3] =
+        UriComponentMatch{UriMatchType::Prefix, {'/', 'r', 'e', 's'}};
     cat_token.cat.catu = catu2;
   }
   cat_token.cat.catreplay = CatReplayMode::RejectOnReplay;
@@ -411,15 +414,15 @@ void show_claim_type_examples() {
   net_token.core.iss = "network-authority.example.com";
   net_token.core.exp = std::chrono::system_clock::to_time_t(
       std::chrono::system_clock::now() + std::chrono::hours{1});
-  net_token.cat.catnip = std::vector<CatNipEntry>{
-      CatNipEntry{.tag = 260, .value = {0xC0, 0xA8, 0x01, 0x00}}};
+  net_token.cat.catnip = std::vector<CatNipEntry>{CatNipEntry::prefix(
+      kRfc9164IPv4Tag, {0xC0, 0xA8, 0x01, 0x00}, 24)};  // 192.168.1.0/24
   net_token.cat.catm = std::vector<std::string>{"GET", "POST"};
   net_token.cat.catalpn = std::vector<std::vector<uint8_t>>{
       {'h', '2'}, {'h', 't', 't', 'p', '/', '1', '.', '1'}};
   CatHostHeaderMatchList net_cath;
   net_cath.entries.push_back(
-      {"host", UriComponentMatch{UriMatchType::Exact,
-                                 {'a', 'p', 'i', '.', 'e', 'x'}}});
+      {"host",
+       UriComponentMatch{UriMatchType::Exact, {'a', 'p', 'i', '.', 'e', 'x'}}});
   net_token.cat.cath = net_cath;
 
   std::cout << "Base64: "

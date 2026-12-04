@@ -93,17 +93,15 @@ CatToken create_composite_cat_token() {
   token.cat.catgeoalt = GeoAltitude{50};
 
   // Network claims
-  token.cat.catnip = std::vector<CatNipEntry>{
-      CatNipEntry{.tag = 260, .value = {0xC0, 0xA8, 0x01, 0x00}}};
+  token.cat.catnip = std::vector<CatNipEntry>{CatNipEntry::prefix(
+      kRfc9164IPv4Tag, {0xC0, 0xA8, 0x01, 0x00}, 24)};  // 192.168.1.0/24
   token.cat.catm = std::vector<std::string>{"GET", "POST"};
-  token.cat.catalpn =
-      std::vector<std::vector<uint8_t>>{{'h', '3'}, {'h', '2'}};
+  token.cat.catalpn = std::vector<std::vector<uint8_t>>{{'h', '3'}, {'h', '2'}};
   {
     CatHostHeaderMatchList cath;
     cath.entries.push_back(
-        {"host",
-         UriComponentMatch{UriMatchType::Exact,
-                           {'a', 'p', 'i', '.', 'e', 'x'}}});
+        {"host", UriComponentMatch{UriMatchType::Exact,
+                                   {'a', 'p', 'i', '.', 'e', 'x'}}});
     token.cat.cath = cath;
   }
   token.cat.catgeoiso3166 = std::vector<std::string>{"US"};
@@ -141,6 +139,10 @@ CatToken create_composite_cat_token() {
 /**
  * @brief Perform HMAC operation
  */
+// Operations that failed; main() exits non-zero if any did, so a broken
+// example cannot pass CI by printing an error and carrying on.
+int g_failed_operations = 0;
+
 void perform_hmac_operation(const CatToken& token, bool single_key) {
   std::cout << "\n=== HMAC-SHA256 Operation ===\n";
 
@@ -199,6 +201,7 @@ void perform_hmac_operation(const CatToken& token, bool single_key) {
 
   } catch (const std::exception& e) {
     std::cout << "HMAC Operation Failed: " << e.what() << "\n";
+    ++g_failed_operations;
   }
 }
 
@@ -272,6 +275,7 @@ void perform_sign_operation(const CatToken& token, bool single_signer) {
 
   } catch (const std::exception& e) {
     std::cout << "Signature Operation Failed: " << e.what() << "\n";
+    ++g_failed_operations;
   }
 }
 
@@ -301,8 +305,8 @@ void perform_sign_ps256_operation(const CatToken& token, bool single_signer) {
     if (single_signer) {
       std::string signed_cwt = cwt.createCwtBase64(CwtMode::Signed, sign_algo);
       std::cout << "Single Signature CWT (Base64): " << signed_cwt << "\n";
-      std::cout << "Single Signature CWT (" << base64UrlDecode(signed_cwt).size()
-                << " bytes CBOR)\n";
+      std::cout << "Single Signature CWT ("
+                << base64UrlDecode(signed_cwt).size() << " bytes CBOR)\n";
 
       Ps256Algorithm verify_algo(public_key1);  // verify-only
       auto verified_cwt = Cwt::validateCwtBase64(signed_cwt, verify_algo);
@@ -337,6 +341,7 @@ void perform_sign_ps256_operation(const CatToken& token, bool single_signer) {
 
   } catch (const std::exception& e) {
     std::cout << "PS256 Signature Operation Failed: " << e.what() << "\n";
+    ++g_failed_operations;
   }
 }
 
@@ -411,6 +416,7 @@ void perform_encrypt_operation(const CatToken& token, bool single_recipient) {
 
   } catch (const std::exception& e) {
     std::cout << "Encryption Operation Failed: " << e.what() << "\n";
+    ++g_failed_operations;
   }
 }
 
@@ -421,7 +427,8 @@ void print_usage(const char* program_name) {
   std::cout << "Usage: " << program_name << " [options]\n";
   std::cout << "Options:\n";
   std::cout << "  --mac, -m        Perform MAC operations\n";
-  std::cout << "  --sign, -s       Perform signature operations (ES256 + PS256)\n";
+  std::cout
+      << "  --sign, -s       Perform signature operations (ES256 + PS256)\n";
   std::cout << "  --encrypt, -e    Perform encryption operations\n";
   std::cout << "  --single         Use single recipient/key (default)\n";
   std::cout << "  --multiple       Use multiple recipients/keys\n";
@@ -507,9 +514,8 @@ int main(int argc, char* argv[]) {
       std::cout << "none\n";
     }
     std::cout << "CAT Version: "
-              << (token.cat.catv.has_value()
-                      ? std::to_string(*token.cat.catv)
-                      : std::string{"none"})
+              << (token.cat.catv.has_value() ? std::to_string(*token.cat.catv)
+                                             : std::string{"none"})
               << "\n";
     std::cout << "Has Composite Claims: "
               << (token.composite.orClaim ? "YES (OR)" : "NO") << "\n";
@@ -528,6 +534,11 @@ int main(int argc, char* argv[]) {
       perform_encrypt_operation(token, single_mode);
     }
 
+    if (g_failed_operations > 0) {
+      std::cout << "\n=== " << g_failed_operations
+                << " operation(s) failed ===\n";
+      return 1;
+    }
     std::cout << "\n=== All Operations Completed Successfully ===\n";
 
   } catch (const std::exception& e) {

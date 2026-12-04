@@ -32,8 +32,9 @@ TEST_CASE("CatToken CAT claims") {
     por.probability = 1.0;
     por.identifier = {0xAA, 0xBB, 0xCC};
 
-    CatNipEntry nip_a{.tag = 260, .value = {0xC0, 0xA8, 0x01, 0x00}};
-    CatNipEntry nip_b{.tag = 261, .value = {0x0A, 0x00, 0x00, 0x00}};
+    // RFC 9164 prefixes: 192.168.1.0/24 and 10.0.0.0/8.
+    CatNipEntry nip_a = CatNipEntry::prefix(kRfc9164IPv4Tag, {0xC0, 0xA8, 0x01, 0x00}, 24);
+    CatNipEntry nip_b = CatNipEntry::prefix(kRfc9164IPv4Tag, {0x0A, 0x00, 0x00, 0x00}, 8);
 
     CatUriMatchMap catu;
     catu.components[1] = UriComponentMatch{UriMatchType::Exact,
@@ -91,7 +92,8 @@ TEST_CASE("CatToken CAT claims") {
 
     REQUIRE(token.cat.catnip.has_value());
     CHECK(token.cat.catnip->size() == 2);
-    CHECK((*token.cat.catnip)[0].tag == 260);
+    CHECK((*token.cat.catnip)[0].tag == kRfc9164IPv4Tag);
+    CHECK((*token.cat.catnip)[0].prefix_len == 24);
 
     REQUIRE(token.cat.catalpn.has_value());
     CHECK(token.cat.catalpn->size() == 2);

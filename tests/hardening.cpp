@@ -247,6 +247,63 @@ TEST_SUITE("Request restriction claims") {
     CHECK_THROWS(Cwt::decodePayload(bits));
   }
 
+  TEST_CASE("catnip: the encoder and builder refuse what the decoder would") {
+    const std::vector<CatNipEntry> bad = {
+        CatNipEntry{260, {192, 168, 1, 0}},                    // old tag
+        CatNipEntry{kRfc9164IPv4Tag, {192, 168, 1}},           // short address
+        CatNipEntry{kRfc9164IPv6Tag, {192, 168, 1, 0}},        // v4 bytes, v6 tag
+        CatNipEntry::prefix(kRfc9164IPv4Tag, {10, 0, 0, 0}, 33),  // too long
+        CatNipEntry::prefix(kRfc9164IPv4Tag, {10, 0, 0, 1}, 8),   // host bits
+        CatNipEntry::prefix(kRfc9164IPv4Tag, {10, 64, 0, 0}, 9), // bit 9 set
+        CatNipEntry::asnRange(64768, 64512),                      // lo > hi
+    };
+    for (const auto& e : bad) {
+      CHECK_THROWS_AS(e.validate(), InvalidClaimValueError);
+      CHECK_THROWS_AS(CatToken().withNetworkInterfaces({e}),
+                      InvalidClaimValueError);
+      CatToken t;
+      t.cat.catnip = std::vector<CatNipEntry>{e};  // bypasses the builder
+      CHECK_THROWS_AS(Cwt(ALG_HMAC256_256, t).encodePayload(),
+                      InvalidClaimValueError);
+    }
+  }
+
+  TEST_CASE("catnip: every valid shape survives encode and decode") {
+    std::vector<uint8_t> v6(16, 0);
+    v6[0] = 0x20;
+    v6[1] = 0x01;
+    v6[2] = 0x0d;
+    v6[3] = 0xb8;  // 2001:db8::
+    std::vector<uint8_t> v6_host = v6;
+    v6_host[15] = 1;  // 2001:db8::1
+    const std::vector<CatNipEntry> good = {
+        CatNipEntry{kRfc9164IPv4Tag, {192, 168, 1, 100}},
+        CatNipEntry{kRfc9164IPv6Tag, v6_host},
+        CatNipEntry::prefix(kRfc9164IPv4Tag, {192, 168, 1, 0}, 24),
+        CatNipEntry::prefix(kRfc9164IPv4Tag, {10, 128, 0, 0}, 9),
+        CatNipEntry::prefix(kRfc9164IPv4Tag, {0, 0, 0, 0}, 0),
+        CatNipEntry::prefix(kRfc9164IPv6Tag, v6, 32),
+        CatNipEntry::asn(64512),
+        CatNipEntry::asnRange(64512, 64768),
+    };
+    auto t = base();
+    t.withNetworkInterfaces(good);
+    const auto back = Cwt::decodePayload(Cwt(ALG_HMAC256_256, t).encodePayload());
+    REQUIRE(back.cat.catnip.has_value());
+    REQUIRE(back.cat.catnip->size() == good.size());
+    for (size_t i = 0; i < good.size(); ++i) {
+      const auto& a = good[i];
+      const auto& b = (*back.cat.catnip)[i];
+      CAPTURE(i);
+      CHECK(a.kind == b.kind);
+      CHECK(a.tag == b.tag);
+      CHECK(a.value == b.value);
+      CHECK(a.prefix_len == b.prefix_len);
+      CHECK(a.asn_lo == b.asn_lo);
+      CHECK(a.asn_hi == b.asn_hi);
+    }
+  }
+
   TEST_CASE("cattpk, catalpn, catm") {
     auto t = base();
     t.cat.cattpk = std::vector<uint8_t>{1, 2, 3};

@@ -278,6 +278,13 @@ struct CatNipEntry {
     e.asn_hi = hi;
     return e;
   }
+
+  /// Throws `InvalidClaimValueError` unless the entry is one the decoder
+  /// accepts: RFC 9164 tag 52 (IPv4) or 54 (IPv6) with a full-length
+  /// address, a prefix length within the address and no bits set past it,
+  /// or an ASN range with `lo <= hi`. The builder and the encoder call it,
+  /// so no token is issued that a relay would refuse to parse.
+  void validate() const;
 };
 
 // ---------------------------------------------------------------------------
