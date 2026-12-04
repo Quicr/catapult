@@ -143,7 +143,7 @@ TEST_SUITE("tryValidateCwt") {
     for (size_t s = 0; s < seeds.size(); ++s) {
       for (const auto& m :
            mutations(seeds[s].bytes, 10000, 7 + static_cast<uint32_t>(s))) {
-        Rejection why = Rejection::None;
+        Rejection why = Rejection{};
         const auto tried = Cwt::tryValidateCwt(m, *seeds[s].alg,
                                                ParseLimits::defaults(), &why);
         try {
@@ -168,7 +168,7 @@ TEST_SUITE("tryValidateCwt") {
                  std::make_shared<HmacSha256Algorithm>(kMacKey), {"issuer"});
     int accepted = 0;
     for (const auto& m : mutations(macWithKid("k1"), 10000, 99)) {
-      Rejection why = Rejection::None;
+      Rejection why = Rejection{};
       const auto tried =
           Cwt::tryValidateCwt(m, resolver, ParseLimits::defaults(), &why);
       bool threw = false;
@@ -199,7 +199,7 @@ TEST_SUITE("tryValidateCwt") {
       CHECK_FALSE(r.has_value());
       return w;
     };
-    Rejection w = Rejection::None;
+    Rejection w = Rejection{};
     const auto good = macWithKid("k1");
 
     const std::vector<uint8_t> garbage = {0xff, 0x00};
@@ -254,7 +254,7 @@ TEST_SUITE("tryValidateCwt") {
         });
     HmacSha256Algorithm hmac(kMacKey);
     CHECK_THROWS_AS(Cwt::validateCwt(t, hmac), InvalidTokenFormatError);
-    Rejection w = Rejection::None;
+    Rejection w = Rejection{};
     CHECK_FALSE(Cwt::tryValidateCwt(t, hmac, {}, &w).has_value());
     CHECK(w == Rejection::BadStructure);
   }
@@ -269,7 +269,7 @@ TEST_SUITE("tryValidateCwt") {
       }
     } resolver;
     CHECK(Cwt::tryValidateCwt(macWithKid("k1"), resolver).has_value());
-    Rejection w = Rejection::None;
+    Rejection w = Rejection{};
     CHECK_FALSE(
         Cwt::tryValidateCwt(macWithKid("k2"), resolver, {}, &w).has_value());
     CHECK(w == Rejection::UnknownKey);
@@ -282,7 +282,7 @@ TEST_SUITE("tryValidateCwt") {
     VerifiedTokenCache cache(resolver);
     auto bad = macWithKid("k1");
     bad.back() ^= 1;
-    Rejection w = Rejection::None;
+    Rejection w = Rejection{};
     CHECK(cache.tryValidate(bad, std::chrono::system_clock::now(), &w) ==
           nullptr);
     CHECK(w == Rejection::BadSignature);

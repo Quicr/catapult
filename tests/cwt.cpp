@@ -59,14 +59,16 @@ TEST_CASE("CwtWithKeyId") {
 }
 
 TEST_CASE("CwtHeaderTypes") {
-  CwtHeader header1(ALG_HMAC256_256);
-  CHECK(header1.alg == ALG_HMAC256_256);
-  CHECK(header1.typ == "CAT");
-  CHECK_FALSE(header1.kid.has_value());
+  // Issued tokens carry typ "CAT" unless told otherwise; a header read
+  // back holds only what the token carries.
+  const CwtIssueOptions options;
+  CHECK(options.typ == "CAT");
+  CHECK_FALSE(options.kid.has_value());
 
-  CwtHeader header2(ALG_ES256);
-  CHECK(header2.alg == ALG_ES256);
-  CHECK(header2.typ == "CAT");
+  const CwtHeader header;
+  CHECK(header.alg == 0);
+  CHECK_FALSE(header.kid.has_value());
+  CHECK_FALSE(header.typ.has_value());
 }
 
 TEST_CASE("PayloadEncoding") {

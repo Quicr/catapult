@@ -242,24 +242,24 @@ void checkCoseHeaderBuckets(std::span<const uint8_t> protected_bytes,
 // ---------------------------------------------------------------------------
 
 // A rejection on the zero-copy path, before it becomes an exception or a
-// Cwt::Rejection. Messages are static strings, so rejecting allocates
+// CwtRejection. Messages are static strings, so rejecting allocates
 // nothing.
 struct Reject {
-  Cwt::Rejection kind = Cwt::Rejection::None;
+  CwtRejection kind{};
   const char* message = "";
-  explicit operator bool() const noexcept {
-    return kind != Cwt::Rejection::None;
-  }
+  bool failed = false;
+  explicit operator bool() const noexcept { return failed; }
 };
 
-Reject reject(Cwt::Rejection kind, const char* message = "") {
-  return {kind, message};
+Reject reject(CwtRejection kind, const char* message = "") {
+  return {kind, message, true};
 }
 
 // The exception validateCwt() has always thrown for each kind.
 [[noreturn]] void throwRejection(const Reject& r) {
-  using R = Cwt::Rejection;
+  using R = CwtRejection;
   switch (r.kind) {
+    case R::TooLarge:
     case R::MalformedCbor:
       throw InvalidCborError(r.message);
     case R::BadHeader:
@@ -340,7 +340,7 @@ bool protectedHas(std::span<const uint8_t> prot, const HeaderLabel& label) {
 // protected `alg` (0 when absent).
 Reject checkHeadersZeroCopy(std::span<const uint8_t> prot,
                             std::span<const uint8_t> unprot, int64_t& alg) {
-  using R = Cwt::Rejection;
+  using R = CwtRejection;
   constexpr const char* kCrit =
       "COSE 'crit' header parameter names an unsupported extension";
   alg = 0;
@@ -406,7 +406,7 @@ Reject readKidAndTyp(std::span<const uint8_t> prot,
         kid =
             std::string_view(reinterpret_cast<const char*>(b.data()), b.size());
       } else {
-        return reject(Cwt::Rejection::BadStructure);
+        return reject(CwtRejection::BadStructure);
       }
     } else if (label == 16 && type == internal::CborType::Text) {
       typ = h.readText();
@@ -463,12 +463,12 @@ struct CoseView {
 };
 
 // Envelope, structure and header rules for a single-recipient message,
-// on views and without throwing. A three-element body (COSE_Encrypt0)
-// sets `encrypt0` and is left for the general path.
+// on views and without throwing. A three-element body is a COSE_Encrypt0
+// and sets `encrypt0`.
 Reject parseSingleCose(std::span<const uint8_t> cwtBytes,
                        const internal::StrictCborOptions& envelope, CoseView& v,
                        bool& encrypt0) {
-  using R = Cwt::Rejection;
+  using R = CwtRejection;
   encrypt0 = false;
   if (const char* why = internal::checkStrict(cwtBytes, envelope)) {
     return reject(R::MalformedCbor, why);
@@ -480,8 +480,22 @@ Reject parseSingleCose(std::span<const uint8_t> cwtBytes,
   }
   const size_t elements = r.readArrayHeader();
   if (elements == 3) {
+    // COSE_Encrypt0: [protected, unprotected, ciphertext]; the ciphertext
+    // goes in `payload`.
     encrypt0 = true;
-    return {};
+    if (r.peekType() != internal::CborType::Bytes) {
+      return reject(R::BadStructure);
+    }
+    v.prot = r.readBytes();
+    if (r.peekType() != internal::CborType::Map) {
+      return reject(R::BadStructure);
+    }
+    v.unprot = r.readRawItem();
+    if (r.peekType() != internal::CborType::Bytes) {
+      return reject(R::BadStructure);
+    }
+    v.payload = r.readBytes();
+    return checkHeadersZeroCopy(v.prot, v.unprot, v.alg);
   }
   if (elements != 4 || r.peekType() != internal::CborType::Bytes) {
     return reject(R::BadStructure);
@@ -504,7 +518,7 @@ Reject parseSingleCose(std::span<const uint8_t> cwtBytes,
 // algorithm costs no verification work.
 Reject verifyCoseView(const CoseView& v,
                       const CryptographicAlgorithm& algorithm) {
-  using R = Cwt::Rejection;
+  using R = CwtRejection;
   if (v.alg == 0) {
     return reject(R::MissingAlgorithm,
                   "Token missing required algorithm header");
@@ -1555,10 +1569,11 @@ class ClaimProcessor {
   static constexpr size_t kMaxClaimsPerSet = 40;
 };
 
-Cwt::Cwt(int64_t alg, const CatToken& token) : header(alg), payload(token) {}
+Cwt::Cwt(int64_t alg, const CatToken& token)
+    : header{alg, std::nullopt, "CAT"}, payload(token) {}
 
 Cwt::Cwt(int64_t alg, CatToken&& token)
-    : header(alg), payload(std::move(token)) {}
+    : header{alg, std::nullopt, "CAT"}, payload(std::move(token)) {}
 
 Cwt& Cwt::withKeyId(const std::string& kid) {
   header.kid = kid;
@@ -4403,9 +4418,8 @@ CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes,
   std::optional<std::string_view> typ;
   if (const auto bad = readKidAndTyp(prot, kid, typ)) throwRejection(bad);
 
-  CwtHeader header(algId);
-  // Both always assigned: the constructor defaults typ to "CAT", which
-  // must not show through for a token that carries none.
+  CwtHeader header;
+  header.alg = algId;
   header.kid = kid ? std::optional<std::string>(*kid) : std::nullopt;
   header.typ = typ ? std::optional<std::string>(*typ) : std::nullopt;
   return header;
@@ -4495,7 +4509,8 @@ CwtHeader internal::decodeHeaderReference(std::span<const uint8_t> cwtBytes) {
     }
   }
 
-  CwtHeader header(algId);
+  CwtHeader header;
+  header.alg = algId;
   header.kid = std::move(kid);
   header.typ = std::move(typ);
   return header;
@@ -4824,8 +4839,8 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
 namespace {
 
 // The kind for an exception the throwing path raised.
-Cwt::Rejection classify(const std::exception& e) {
-  using R = Cwt::Rejection;
+CwtRejection classifyThrown(const std::exception& e) {
+  using R = CwtRejection;
   if (dynamic_cast<const MissingKeyError*>(&e)) return R::UnknownKey;
   if (dynamic_cast<const InvalidIssuerError*>(&e)) return R::IssuerNotAllowed;
   if (dynamic_cast<const CryptoError*>(&e)) return R::BadSignature;
@@ -4837,20 +4852,20 @@ Cwt::Rejection classify(const std::exception& e) {
 // Runs a throwing step and reports its exception instead. For the rare
 // paths only: COSE_Encrypt0, and claims that fail after a valid signature.
 template <typename F>
-std::optional<Cwt> reportThrown(F&& step, Cwt::Rejection* why,
-                                std::optional<Cwt::Rejection> as = {}) {
+std::optional<Cwt> reportThrown(F&& step, CwtRejection* why,
+                                std::optional<CwtRejection> as = {}) {
   try {
     return step();
   } catch (const std::bad_alloc&) {
     throw;
   } catch (const std::exception& e) {
-    if (why) *why = as ? *as : classify(e);
+    if (why) *why = as ? *as : classifyThrown(e);
   }
   return std::nullopt;
 }
 
-std::optional<Cwt> rejected(const Reject& r, Cwt::Rejection* why) {
-  if (r.kind == Cwt::Rejection::BadSignature) {
+std::optional<Cwt> rejected(const Reject& r, CwtRejection* why) {
+  if (r.kind == CwtRejection::BadSignature) {
     CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectSignature);
   } else {
     CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
@@ -4863,13 +4878,13 @@ std::optional<Cwt> rejected(const Reject& r, Cwt::Rejection* why) {
 }
 
 std::optional<Cwt> decodeVerified(int64_t alg, std::span<const uint8_t> payload,
-                                  Cwt::Rejection* why, ClaimBuffers* buffers) {
+                                  CwtRejection* why, ClaimBuffers* buffers) {
   return reportThrown(
       [&] {
         return Cwt(alg, buffers ? Cwt::decodePayload(payload, *buffers)
                                 : Cwt::decodePayload(payload));
       },
-      why, Cwt::Rejection::BadClaims);
+      why, CwtRejection::BadClaims);
 }
 
 }  // namespace
@@ -4950,12 +4965,31 @@ Cwt Cwt::validateCwtBase64(const std::string& encodedCwt,
   return validateCwt(cwtBytes, resolver, limits);
 }
 
+namespace {
+Cwt verifyMultiSigned(
+    std::span<const uint8_t> cwtBytes,
+    const std::map<int64_t,
+                   std::reference_wrapper<const CryptographicAlgorithm>>&
+        algorithms,
+    MultiSignaturePolicy policy, const internal::StrictCborOptions& envelope);
+}  // namespace
+
 Cwt Cwt::validateMultiSignedCwt(
     std::span<const uint8_t> cwtBytes,
     const std::map<int64_t,
                    std::reference_wrapper<const CryptographicAlgorithm>>&
         algorithms,
     MultiSignaturePolicy policy) {
+  return verifyMultiSigned(cwtBytes, algorithms, policy, multiSignedEnvelope());
+}
+
+namespace {
+Cwt verifyMultiSigned(
+    std::span<const uint8_t> cwtBytes,
+    const std::map<int64_t,
+                   std::reference_wrapper<const CryptographicAlgorithm>>&
+        algorithms,
+    MultiSignaturePolicy policy, const internal::StrictCborOptions& envelope) {
   try {
     CAT_LOG_DEBUG("Validating multi-signed CWT token of {} bytes",
                   cwtBytes.size());
@@ -4964,8 +4998,7 @@ Cwt Cwt::validateMultiSignedCwt(
     // through the same strict-CBOR boundary as the single-recipient path:
     // whitelisting only tag 98 keeps a producer from labelling a multi-
     // signed body as Sign1/Mac0/Encrypt0 and vice-versa.
-    auto env = catapult::internal::loadStrictCoseEnvelope(
-        cwtBytes, multiSignedEnvelope());
+    auto env = catapult::internal::loadStrictCoseEnvelope(cwtBytes, envelope);
     CborItemPtr coseItem = std::move(env.item);
 
     if (!cbor_isa_array(coseItem.get())) {
@@ -5161,7 +5194,7 @@ Cwt Cwt::validateMultiSignedCwt(
     coseItem.reset();
 
     // Step 4: Decode payload and create CWT
-    auto decodedPayload = decodePayload(payloadBytes);
+    auto decodedPayload = Cwt::decodePayload(payloadBytes);
 
     int64_t primaryAlgId =
         validatedSignatures.empty() ? 0 : validatedSignatures[0].algorithmId;
@@ -5189,6 +5222,7 @@ Cwt Cwt::validateMultiSignedCwt(
                       e.what());
   }
 }
+}  // namespace
 
 Cwt Cwt::validateMultiSignedCwtBase64(
     const std::string& encodedCwt,
@@ -5213,6 +5247,439 @@ Cwt Cwt::validateMultiSignedCwtBase64(
     throw InvalidTokenFormatError();
   }
   return validateMultiSignedCwt(cwtBytes, algorithms, policy);
+}
+
+// ---------------------------------------------------------------------------
+// CwtVerifier and friends
+// ---------------------------------------------------------------------------
+
+std::string_view rejectionToString(CwtRejection r) noexcept {
+  switch (r) {
+    case CwtRejection::TooLarge:
+      return "too_large";
+    case CwtRejection::MalformedBase64:
+      return "malformed_base64";
+    case CwtRejection::MalformedCbor:
+      return "malformed_cbor";
+    case CwtRejection::BadStructure:
+      return "bad_structure";
+    case CwtRejection::BadHeader:
+      return "bad_header";
+    case CwtRejection::MissingAlgorithm:
+      return "missing_algorithm";
+    case CwtRejection::AlgorithmMismatch:
+      return "algorithm_mismatch";
+    case CwtRejection::UnsupportedAlgorithm:
+      return "unsupported_algorithm";
+    case CwtRejection::UnknownKey:
+      return "unknown_key";
+    case CwtRejection::BadSignature:
+      return "bad_signature";
+    case CwtRejection::IssuerNotAllowed:
+      return "issuer_not_allowed";
+    case CwtRejection::BadClaims:
+      return "bad_claims";
+  }
+  return "unknown";
+}
+
+namespace {
+
+CatErrorCode errorCodeFor(CwtRejection r) {
+  using R = CwtRejection;
+  switch (r) {
+    case R::MalformedBase64:
+      return CatErrorCode::INVALID_BASE64;
+    case R::MalformedCbor:
+      return CatErrorCode::INVALID_CBOR;
+    case R::MissingAlgorithm:
+    case R::AlgorithmMismatch:
+    case R::UnsupportedAlgorithm:
+      return CatErrorCode::UNSUPPORTED_ALGORITHM;
+    case R::UnknownKey:
+      return CatErrorCode::CRYPTO_OPERATION_FAILED;
+    case R::BadSignature:
+      return CatErrorCode::SIGNATURE_VERIFICATION_FAILED;
+    case R::IssuerNotAllowed:
+      return CatErrorCode::INVALID_ISSUER;
+    case R::BadClaims:
+      return CatErrorCode::INVALID_CLAIM_VALUE;
+    default:
+      return CatErrorCode::INVALID_TOKEN_FORMAT;
+  }
+}
+
+}  // namespace
+
+CwtRejectedError::CwtRejectedError(CwtRejection reason)
+    : CatError(errorCodeFor(reason),
+               "CWT rejected: " + std::string(rejectionToString(reason))),
+      reason_(reason) {}
+
+void throwResultError(CwtRejection r) { throw CwtRejectedError(r); }
+
+namespace {
+
+// Envelope options for `limits` over `base`; null when the limits are the
+// defaults, so the common path shares one set and builds nothing.
+std::shared_ptr<const internal::StrictCborOptions> envelopeFor(
+    const ParseLimits& limits, const internal::StrictCborOptions& base) {
+  validateParseLimits(limits);
+  if (limits.max_decoded_cbor_bytes == base.max_bytes &&
+      limits.max_cbor_depth == base.max_depth) {
+    return nullptr;
+  }
+  auto custom = std::make_shared<internal::StrictCborOptions>(base);
+  custom->max_bytes = limits.max_decoded_cbor_bytes;
+  custom->max_depth = limits.max_cbor_depth;
+  return custom;
+}
+
+// CwtVerifier(key): one key for every kid. The algorithm checks in
+// verifyCoseView() and openEncrypt0() still reject a token naming another
+// algorithm.
+class SingleKeyResolver final : public KeyResolver {
+ public:
+  explicit SingleKeyResolver(std::shared_ptr<const CryptographicAlgorithm> key)
+      : key_(std::move(key)) {
+    if (!key_) throw std::invalid_argument("CwtVerifier needs a key");
+  }
+  const CryptographicAlgorithm& resolve(std::string_view,
+                                        int64_t) const override {
+    return *key_;
+  }
+  const CryptographicAlgorithm* find(std::string_view, int64_t) const override {
+    return key_.get();
+  }
+
+ private:
+  std::shared_ptr<const CryptographicAlgorithm> key_;
+};
+
+bool isAeadAlgorithm(int64_t alg) {
+  return alg == ALG_A128GCM || alg == ALG_A192GCM || alg == ALG_A256GCM ||
+         alg == ALG_ChaCha20_Poly1305;
+}
+
+// A COSE_Encrypt0 opened with `key`: algorithm rules before any crypto,
+// then the AEAD tag over the Enc_structure (RFC 9052 §5.3), which binds
+// the protected header to the ciphertext.
+Reject openEncrypt0(const CoseView& v, const CryptographicAlgorithm& key,
+                    std::vector<uint8_t>& plaintext) {
+  using R = CwtRejection;
+  if (v.tag.has_value() && *v.tag != 16) return reject(R::BadStructure);
+  if (v.alg == 0) {
+    return reject(R::MissingAlgorithm,
+                  "Token missing required algorithm header");
+  }
+  if (v.alg != key.algorithmId()) {
+    return reject(
+        R::AlgorithmMismatch,
+        "Token algorithm does not match provided verification algorithm");
+  }
+  if (!isAeadAlgorithm(v.alg) || !key.supportsEncryption()) {
+    return reject(R::UnsupportedAlgorithm,
+                  "COSE_Encrypt0 needs an AEAD algorithm");
+  }
+  // The IV: unprotected label 5, a byte string.
+  std::span<const uint8_t> iv;
+  internal::CborReader u(v.unprot);
+  const size_t n = u.readMapHeader();
+  for (size_t i = 0; i < n && iv.empty(); ++i) {
+    if (u.peekType() != internal::CborType::Uint) {
+      u.skip();  // label
+      u.skip();  // value
+      continue;
+    }
+    if (u.readUint() == 5 && u.peekType() == internal::CborType::Bytes) {
+      iv = u.readBytes();
+    } else {
+      u.skip();
+    }
+  }
+  if (iv.empty()) return reject(R::BadStructure);
+  try {
+    plaintext = key.decrypt(v.payload, iv, createCoseEncrypt0Aad(v.prot));
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception&) {
+    return reject(R::BadSignature, "COSE_Encrypt0 tag verification failed");
+  }
+  return {};
+}
+
+template <typename Outcome>
+Outcome fail(const Reject& r) {
+  if (r.kind == CwtRejection::BadSignature) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectSignature);
+  } else {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
+  }
+  // Debug, not warning: under a flood of forged tokens, logging each one
+  // would cost more than rejecting it.
+  CAT_LOG_DEBUG("CWT rejected ({}): {}", rejectionToString(r.kind), r.message);
+  return Outcome::error(r.kind);
+}
+
+std::string kidString(std::string_view kid, ClaimBuffers* buffers) {
+  if (buffers) {
+    if (auto* rc = internal::TokenRecycler::of(*buffers)) return rc->text(kid);
+  }
+  return std::string(kid);
+}
+
+}  // namespace
+
+CwtVerifier::CwtVerifier(std::shared_ptr<const KeyResolver> keys,
+                         const ParseLimits& limits)
+    : keys_(std::move(keys)),
+      limits_(limits),
+      envelope_(envelopeFor(limits, singleRecipientEnvelope())) {
+  if (!keys_) throw std::invalid_argument("CwtVerifier needs a KeyResolver");
+}
+
+CwtVerifier::CwtVerifier(std::shared_ptr<const CryptographicAlgorithm> key,
+                         const ParseLimits& limits)
+    : CwtVerifier(std::make_shared<SingleKeyResolver>(std::move(key)), limits) {
+}
+
+CwtVerifier::CwtVerifier(const CwtVerifier&) = default;
+CwtVerifier& CwtVerifier::operator=(const CwtVerifier&) = default;
+CwtVerifier::CwtVerifier(CwtVerifier&&) noexcept = default;
+CwtVerifier& CwtVerifier::operator=(CwtVerifier&&) noexcept = default;
+CwtVerifier::~CwtVerifier() = default;
+
+CwtVerifier::Outcome CwtVerifier::verify(std::span<const uint8_t> token) const {
+  return run(token, nullptr);
+}
+
+CwtVerifier::Outcome CwtVerifier::verify(std::span<const uint8_t> token,
+                                         ClaimBuffers& buffers) const {
+  return run(token, &buffers);
+}
+
+CwtVerifier::Outcome CwtVerifier::verifyBase64(std::string_view token) const {
+  using R = CwtRejection;
+  if (token.size() > limits_.max_encoded_token_bytes) {
+    return fail<Outcome>(reject(R::TooLarge, "encoded token too large"));
+  }
+  std::vector<uint8_t> bytes;
+  try {
+    bytes = base64UrlDecode(token);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception&) {
+    return fail<Outcome>(reject(R::MalformedBase64));
+  }
+  return run(bytes, nullptr);
+}
+
+// Every check that needs no key comes first, then the key by (kid, alg),
+// then one signature, MAC or AEAD operation, and only then the claims.
+CwtVerifier::Outcome CwtVerifier::run(std::span<const uint8_t> token,
+                                      ClaimBuffers* buffers) const {
+  using R = CwtRejection;
+  const auto& envelope = envelope_ ? *envelope_ : singleRecipientEnvelope();
+  if (token.size() > envelope.max_bytes) {
+    return fail<Outcome>(reject(R::TooLarge, "token too large"));
+  }
+  CoseView v;
+  bool encrypt0 = false;
+  if (const auto r = parseSingleCose(token, envelope, v, encrypt0)) {
+    return fail<Outcome>(r);
+  }
+  if (v.alg == 0) {
+    return fail<Outcome>(
+        reject(R::MissingAlgorithm, "Token missing required algorithm header"));
+  }
+  std::optional<std::string_view> kid, typ;
+  if (const auto r = readKidAndTyp(v.prot, kid, typ)) return fail<Outcome>(r);
+  const std::string_view k = kid.value_or(std::string_view{});
+  const CryptographicAlgorithm* key = keys_->find(k, v.alg);
+  if (!key) return fail<Outcome>(reject(R::UnknownKey, "no key for the token"));
+
+  std::vector<uint8_t> plaintext;
+  std::span<const uint8_t> payload = v.payload;
+  if (encrypt0) {
+    if (const auto r = openEncrypt0(v, *key, plaintext)) {
+      return fail<Outcome>(r);
+    }
+    payload = plaintext;
+  } else if (const auto r = verifyCoseView(v, *key)) {
+    return fail<Outcome>(r);
+  }
+
+  VerifiedCwt out;
+  try {
+    out.claims =
+        buffers ? decodeClaims(payload, *buffers) : decodeClaims(payload);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& e) {
+    CAT_LOG_DEBUG("CWT claims do not decode: {}", e.what());
+    return fail<Outcome>(reject(R::BadClaims, "claims do not decode"));
+  }
+  std::optional<std::string_view> iss;
+  if (out.claims.core.iss) iss = *out.claims.core.iss;
+  if (!keys_->allowsIssuer(k, v.alg, iss)) {
+    if (buffers) buffers->recycle(std::move(out.claims));
+    return fail<Outcome>(reject(R::IssuerNotAllowed, "issuer not allowed"));
+  }
+  out.alg = key->algorithmId();
+  if (kid) out.kid = kidString(*kid, buffers);
+  return Outcome(std::move(out));
+}
+
+void ClaimBuffers::recycle(VerifiedCwt&& done) {
+  recycle(std::move(done.claims));
+  if (done.kid) {
+    internal::TokenRecycler::give(pools_->strings, std::move(*done.kid));
+  }
+}
+
+MultiSignedCwtVerifier::MultiSignedCwtVerifier(
+    std::vector<std::shared_ptr<const CryptographicAlgorithm>> keys,
+    MultiSignaturePolicy policy, const ParseLimits& limits)
+    : policy_(policy), limits_(limits) {
+  validateParseLimits(limits);
+  if (keys.empty()) {
+    throw std::invalid_argument("MultiSignedCwtVerifier needs a key");
+  }
+  for (auto& key : keys) {
+    if (!key) throw std::invalid_argument("MultiSignedCwtVerifier: null key");
+    const int64_t alg = key->algorithmId();
+    if (!keys_.emplace(alg, std::move(key)).second) {
+      throw std::invalid_argument(
+          "MultiSignedCwtVerifier: two keys for one algorithm");
+    }
+  }
+}
+
+namespace {
+
+// The kind for an exception the multi-signed path raised.
+CwtRejection classify(const std::exception& e) {
+  using R = CwtRejection;
+  if (dynamic_cast<const InvalidCborError*>(&e)) return R::MalformedCbor;
+  if (dynamic_cast<const InvalidTokenFormatError*>(&e)) return R::BadStructure;
+  if (dynamic_cast<const InvalidClaimValueError*>(&e)) return R::BadHeader;
+  return R::BadSignature;
+}
+
+}  // namespace
+
+MultiSignedCwtVerifier::Outcome MultiSignedCwtVerifier::verify(
+    std::span<const uint8_t> token) const {
+  using R = CwtRejection;
+  const auto custom = envelopeFor(limits_, multiSignedEnvelope());
+  const auto& envelope = custom ? *custom : multiSignedEnvelope();
+  if (token.size() > envelope.max_bytes) {
+    return fail<Outcome>(reject(R::TooLarge, "token too large"));
+  }
+  std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>> refs;
+  for (const auto& [alg, key] : keys_) refs.emplace(alg, std::cref(*key));
+  try {
+    Cwt cwt = verifyMultiSigned(token, refs, policy_, envelope);
+    VerifiedMultiSignedCwt out;
+    out.claims = std::move(cwt.payload);
+    for (const auto& sig : cwt.signatures)
+      out.signers.push_back(sig.algorithmId);
+    return Outcome(std::move(out));
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& e) {
+    return Outcome::error(classify(e));
+  }
+}
+
+MultiSignedCwtVerifier::Outcome MultiSignedCwtVerifier::verifyBase64(
+    std::string_view token) const {
+  using R = CwtRejection;
+  if (token.size() > limits_.max_encoded_token_bytes) {
+    return fail<Outcome>(reject(R::TooLarge, "encoded token too large"));
+  }
+  std::vector<uint8_t> bytes;
+  try {
+    bytes = base64UrlDecode(token);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception&) {
+    return fail<Outcome>(reject(R::MalformedBase64));
+  }
+  return verify(bytes);
+}
+
+Result<CwtHeader, CwtRejection> peekCwtHeader(std::span<const uint8_t> token,
+                                              const ParseLimits& limits) {
+  using Outcome = Result<CwtHeader, CwtRejection>;
+  using R = CwtRejection;
+  const auto custom = envelopeFor(limits, singleRecipientEnvelope());
+  const auto& envelope = custom ? *custom : singleRecipientEnvelope();
+  if (token.size() > envelope.max_bytes) {
+    return fail<Outcome>(reject(R::TooLarge, "token too large"));
+  }
+  CoseView v;
+  bool encrypt0 = false;
+  if (const auto r = parseSingleCose(token, envelope, v, encrypt0)) {
+    return fail<Outcome>(r);
+  }
+  std::optional<std::string_view> kid, typ;
+  if (const auto r = readKidAndTyp(v.prot, kid, typ)) return fail<Outcome>(r);
+  CwtHeader header;
+  header.alg = v.alg;
+  if (kid) header.kid.emplace(*kid);
+  if (typ) header.typ.emplace(*typ);
+  return Outcome(std::move(header));
+}
+
+namespace {
+
+Cwt sealed(const CatToken& claims, const CryptographicAlgorithm& key,
+           const CwtIssueOptions& options) {
+  Cwt cwt(key.algorithmId(), claims);
+  cwt.header.kid = options.kid;
+  cwt.header.typ = options.typ;
+  return cwt;
+}
+
+}  // namespace
+
+std::vector<uint8_t> issueCwt(const CatToken& claims,
+                              const CryptographicAlgorithm& key,
+                              const CwtIssueOptions& options) {
+  const CwtMode mode = key.supportsEncryption() ? CwtMode::Encrypted
+                       : key.algorithmId() == ALG_HMAC256_256 ? CwtMode::MACed
+                                                              : CwtMode::Signed;
+  return sealed(claims, key, options).createCwt(mode, key);
+}
+
+std::string issueCwtBase64(const CatToken& claims,
+                           const CryptographicAlgorithm& key,
+                           const CwtIssueOptions& options) {
+  return base64UrlEncode(issueCwt(claims, key, options));
+}
+
+std::vector<uint8_t> issueMultiSignedCwt(
+    const CatToken& claims,
+    const std::vector<std::reference_wrapper<const CryptographicAlgorithm>>&
+        keys,
+    const CwtIssueOptions& options) {
+  if (keys.empty()) throw CryptoError("issueMultiSignedCwt needs a key");
+  Cwt cwt = sealed(claims, keys.front().get(), options);
+  for (const auto& key : keys) cwt.addSignature(key.get());
+  return cwt.createCwt(CwtMode::MultiSigned, keys.front().get());
+}
+
+std::vector<uint8_t> encodeClaims(const CatToken& claims) {
+  return Cwt(0, claims).encodePayload();
+}
+
+CatToken decodeClaims(std::span<const uint8_t> cbor) {
+  return Cwt::decodePayload(cbor);
+}
+
+CatToken decodeClaims(std::span<const uint8_t> cbor, ClaimBuffers& buffers) {
+  return Cwt::decodePayload(cbor, buffers);
 }
 
 }  // namespace catapult
