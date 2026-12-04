@@ -4068,6 +4068,61 @@ std::string Cwt::createCwtBase64(
 }
 
 CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes) {
+  // Views into the token: no tree, no copies until the kid and typ strings.
+  internal::validateStrict(cwtBytes, singleRecipientEnvelope());
+  internal::CborReader r(cwtBytes);
+  if (r.peekType() == internal::CborType::Tag) (void)r.readTag();
+  if (r.peekType() != internal::CborType::Array) {
+    throw InvalidTokenFormatError();
+  }
+  const size_t elements = r.readArrayHeader();
+  if (elements < 3 || elements > 4 ||
+      r.peekType() != internal::CborType::Bytes) {
+    throw InvalidTokenFormatError();
+  }
+  const auto prot = r.readBytes();
+  if (r.peekType() != internal::CborType::Map) {
+    throw InvalidTokenFormatError();
+  }
+  const auto unprot = r.readRawItem();
+  if (prot.empty()) throw InvalidTokenFormatError();
+  const int64_t algId = checkHeadersZeroCopy(prot, unprot);
+
+  std::optional<std::string> kid;
+  std::optional<std::string> typ;
+  internal::CborReader h(prot);
+  const size_t n = h.readMapHeader();
+  for (size_t i = 0; i < n; ++i) {
+    if (h.peekType() != internal::CborType::Uint) {
+      h.skip();  // label
+      h.skip();  // value
+      continue;
+    }
+    const uint64_t label = h.readUint();
+    const auto type = h.peekType();
+    if (label == 4) {  // kid: a bstr in COSE; text accepted too
+      if (type == internal::CborType::Text) {
+        kid = std::string(h.readText());
+      } else if (type == internal::CborType::Bytes) {
+        const auto b = h.readBytes();
+        kid = std::string(reinterpret_cast<const char*>(b.data()), b.size());
+      } else {
+        throw InvalidTokenFormatError();
+      }
+    } else if (label == 16 && type == internal::CborType::Text) {
+      typ = std::string(h.readText());
+    } else {
+      h.skip();
+    }
+  }
+
+  CwtHeader header(algId);
+  header.kid = std::move(kid);
+  header.typ = std::move(typ);
+  return header;
+}
+
+CwtHeader internal::decodeHeaderReference(std::span<const uint8_t> cwtBytes) {
   // Outer COSE envelope: strict loader with tag 16/17/18 whitelisted. The
   // helper enforces size, definite-length, duplicate-key, trailing-bytes,
   // and nesting-depth policy uniformly across every COSE-parse entry

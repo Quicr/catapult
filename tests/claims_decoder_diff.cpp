@@ -12,10 +12,12 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <random>
 #include <string>
 #include <typeinfo>
@@ -334,5 +336,87 @@ TEST_SUITE("Zero-copy claim decoder") {
                        << " accepted by both decoders");
     CHECK(disagreements == 0);
     CHECK(accepted > iterations / 20);  // the comparison reaches decoding
+  }
+}
+
+TEST_SUITE("Header decoder differential") {
+  // Cwt::decodeHeader (views) against the libcbor reference: same
+  // accept/reject, same exception class, same alg / kid / typ.
+  bool headersAgree(const Bytes& token) {
+    std::optional<CwtHeader> a, b;
+    const std::type_info* ea = nullptr;
+    const std::type_info* eb = nullptr;
+    try {
+      a = Cwt::decodeHeader(token);
+    } catch (const CatError& e) {
+      ea = &typeid(e);
+    }
+    try {
+      b = internal::decodeHeaderReference(token);
+    } catch (const CatError& e) {
+      eb = &typeid(e);
+    }
+    if (a.has_value() != b.has_value()) return false;
+    if (!a) return *ea == *eb;
+    return a->alg == b->alg && a->kid == b->kid && a->typ == b->typ;
+  }
+
+  TEST_CASE("Agrees on signed, MACed and mutated tokens") {
+    HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 1));
+    auto [priv, pub] = Es256Algorithm::generateSecureKeyPair();
+    Es256Algorithm es256(priv, pub);
+    CatToken t;
+    t.core.iss = "auth.example";
+    std::vector<Bytes> seeds;
+    for (const char* kid : {"", "k1", "a-much-longer-key-identifier"}) {
+      Cwt mac(ALG_HMAC256_256, t);
+      Cwt sig(ALG_ES256, t);
+      if (*kid) {
+        mac.withKeyId(kid);
+        sig.withKeyId(kid);
+      }
+      seeds.push_back(mac.createCwt(CwtMode::MACed, hmac));
+      seeds.push_back(sig.createCwt(CwtMode::Signed, es256));
+    }
+    for (const auto& s : seeds) CHECK(headersAgree(s));
+    std::mt19937 rng(20261206);
+    int disagreements = 0;
+    for (int i = 0; i < 20000 && disagreements < 5; ++i) {
+      Bytes m = seeds[rng() % seeds.size()];
+      // Mutate the header region more often: it is near the front.
+      const size_t span = std::min<size_t>(m.size(), 24);
+      const int edits = 1 + static_cast<int>(rng() % 3);
+      for (int e = 0; e < edits && !m.empty(); ++e) {
+        const size_t at =
+            (rng() % 2 ? rng() % span : rng() % m.size()) % m.size();
+        switch (rng() % 4) {
+          case 0:
+            m[at] = static_cast<uint8_t>(rng());
+            break;
+          case 1:
+            m.insert(m.begin() + static_cast<long>(at),
+                     static_cast<uint8_t>(rng()));
+            break;
+          case 2:
+            m.erase(m.begin() + static_cast<long>(at));
+            break;
+          default:
+            m[at] ^= static_cast<uint8_t>(1u << (rng() % 8));
+            break;
+        }
+      }
+      if (!headersAgree(m)) {
+        ++disagreements;
+        std::string hex;
+        for (uint8_t c : m) {
+          static const char* d = "0123456789abcdef";
+          hex += d[c >> 4];
+          hex += d[c & 15];
+        }
+        CAPTURE(hex);
+        CHECK(false);
+      }
+    }
+    CHECK(disagreements == 0);
   }
 }
