@@ -266,8 +266,29 @@ the tool works in scripts:
 
 ### In a web browser
 
-`tools/c4m_web.py` puts both binaries behind a local web page with tabs for
-Validate, Generate token, DPoP proof and Keys. It needs only Python 3.
+The web tool (`tools/web/index.html`) has tabs for Keys, Generate token,
+DPoP proof and Validate. Each tab shows its input on the left and its output
+on the right, with Copy and Download on every key, token, proof and result,
+and a Session panel lists everything created so far. It runs in one of two
+ways.
+
+**In the browser, with WebAssembly.** `tools/web/build_wasm.sh` compiles
+OpenSSL, catapult, `c4m_generate` and `c4m_validate` to WebAssembly and
+writes a static site to `build-wasm/site`. The page runs the tools' own
+`main()` in the browser, so keys and tokens never leave it. It needs
+Emscripten and Node to build, and any static file server to host.
+
+```bash
+tools/web/build_wasm.sh                          # writes build-wasm/site
+python3 -m http.server -d build-wasm/site 8000   # http://127.0.0.1:8000
+```
+
+The `Web Tool (GitHub Pages)` workflow builds this site on every push,
+checks the WebAssembly build with the round-trip script and the cat-token
+vectors, and publishes it to GitHub Pages from `main`.
+
+**With a local server.** `tools/c4m_web.py` serves the same page and runs
+the native binaries for each request. It needs only Python 3.
 
 ```bash
 python3 tools/c4m_web.py --build-dir build              # http://127.0.0.1:8080

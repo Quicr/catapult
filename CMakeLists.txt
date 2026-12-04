@@ -584,6 +584,23 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         foreach(tool c4m_generate c4m_validate)
             add_executable(${tool} tools/${tool}.cpp)
             target_link_libraries(${tool} catapult)
+            if(EMSCRIPTEN)
+                # Browser build (tools/web/build_wasm.sh): a module whose
+                # main() the page runs once per request, with an in-memory
+                # filesystem for its input files.
+                target_link_options(${tool} PRIVATE
+                    -sMODULARIZE=1 -sEXPORT_NAME=create_${tool}
+                    -sINVOKE_RUN=0 -sEXIT_RUNTIME=0
+                    -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=web,worker,node
+                    -sEXPORTED_RUNTIME_METHODS=callMain,FS)
+                # Same code with direct file access under Node, so the
+                # round-trip and vector scripts can test the WebAssembly
+                # build exactly as they test the native one.
+                add_executable(${tool}_node tools/${tool}.cpp)
+                target_link_libraries(${tool}_node catapult)
+                target_link_options(${tool}_node PRIVATE
+                    -sNODERAWFS=1 -sALLOW_MEMORY_GROWTH=1)
+            endif()
         endforeach()
     endif()
 

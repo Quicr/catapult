@@ -1,0 +1,81 @@
+name: Web Tool (GitHub Pages)
+
+# Builds the C4M web tool with catapult compiled to WebAssembly, checks the
+# WebAssembly build with the same round-trip and cat-token vector scripts
+# as the native one, and deploys the static site to GitHub Pages from main.
+
+on:
+  push:
+    branches: [ main, c4m-02 ]
+  pull_request:
+    branches: [ main, c4m-02 ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        submodules: recursive
+
+    - name: Set up Emscripten
+      uses: mymindstorm/setup-emsdk@4528d102f7230f0e7b276855c01ea1159be0e984 # v16
+      with:
+        version: 4.0.21
+
+    # OpenSSL for WebAssembly takes several minutes; reuse it until the
+    # pinned version (in build_wasm.sh) or the toolchain changes.
+    - name: Cache OpenSSL (WebAssembly)
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: build-wasm/deps
+        key: openssl-wasm-emsdk-4.0.21-${{ hashFiles('tools/web/build_wasm.sh') }}
+
+    - name: Build WebAssembly tools and site
+      run: tools/web/build_wasm.sh build-wasm
+
+    - name: Round trip through the WebAssembly build
+      run: |
+        mkdir -p build-wasm/node-bin
+        for t in c4m_generate c4m_validate; do
+          printf '#!/bin/sh\nexec node "%s/build-wasm/cmake/%s_node.js" "$@"\n' \
+            "$PWD" "$t" > build-wasm/node-bin/$t
+          chmod +x build-wasm/node-bin/$t
+        done
+        tools/c4m_roundtrip.sh build-wasm/node-bin
+
+    - name: cat-token vectors through the WebAssembly build
+      run: |
+        python3 -I tools/verify_cat_token_vectors.py \
+          --validator build-wasm/node-bin/c4m_validate \
+          --ref cb7e29fe3e84c19efef3c2e0db5b76b4f9883e8f
+
+    - name: Upload site
+      uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      with:
+        path: build-wasm/site
+
+  deploy:
+    # Publish only from main. Other branches and pull requests just build
+    # and test the site.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+    - name: Deploy to GitHub Pages
+      id: deployment
+      uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
