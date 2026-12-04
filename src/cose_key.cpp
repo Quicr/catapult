@@ -695,6 +695,20 @@ CoseSigningKey CoseSigningKey::generate(int64_t alg_id) {
   return out;
 }
 
+CosePublicKey CosePublicKey::fromPublicKeyDer(int64_t alg_id,
+                                              std::span<const uint8_t> der) {
+  if (der.size() > static_cast<size_t>(std::numeric_limits<long>::max())) {
+    throw CryptoError("public key too large");
+  }
+  const unsigned char* p = der.data();
+  PkeyPtr k(d2i_PUBKEY(nullptr, &p, static_cast<long>(der.size())));
+  if (!k || p != der.data() + der.size()) {
+    throw CryptoError("public key decode failed");
+  }
+  checkKeyMatchesAlg(k.get(), alg_id);
+  return exportPublicKey(k.get(), alg_id);
+}
+
 CoseSigningKey CoseSigningKey::fromPrivateKeyDer(int64_t alg_id,
                                                  std::span<const uint8_t> der) {
   if (der.size() > static_cast<size_t>(std::numeric_limits<long>::max())) {

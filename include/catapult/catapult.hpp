@@ -24,6 +24,9 @@
 // DPoP support
 #include "dpop.hpp"
 
+// Loading keys from PEM / DER, HKDF
+#include "key_material.hpp"
+
 // Composite claims
 #include "composite.hpp"
 

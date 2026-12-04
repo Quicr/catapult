@@ -76,6 +76,11 @@ struct CosePublicKey {
   /// `InvalidClaimValueError`.
   static CosePublicKey fromItem(const cbor_item_t* item);
 
+  /// Import a DER SubjectPublicKeyInfo. The key type and curve must match
+  /// `alg_id` (ES256, ES384, EdDSA or PS256). Throws `CryptoError`.
+  static CosePublicKey fromPublicKeyDer(int64_t alg_id,
+                                        std::span<const uint8_t> der);
+
   /// Deterministic CBOR encoding (RFC 8949 §4.2.1) of the key, including
   /// `alg` when set.
   [[nodiscard]] std::vector<uint8_t> encode() const;
