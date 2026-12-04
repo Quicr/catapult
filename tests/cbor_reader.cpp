@@ -9,9 +9,11 @@
 #include <doctest/doctest.h>
 
 #include <cstdint>
+#include <ostream>
 #include <random>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "catapult/error.hpp"
