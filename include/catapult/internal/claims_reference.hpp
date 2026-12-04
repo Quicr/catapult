@@ -6,6 +6,9 @@
  * the previous decoder, built on a libcbor tree, kept so the two can be
  * checked against each other (tests/claims_decoder_diff.cpp and the
  * fuzz_claims_decoder target). Not for production use.
+ *
+ * Defined only when catapult is built with CATAPULT_REFERENCE_DECODERS (the
+ * default for a top-level build, where the tests are; off as a subproject).
  */
 
 #pragma once

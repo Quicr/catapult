@@ -21,6 +21,22 @@ option(CATAPULT_ENABLE_WERROR "Treat compiler warnings as errors in library and 
 option(CATAPULT_ENABLE_LTO "Enable interprocedural optimization (LTO) for library targets" OFF)
 option(CATAPULT_ENABLE_FUZZERS "Build libFuzzer harnesses (requires Clang and -fsanitize=fuzzer)" OFF)
 option(CATAPULT_INSTALL "Generate install and package-config targets" ON)
+# The libcbor claim and header decoders the zero-copy ones replaced, kept as
+# the reference that tests/claims_decoder_diff.cpp and fuzz_claims_decoder
+# compare against. Needed only for those; on by default when catapult is
+# the top-level project (its tests are built), off as a subproject.
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(_catapult_reference_default ON)
+else()
+    set(_catapult_reference_default OFF)
+endif()
+option(CATAPULT_REFERENCE_DECODERS
+    "Compile the libcbor reference decoders used by the differential tests"
+    ${_catapult_reference_default})
+if(CATAPULT_ENABLE_FUZZERS AND NOT CATAPULT_REFERENCE_DECODERS)
+    message(STATUS "CATAPULT_ENABLE_FUZZERS turns on CATAPULT_REFERENCE_DECODERS")
+    set(CATAPULT_REFERENCE_DECODERS ON CACHE BOOL "" FORCE)
+endif()
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -117,6 +133,9 @@ endif()
 # does not exist in the consumer's build tree because cbor is vendored, not
 # installed — and `find_package(catapult)` would fail.
 add_library(catapult STATIC ${CATAPULT_SOURCES} $<TARGET_OBJECTS:cbor>)
+if(CATAPULT_REFERENCE_DECODERS)
+    target_compile_definitions(catapult PRIVATE CATAPULT_REFERENCE_DECODERS)
+endif()
 
 # Link libraries.
 #
@@ -447,7 +466,6 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         tests/key_material.cpp
         tests/cbor_reader.cpp
         tests/move_semantics.cpp
-        tests/claims_decoder_diff.cpp
         tests/parse_limits.cpp
         tests/policy_cache.cpp
         tests/verified_token_cache.cpp
@@ -471,6 +489,9 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
                                           tests/test_vectors_c4m_latest.cpp)
     endif()
 
+    if(CATAPULT_REFERENCE_DECODERS)
+        list(APPEND CATAPULT_TEST_SOURCES tests/claims_decoder_diff.cpp)
+    endif()
     add_executable(catapult_tests ${CATAPULT_TEST_SOURCES})
 
     target_link_libraries(catapult_tests

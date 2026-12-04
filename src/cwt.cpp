@@ -117,6 +117,7 @@ CborItemPtr buildAlgCborValue(int64_t alg) {
 //   - `iat` uses floor (informational only; matches historical behaviour).
 //
 // NaN, ±Infinity, and values outside `[INT64_MIN, INT64_MAX]` are rejected.
+#ifdef CATAPULT_REFERENCE_DECODERS
 bool decodeNumericDate(cbor_item_t* value, bool round_up_on_fraction,
                        int64_t& out) {
   if (cbor_isa_uint(value)) {
@@ -156,6 +157,7 @@ bool decodeNumericDate(cbor_item_t* value, bool round_up_on_fraction,
   }
   return false;
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
 // Decode a COSE alg header value, enforcing the same range and rejecting
 // negints whose (-1 - n) representation would exceed int64_t.
@@ -543,6 +545,7 @@ std::optional<std::span<const uint8_t>> verifySingleCose(
   return v.payload;
 }
 
+#ifdef CATAPULT_REFERENCE_DECODERS
 // CTA-5007-B `catnip` entry: RFC 9164 tagged address (52/54 bstr) or
 // prefix (52/54 [len, trimmed-bytes]), an ASN (uint), or an ASN range
 // ([lo, hi]). Prefixes must be canonical per RFC 9164 §4: no trailing zero
@@ -609,6 +612,7 @@ CatNipEntry decodeCatNipEntry(cbor_item_t* item) {
   }
   return CatNipEntry::prefix(tag, std::move(addr), static_cast<uint8_t>(len));
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
 // draft-ietf-moq-c4m decode ceilings for the `moqt` claim. Each bounds the
 // work a single token can make the relay do on every authorization.
@@ -620,6 +624,7 @@ constexpr size_t kMaxMoqtMatchBytes = 4096;
 // int64 overflow while admitting any plausible interval.
 constexpr double kMaxMoqtRevalSeconds = 4294967296.0;
 
+#ifdef CATAPULT_REFERENCE_DECODERS
 MoqtBytes bstrView(cbor_item_t* item) {
   if (!cbor_bytestring_is_definite(item)) {
     throw InvalidClaimValueError("MOQT match value must be definite-length");
@@ -797,6 +802,7 @@ std::chrono::milliseconds decodeMoqtReval(cbor_item_t* value) {
   throw InvalidClaimValueError(
       "'moqt-reval' must be a non-negative number of seconds");
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
 CborItemPtr buildClaimKey(int64_t id) {
   if (id >= 0) {
@@ -1663,6 +1669,7 @@ std::vector<uint8_t> Cwt::encodePayload() const {
   }
 }
 
+#ifdef CATAPULT_REFERENCE_DECODERS
 namespace {
 CatToken decodeClaimSet(cbor_item_t* item, size_t depth);
 }  // namespace
@@ -1697,9 +1704,11 @@ CatToken internal::decodePayloadReference(std::span<const uint8_t> cborData) {
   auto item = catapult::internal::loadStrict(cborData, kPayloadOptions);
   return decodeClaimSet(item.get(), 0);
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
 namespace {
 
+#ifdef CATAPULT_REFERENCE_DECODERS
 // draft-lemmons-cose-composite-claims: `or` / `nor` / `and` carry an array
 // of claim sets. Each element is decoded with the same strict rules as the
 // top-level set, one level deeper.
@@ -1728,12 +1737,14 @@ std::unique_ptr<TypedCompositeClaim<Op>> decodeComposite(cbor_item_t* value,
   }
   return composite;
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
 [[noreturn]] void rejectNested(const char* claim) {
   throw InvalidClaimValueError(std::string("'") + claim +
                                "' is not permitted inside a composite claim");
 }
 
+#ifdef CATAPULT_REFERENCE_DECODERS
 CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
   if (!cbor_isa_map(item)) {
     throw InvalidTokenFormatError();
@@ -2634,6 +2645,7 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
   }
   return token;
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
 // ---------------------------------------------------------------------------
 // Zero-copy claim decoding
@@ -4240,6 +4252,7 @@ CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes,
   return header;
 }
 
+#ifdef CATAPULT_REFERENCE_DECODERS
 CwtHeader internal::decodeHeaderReference(std::span<const uint8_t> cwtBytes) {
   // Outer COSE envelope: strict loader with tag 16/17/18 whitelisted. The
   // helper enforces size, definite-length, duplicate-key, trailing-bytes,
@@ -4328,6 +4341,7 @@ CwtHeader internal::decodeHeaderReference(std::span<const uint8_t> cwtBytes) {
   header.typ = std::move(typ);
   return header;
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
 Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
                      const CryptographicAlgorithm& algorithm) {
