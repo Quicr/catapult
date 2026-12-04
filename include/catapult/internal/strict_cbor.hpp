@@ -158,6 +158,12 @@ StrictCoseEnvelope loadStrictCoseEnvelope(
     std::span<const uint8_t> data,
     std::initializer_list<uint64_t> allowed_tags);
 
+/// As above with prepared options whose `allowed_tags` already holds the
+/// accepted outer tags, so hot paths can keep them in a static and skip
+/// building the list on every call.
+StrictCoseEnvelope loadStrictCoseEnvelope(std::span<const uint8_t> data,
+                                          const StrictCborOptions& opts);
+
 /**
  * @brief Recursively sort the pairs of every map in a CBOR tree so that the
  *   serialized form satisfies RFC 8949 §4.2.3 "length-first" ordering.

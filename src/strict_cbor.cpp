@@ -299,6 +299,11 @@ StrictCoseEnvelope loadStrictCoseEnvelope(
   for (uint64_t t : allowed_tags) {
     opts.allowed_tags.push_back(t);
   }
+  return loadStrictCoseEnvelope(data, opts);
+}
+
+StrictCoseEnvelope loadStrictCoseEnvelope(std::span<const uint8_t> data,
+                                          const StrictCborOptions& opts) {
   CborItemPtr root = loadStrict(data, opts);
 
   StrictCoseEnvelope env;
