@@ -4,7 +4,7 @@
  *
  * A user-declared destructor suppresses the implicit move operations; then
  * std::move quietly falls back to a deep copy. CatToken had exactly that,
- * so every hand-off of a decoded token (into Cwt, into ValidatedCatToken)
+ * so every hand-off of a decoded token (into VerifiedCwt, into ValidatedCatToken)
  * copied every string and vector in it. These checks keep it from coming
  * back.
  */
@@ -25,7 +25,7 @@ using namespace catapult;
 static_assert(std::is_nothrow_move_constructible_v<CatToken>);
 static_assert(std::is_nothrow_move_assignable_v<CatToken>);
 static_assert(std::is_nothrow_move_constructible_v<ValidatedCatToken>);
-static_assert(std::is_nothrow_move_constructible_v<Cwt>);
+static_assert(std::is_nothrow_move_constructible_v<VerifiedCwt>);
 static_assert(std::is_nothrow_move_constructible_v<MoqtClaims>);
 static_assert(std::is_nothrow_move_constructible_v<ClaimSet>);
 
@@ -40,11 +40,12 @@ TEST_CASE("Moving a token hands over its buffers instead of copying them") {
   CHECK(moved.core.iss->data() == iss);
   CHECK(moved.core.cti->data() == cti);
 
-  Cwt cwt(ALG_HMAC256_256, std::move(moved));
-  CHECK(cwt.payload.core.iss->data() == iss);
+  VerifiedCwt cwt;
+  cwt.claims = std::move(moved);
+  CHECK(cwt.claims.core.iss->data() == iss);
 
   CatTokenValidator v;
-  const ValidatedCatToken validated = v.intoValidated(std::move(cwt.payload));
+  const ValidatedCatToken validated = v.intoValidated(std::move(cwt.claims));
   CHECK(validated.core().iss->data() == iss);
   CHECK(validated.core().cti->data() == cti);
 }

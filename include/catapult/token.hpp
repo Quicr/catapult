@@ -63,7 +63,7 @@ class CatToken {
   ExtendedCatClaims extended{};         ///< Extended claims including MOQT
   std::unordered_map<int64_t, std::string> custom{};  ///< Custom claims
   /// Top-level claim keys of the decoded payload, recognized or not, in
-  /// wire order. Set by `Cwt::decodePayload`; empty for a token built in
+  /// wire order. Set by `decodeClaims`; empty for a token built in
   /// memory. Lets a relying party reject claims it does not enforce (see
   /// `CatTokenValidator::withAllowedClaims`).
   std::vector<int64_t> present_claim_keys{};

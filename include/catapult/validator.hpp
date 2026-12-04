@@ -442,7 +442,7 @@ class CatTokenValidator {
    * A relying party that enforces a known set of claims can refuse a token
    * carrying any other: a restriction the relay ignores would grant more
    * than the issuer intended. The check uses the claim keys recorded by
-   * `Cwt::decodePayload`, so it applies to decoded tokens; a token built in
+   * `decodeClaims`, so it applies to decoded tokens; a token built in
    * memory carries no key list and passes it.
    *
    * @throws InvalidClaimValueError naming the first claim not allowed.

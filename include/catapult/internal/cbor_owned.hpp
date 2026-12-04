@@ -4,13 +4,27 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <memory>
 #include <new>
 #include <span>
 #include <type_traits>
 
-#include "catapult/cwt.hpp"
-
 namespace catapult {
+
+/// Owns a libcbor item: releases its reference.
+struct CborItemDeleter {
+  void operator()(cbor_item_t* item) const noexcept {
+    if (item) cbor_decref(&item);
+  }
+};
+using CborItemPtr = std::unique_ptr<cbor_item_t, CborItemDeleter>;
+
+/// Owns a buffer libcbor allocated for serialization.
+struct CborBufferDeleter {
+  void operator()(unsigned char* buffer) const noexcept { std::free(buffer); }
+};
+using CborBufferPtr = std::unique_ptr<unsigned char, CborBufferDeleter>;
 
 // Safe wrappers around libcbor functions that return owning pointers.
 // Using these instead of the raw C API makes leak-by-omission impossible:

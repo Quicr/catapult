@@ -321,30 +321,6 @@ TEST_SUITE("CwtVerifier") {
       CHECK(accepted >= 1);
     }
   }
-
-  TEST_CASE("Agrees with the old validateCwt") {
-    auto hmac = std::make_shared<HmacSha256Algorithm>(kMacKey);
-    auto es256 = std::make_shared<Es256Algorithm>();
-    auto aes = std::make_shared<AesGcmAlgorithm>(Bytes(16, 7), ALG_A128GCM);
-    for (const auto& [seed, key] :
-         std::vector<std::pair<Bytes, std::shared_ptr<CryptographicAlgorithm>>>{
-             {macWithKid("k1"), hmac},
-             {issueCwt(claims(), *es256), es256},
-             {issueCwt(claims(), *aes), aes}}) {
-      const CwtVerifier verifier(key);
-      for (const auto& m : mutations(seed, 5000, 41)) {
-        const auto cwt = verifier.verify(m);
-        bool threw = false;
-        try {
-          (void)Cwt::validateCwt(m, *key);
-        } catch (const std::exception&) {
-          threw = true;
-        }
-        CAPTURE(key->algorithmId());
-        CHECK(cwt.isSuccess() == !threw);
-      }
-    }
-  }
 }
 
 TEST_SUITE("peekCwtHeader") {
