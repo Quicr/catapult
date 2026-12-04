@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Check the cat-token (Rust) cross-implementation test vectors with
-c4m_validate.
+"""Check the cat-token (Rust) cross-implementation test vectors, or the
+draft-ietf-moq-c4m Appendix A test vectors, with c4m_validate.
 
 Every vector in https://github.com/Quicr/cat-token/tree/main/tests/test_data
 is run through the c4m_validate binary, the same way a user would run it:
@@ -15,6 +15,8 @@ is run through the c4m_validate binary, the same way a user would run it:
 Usage:
   verify_cat_token_vectors.py --validator build/c4m_validate [--ref main]
   verify_cat_token_vectors.py --validator build/c4m_validate --dir path/
+  verify_cat_token_vectors.py --validator build/c4m_validate \
+      --spec draft-ietf-moq-c4m-02     # Appendix A of the draft at a git ref
 
 Vectors listed in KNOWN_DIVERGENCES are reported but do not fail the run.
 Exit status is 1 when any other vector fails.
@@ -30,6 +32,31 @@ import urllib.request
 from pathlib import Path
 
 REPO_RAW = "https://raw.githubusercontent.com/Quicr/cat-token/{ref}/tests/test_data/{name}"
+SPEC_RAW = "https://raw.githubusercontent.com/moq-wg/CAT-4-MOQT/{ref}/draft-ietf-moq-c4m.md"
+
+# Appendix A section heading -> vector group.
+SPEC_SECTIONS = {
+    "Keys": "keys",
+    "CBOR Encoding of Claims": "cbor_encoding",
+    "Token Structure": "token_structure",
+    "DPoP Binding": "dpop_binding",
+    "MOQT Authorization Scopes": "moqt_scopes",
+    "Composite Claims": "composite_claims",
+    "Token Validation": "validation",
+}
+
+# Appendix A vectors that contradict the draft's own normative text. Same
+# rules as KNOWN_DIVERGENCES; each entry should become a spec erratum.
+SPEC_ERRATA = {
+    "moqt_admin_wildcard": (
+        "grants actions 0-8, but the draft's action table runs 1 (SETUP) to "
+        "9 (SUBSCRIBE_TRACKS); action 0 is not defined"
+    ),
+    "composite_or_simple": "composite claims use key 0, which the draft leaves unassigned (TBD)",
+    "composite_and": "composite claims use key 0, which the draft leaves unassigned (TBD)",
+    "composite_nor": "composite claims use key 0, which the draft leaves unassigned (TBD)",
+    "composite_nested": "composite claims use key 0, which the draft leaves unassigned (TBD)",
+}
 FILES = [
     "cat_test_vectors.json",  # shared keys
     "token_structure.json",
@@ -85,7 +112,45 @@ P256_SPKI_PREFIX = bytes.fromhex(
 )
 
 
+def unfold_json(block):
+    """Parse a folded JSON block: a line break inside a string, with the
+    indentation after it, is not part of the string (Appendix A)."""
+    out, in_str, esc, i = [], False, False, 0
+    while i < len(block):
+        c = block[i]
+        if in_str and c == "\n":
+            while i + 1 < len(block) and block[i + 1] in " \n":
+                i += 1
+        else:
+            if in_str and not esc and c == '"':
+                in_str = False
+            elif not in_str and c == '"':
+                in_str = True
+            esc = in_str and c == "\\" and not esc
+            out.append(c)
+        i += 1
+    return json.loads("".join(out))
+
+
+def load_spec_vectors(ref):
+    with urllib.request.urlopen(SPEC_RAW.format(ref=ref), timeout=30) as resp:
+        md = resp.read().decode()
+    appendix = md[md.index("Appendix A: Test Vectors"):]
+    data = {}
+    for title, name in SPEC_SECTIONS.items():
+        start = appendix.index(f"## {title}\n")
+        body = appendix[start:]
+        block = body[body.index("~~~ json\n") + len("~~~ json\n"):]
+        block = block[:block.index("\n~~~")]
+        value = unfold_json(block)
+        data[name] = {"keys": value} if name == "keys" else {"vectors": value}
+    data["cat_test_vectors"] = data.pop("keys")
+    return data
+
+
 def load_vectors(args):
+    if args.spec:
+        return load_spec_vectors(args.spec)
     data = {}
     for name in FILES:
         if args.dir:
@@ -233,6 +298,9 @@ def check_token_structure(r, vectors):
 
 def check_validation(r, vectors):
     for v in vectors:
+        if "cose_hex" not in v and "token" in v:  # the draft gives base64url
+            t = v["token"]
+            v["cose_hex"] = base64.urlsafe_b64decode(t + "=" * (-len(t) % 4)).hex()
         spec = v["validation"]
         if "wrong_key_hex" in spec:
             args = ["--key", r.write(f"{v['id']}.secret", spec["wrong_key_hex"])]
@@ -287,7 +355,9 @@ def check_moqt_scopes(r, vectors):
             continue
         now = pick_now(sig["claims"])
         for i, t in enumerate(v.get("authorization_tests", [])):
-            args = ["--key", key, "--skip-dpop", "--action", str(t["action"])]
+            # Honour moqt-reval and catreplay 1 as a revalidating relay would.
+            args = ["--key", key, "--skip-dpop", "--action", str(t["action"]),
+                    "--min-reval", "1", "--connection-id", "vector-test"]
             if now is not None:
                 args += ["--now", str(now)]
             if t.get("namespace"):
@@ -341,10 +411,18 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--ref", default="main", help="cat-token git ref (default main)")
     source.add_argument("--dir", help="read vectors from a local directory")
+    source.add_argument("--spec", metavar="REF",
+                        help="draft-ietf-moq-c4m Appendix A at this git ref of "
+                             "moq-wg/CAT-4-MOQT")
     args = parser.parse_args()
 
     data = load_vectors(args)
-    print(f"cat-token vectors from {args.dir or 'Quicr/cat-token@' + args.ref}")
+    if args.spec:
+        KNOWN_DIVERGENCES.clear()
+        KNOWN_DIVERGENCES.update(SPEC_ERRATA)
+        print(f"draft-ietf-moq-c4m Appendix A from moq-wg/CAT-4-MOQT@{args.spec}")
+    else:
+        print(f"cat-token vectors from {args.dir or 'Quicr/cat-token@' + args.ref}")
 
     with tempfile.TemporaryDirectory() as workdir:
         r = Runner(args.validator, workdir, data["cat_test_vectors"]["keys"])
