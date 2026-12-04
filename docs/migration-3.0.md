@@ -240,13 +240,42 @@ write can go through an async store.
 
 | Header | Change |
 |---|---|
-| `cwt.hpp` | `createCwt` emits tagged COSE. `validateMultiSignedCwt[Base64](bytes, algs, MultiSignaturePolicy = RequireAll)`: every configured signer must have signed; pass `RequireAny` for the 2.0 behaviour. `createDpopSigningInput` removed |
+| `cwt.hpp` | Rewritten; see §3.8. Issued COSE is tagged. Multi-signed verification defaults to `MultiSignaturePolicy::RequireAll`: every configured signer must have signed; pass `RequireAny` for the 2.0 behaviour. `createDpopSigningInput` removed |
 | `key_resolver.hpp` | `KeyResolver::allowsIssuer(kid, alg, iss)` virtual, default allows (not pure). `StaticKeyResolver::add(kid, alg, key, std::vector<std::string> issuers = {})` binds a key to issuers |
 | `error.hpp` | `SignatureVerificationError` now derives from `CryptoError` (was `CatError`); catch it **before** `CryptoError`. New `DpopValidationError` / `CatErrorCode::DPOP_VALIDATION_FAILED` (2008). `TokenRevalidationRequiredError` now means "relay cannot honour this `moqt-reval`" |
 | `composite.hpp` | `CompositeVerdict`, `evaluateVerdict()`; generic `evaluate()` treats a throwing claim set as unknown, so `nor` over an unevaluable set no longer passes. `is_valid_claim_id` accepts labels `< -65536` |
 | `metrics.hpp` | Removed `kPolicyDpopBindingAccept/Reject`; added `kCwtRejectSignature`, `kCwtRejectFormat` |
 | `crypto.hpp` | `ALG_ES384`, `ALG_EDDSA` constants |
 | `uri.hpp` | `matchesUriComponent()` |
+
+### 3.8 `cwt.hpp`: `CwtVerifier` and `issueCwt`
+
+The `Cwt` class, which was both the token builder and the verification
+result, is gone, along with `CwtMode`. Verifying is an object bound once to
+its keys and limits that reports rejections instead of throwing them;
+issuing is a function whose COSE message follows from the key.
+
+| 2.0 | 3.0 |
+|---|---|
+| `Cwt(alg, t).withKeyId(k).createCwt(CwtMode::MACed / Signed / Encrypted, key)` | `issueCwt(t, key, {.kid = k})`; Mac0, Sign1 or Encrypt0 from the key |
+| `createCwtBase64(...)` | `issueCwtBase64(t, key, options)` |
+| `Cwt(...).addSignature(a).addSignature(b).createCwt(CwtMode::MultiSigned, a)` | `issueMultiSignedCwt(t, {a, b}, options)` |
+| `Cwt::validateCwt(bytes, key)` | `CwtVerifier(std::make_shared<Key>(...)).verify(bytes)` |
+| `Cwt::validateCwt(bytes, resolver[, limits])` | `CwtVerifier(resolver[, limits]).verify(bytes)` |
+| `Cwt::validateCwtBase64(...)` | `verifier.verifyBase64(encoded)` |
+| `Cwt::validateMultiSignedCwt(bytes, {alg: key}, policy)` | `MultiSignedCwtVerifier({keys}, policy[, limits]).verify(bytes)`; `signers` lists the verified algorithms |
+| `Cwt::decodeHeader(bytes[, limits])` | `peekCwtHeader(bytes[, limits])`, returning `Result<CwtHeader, CwtRejection>` |
+| `Cwt::encodePayload()` / `Cwt::decodePayload(bytes)` | `encodeClaims(t)` / `decodeClaims(bytes[, buffers])` |
+| `cwt.payload` | `VerifiedCwt::claims`, with `alg` and `kid` beside it |
+| `catch (SignatureVerificationError&)` etc. around validation | `if (!r) ... r.error()`: a `CwtRejection` (`BadSignature`, `UnknownKey`, `TooLarge`, ...); `rejectionToString()` for logs |
+| `CwtHeader(alg)` defaulting `typ` to `"CAT"` | `CwtHeader` is a plain readout; `CwtIssueOptions::typ` defaults to `"CAT"` |
+
+`verify(bytes).value()` throws `CwtRejectedError` for callers that want an
+exception. Parse limits above the ceilings now fail when the verifier is
+built (`InvalidParseLimitsError`), not on the first token.
+`VerifiedTokenCache` takes a `CwtVerifier`, and its `verify()` returns
+`Result<std::shared_ptr<const VerifiedCwt>, CwtRejection>`. The libcbor
+RAII types (`CborItemPtr`, `CborBufferPtr`) are no longer public.
 
 ## 4. Behaviour changes that still compile
 
@@ -305,6 +334,7 @@ Rollback:
 - [ ] Custom `ReplayStore`: per-entry retention honoured
 - [ ] Custom policy hooks: `acceptDpopBinding` removed; `IpAllowlistPolicy` given a `next`
 - [ ] `catch (SignatureVerificationError&)` placed before `catch (CryptoError&)`
+- [ ] Token verification moved to a shared `CwtVerifier`; rejections handled as `CwtRejection` (§3.8)
 - [ ] Issuer keys bound to issuers with `StaticKeyResolver::add(..., {iss})`
 - [ ] Issuers: new labels, `{0: [...]}` moqt map, per-field namespace matches, SETUP granted, `cnf.ckt`, `catdpop` window > 0, `catreplay` semantics reviewed, new `aud`
 - [ ] Clients: `DpopProofSigner::createProof` for every action, over the exact token bytes

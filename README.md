@@ -56,7 +56,7 @@ const Sha256Digest ckt = client.ckt();
 cnf.ckt = std::vector<uint8_t>(ckt.begin(), ckt.end());
 token.withConfirmation(std::move(cnf));
 token.withMoqtActions<moqt_actions::PUBLISH>(MoqtNamespaceMatch::exactly({"live"}));
-std::vector<uint8_t> cwt = Cwt(ALG_ES256, token).createCwt(CwtMode::Signed, issuer);
+std::vector<uint8_t> cwt = issueCwt(token, issuer);  // COSE_Sign1, from the key
 
 // 2. Client: one DPoP proof per MOQT request.
 const MoqtTrackNamespace live{"live"};
@@ -68,7 +68,7 @@ CatTokenValidator validator;
 validator.withExpectedIssuers({"auth.example"})
     .withExpectedAudiences({"relay.example"})
     .withDpopValidator(std::make_shared<DpopProofValidator>());
-Es256Algorithm verifier(issuer_public);
+const CwtVerifier verifier(std::make_shared<Es256Algorithm>(issuer_public));
 
 PolicyContext ctx;
 ctx.presented_token = cwt;
@@ -77,10 +77,14 @@ ctx.moqt_action = request.action;
 ctx.moqt_namespace = request.track_namespace;
 ctx.moqt_track = request.track_name;
 
-// Throws a CatError subclass if the signature, a claim, the scope or the
-// proof fails. Presenting the same proof again throws ReplayAttackError.
+// A bad token is reported, never thrown: no exception under a flood.
+auto verified = verifier.verify(cwt);  // Result<VerifiedCwt, CwtRejection>
+if (!verified) return deny(rejectionToString(verified.error()));
+
+// Throws a CatError subclass if a claim, the scope or the proof fails.
+// Presenting the same proof again throws ReplayAttackError.
 ValidatedCatToken admitted =
-    validator.intoValidated(Cwt::validateCwt(cwt, verifier).payload, ctx);
+    validator.intoValidated(std::move(verified->claims), ctx);
 ```
 
 Next: [Examples](#examples) for complete programs, and

@@ -28,7 +28,7 @@ ML-DSA-44 tokens fit; ML-DSA-65 and larger do not.
 | Place | Today | PQC impact |
 |---|---|---|
 | Token size ceilings (`kAbsoluteMaxEncodedTokenBytes`, `kAbsoluteMaxDecodedCborBytes`) | equal to the defaults, so callers can only tighten | **Blocks ML-DSA-65/87.** Needs a decision; see below. |
-| `ParseLimits` on the raw-bytes path | `validateCwt(bytes, alg/resolver, limits)` and `decodeHeader(bytes, limits)` bound the whole token | Ready. Only the envelope takes the caller's cap; claims keep the default bounds, since a larger signature does not make them larger. |
+| `ParseLimits` on the raw-bytes path | `CwtVerifier(keys, limits)`, `MultiSignedCwtVerifier(..., limits)` and `peekCwtHeader(bytes, limits)` bound the whole token | Ready. Only the envelope takes the caller's cap; claims keep the default bounds, since a larger signature does not make them larger. |
 | Signed-input gather (`CryptographicAlgorithm::verifyPartsImpl`, 4 KiB stack buffer) | gathers the COSE `Sig_structure` | None. The signature is not part of the signed input, which stays a few hundred bytes. Above 4 KiB it falls back to one heap buffer. |
 | ES256 fixed sizes (64-byte raw signature, 72-byte DER buffer) | local to `Es256Algorithm` | None; each algorithm checks its own sizes. |
 | COSE algorithm allow-list (`verifySingleCose` in `src/cwt.cpp`) | HMAC, ES256, PS256; Mac0 vs Sign1 decided by algorithm id | Add the ML-DSA ids (COSE registry: ML-DSA-44 -48, ML-DSA-65 -49, ML-DSA-87 -50; check the registry when implementing). Consider letting the algorithm object declare Mac0 or Sign1 instead of a list. |

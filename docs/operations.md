@@ -50,7 +50,7 @@ admissions only. It does not end streams already admitted under it:
   `moqt-reval`, and can set any `exp`.
 
 So the relay must end those sessions itself: record the `kid` each
-connection was admitted under (`Cwt::decodeHeader(token).kid`) and, on
+connection was admitted under (`VerifiedCwt::kid`) and, on
 compromise, close every connection admitted under the removed `kid`. Short
 token lifetimes bound how long an unclosed session can last.
 
