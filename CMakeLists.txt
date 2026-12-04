@@ -576,6 +576,17 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     add_executable(async_relay_admission examples/async_relay_admission.cpp)
     target_link_libraries(async_relay_admission catapult)
 
+    # Command-line tools for C4M tokens: c4m_generate (keys, tokens, DPoP
+    # proofs) and c4m_validate (verify a token blob). Build just one with
+    # `cmake --build <dir> --target c4m_validate`. They print claims as
+    # JSON, so they need CATAPULT_ENABLE_JSON.
+    if(CATAPULT_ENABLE_JSON)
+        foreach(tool c4m_generate c4m_validate)
+            add_executable(${tool} tools/${tool}.cpp)
+            target_link_libraries(${tool} catapult)
+        endforeach()
+    endif()
+
     # CDN-scale load harness. Runs the full CAT+DPoP admission hot path
     # under an N-worker workload and emits p50/p95/p99 latency + throughput
     # + a rejection taxonomy. See Gate 8 in the production-readiness plan.
