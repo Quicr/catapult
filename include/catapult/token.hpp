@@ -76,9 +76,15 @@ class CatToken {
   // from. A virtual destructor pinned a vtable pointer onto every
   // in-memory instance (a per-token, per-worker overhead the relay hot
   // path pays on every admission) with no `delete p` on a base pointer
-  // ever taking advantage of it. Kept default-defined so the whole
-  // rule-of-zero still applies.
+  // ever taking advantage of it.
   ~CatToken() = default;
+  // A user-declared destructor suppresses the implicit move operations, so
+  // they are declared here: without them every std::move of a token was a
+  // deep copy (tests/move_semantics.cpp checks they stay cheap).
+  CatToken(const CatToken&) = default;
+  CatToken& operator=(const CatToken&) = default;
+  CatToken(CatToken&&) noexcept = default;
+  CatToken& operator=(CatToken&&) noexcept = default;
 
   // Read-only projection over the claim groups. Prefer these accessors
   // in new code — they let downstream callers (and future ABI-break

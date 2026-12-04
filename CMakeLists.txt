@@ -445,6 +445,7 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         tests/hardening.cpp
         tests/key_material.cpp
         tests/cbor_reader.cpp
+        tests/move_semantics.cpp
         tests/claims_decoder_diff.cpp
         tests/parse_limits.cpp
         tests/policy_cache.cpp
