@@ -193,7 +193,9 @@ TEST_SUITE("tryValidateCwt") {
     otherIssuer.add("k1", ALG_HMAC256_256,
                     std::make_shared<HmacSha256Algorithm>(kMacKey),
                     {"someone-else"});
-    auto why = [](const std::optional<Cwt>& r, Rejection w) {
+    // `w` by reference: the call that sets it is another argument, and
+    // argument order is unspecified, so it must be read in here.
+    auto why = [](const std::optional<Cwt>& r, const Rejection& w) {
       CHECK_FALSE(r.has_value());
       return w;
     };
