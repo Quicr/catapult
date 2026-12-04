@@ -41,6 +41,27 @@ jobs:
           -DCATAPULT_INSTALL=OFF
         cmake --build build-bench --target catapult_benchmarks -j$(nproc)
 
+    - name: Every benchmark runs
+      # A smoke run of the whole binary, not just the floors below: a
+      # benchmark whose setup throws aborts the process, and one that
+      # calls SkipWithError would otherwise report nothing.
+      run: |
+        ./build-bench/catapult_benchmarks \
+          --benchmark_min_time=0.01s \
+          --benchmark_format=json \
+          --benchmark_out=bench-smoke.json \
+          --benchmark_out_format=json > /dev/null
+        python3 - <<'PY'
+        import json, sys
+        with open('bench-smoke.json') as f:
+            benches = json.load(f)['benchmarks']
+        errors = [b for b in benches if b.get('error_occurred')]
+        for b in errors:
+            print(f"::error::{b['name']}: {b.get('error_message', '')}")
+        print(f"{len(benches)} benchmarks ran, {len(errors)} reported errors")
+        sys.exit(1 if errors or not benches else 0)
+        PY
+
     - name: Run hot-path benchmarks
       run: |
         ./build-bench/catapult_benchmarks \
