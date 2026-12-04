@@ -151,6 +151,8 @@ static void BM_Base64_Encode_ParameterizedSize(benchmark::State& state) {
     }
     
     state.SetBytesProcessed(static_cast<int64_t>(state.iterations() * size));
+    // Needed by Complexity(); older Google Benchmark aborts without it.
+    state.SetComplexityN(state.range(0));
 }
 BENCHMARK(BM_Base64_Encode_ParameterizedSize)->Range(8, 8<<10)->Complexity(benchmark::oN);
 
@@ -165,5 +167,6 @@ static void BM_Base64_Decode_ParameterizedSize(benchmark::State& state) {
     }
     
     state.SetBytesProcessed(static_cast<int64_t>(state.iterations() * size));
+    state.SetComplexityN(state.range(0));
 }
 BENCHMARK(BM_Base64_Decode_ParameterizedSize)->Range(8, 8<<10)->Complexity(benchmark::oN);
