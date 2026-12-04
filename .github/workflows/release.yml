@@ -225,7 +225,7 @@ jobs:
       # covering the source tree. We deliberately point it at the checkout
       # (not the tarball) so it inspects the actual file contents, then
       # attach the SPDX file to the release alongside the tarball.
-      uses: anchore/sbom-action@d94b174e4c0e04b6d84b2ecb04d59da9c81ee9b3 # v0.17.9
+      uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
       with:
         path: .
         format: spdx-json
