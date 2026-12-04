@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <concepts>
 #include <cstdlib>
 #include <cstring>
@@ -532,6 +533,14 @@ std::vector<uint8_t> createJwtSigningInput(const std::vector<uint8_t>& header,
  * @return Hash bytes
  */
 std::vector<uint8_t> hashSha256(const std::vector<uint8_t>& data);
+
+/**
+ * @brief SHA-256 of `data` into `out`, without allocating: a per-thread
+ *        digest context is reused across calls.
+ * @throws CryptoError if OpenSSL fails
+ */
+void hashSha256Into(std::span<const uint8_t> data,
+                    std::array<uint8_t, 32>& out);
 
 /**
  * @brief Compute SHA-512/256 (SHA-512 truncated to the first 256 bits per

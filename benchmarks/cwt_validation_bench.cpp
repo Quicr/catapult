@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
 
 #include "catapult/crypto.hpp"
 #include "catapult/cwt.hpp"
+#include "catapult/key_resolver.hpp"
+#include "catapult/verified_token_cache.hpp"
 
 using namespace catapult;
 
@@ -193,6 +196,38 @@ static void BM_ValidateCwt_Throughput_ES256(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations());
 }
 BENCHMARK(BM_ValidateCwt_Throughput_ES256)->Unit(benchmark::kMicrosecond);
+
+// The same ES256 token presented again: a VerifiedTokenCache hit.
+static void BM_VerifiedTokenCache_Hit_ES256(benchmark::State& state) {
+  auto keyPair = Es256Algorithm::generateSecureKeyPair();
+  Es256Algorithm signer(keyPair.first, keyPair.second);
+
+  CatToken token;
+  token.core.iss = "bench-issuer";
+  token.core.aud = std::vector<std::string>{"bench-audience"};
+  auto now = std::chrono::system_clock::now();
+  token.core.exp =
+      std::chrono::system_clock::to_time_t(now + std::chrono::hours(1));
+
+  Cwt cwt(ALG_ES256, token);
+  cwt.withKeyId("es256-key");
+  auto cwtBytes = cwt.createCwt(CwtMode::Signed, signer);
+  auto span = std::span<const uint8_t>(cwtBytes.data(), cwtBytes.size());
+
+  auto resolver = std::make_shared<StaticKeyResolver>();
+  resolver->add("es256-key", ALG_ES256,
+                std::make_shared<Es256Algorithm>(keyPair.second));
+  VerifiedTokenCache cache(resolver);
+  (void)cache.validate(span);
+
+  for (auto _ : state) {
+    auto validated = cache.validate(span);
+    benchmark::DoNotOptimize(validated);
+  }
+
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_VerifiedTokenCache_Hit_ES256)->Unit(benchmark::kMicrosecond);
 
 // Benchmark decodeHeader alone (the overhead of the optimization)
 static void BM_DecodeHeader_Only(benchmark::State& state) {

@@ -428,6 +428,16 @@ bool sha256Parts(std::span<const std::span<const uint8_t>> parts,
   return EVP_DigestFinal_ex(holder.ctx, out.data(), &len) == 1 && len == 32;
 }
 
+}  // namespace
+
+void hashSha256Into(std::span<const uint8_t> data,
+                    std::array<uint8_t, 32>& out) {
+  const std::span<const uint8_t> parts[] = {data};
+  if (!sha256Parts(parts, out)) throw CryptoError("SHA-256 failed");
+}
+
+namespace {
+
 // A pool of contexts of one kind; `Free` releases one.
 template <typename Ctx, void (*Free)(Ctx*)>
 class CtxPool {

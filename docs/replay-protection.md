@@ -108,6 +108,7 @@ has no rollback.
 | Backend throws | DPoP: `ReplayStoreExhausted`; usage: admission aborts |
 | `isRevoked()` cannot reach its backend | Must answer `true` |
 | `PolicyCache` hit | Still runs DPoP and `cti` admission (FC-6) |
+| `VerifiedTokenCache` hit | Skips only signature verification and decode; every claim check, DPoP and `catreplay` admission still run |
 | Async store completes with `StoreExhausted`, throws, or completes twice | Rejected; the second completion is ignored |
 | Async store never completes | Request stays pending: adapters must enforce a deadline (§4.5) |
 | Validator has async stores, caller uses synchronous `validate()` on a DPoP / `catreplay` token | Rejected (`MissingRequiredClaimError`); never falls back to a local store |
@@ -136,6 +137,7 @@ The guarantee is only as wide as the store behind it. Each store reports
 | `connection_id` | Relay | Per connection | Per connection, by design |
 | Per-key DPoP rate limiter | `DpopProofValidator` | Per process | **Still per process** |
 | Parsed-key cache | `DpopProofValidator` | Per process | Per process (no security role) |
+| Verified tokens (`VerifiedTokenCache`) | Relay | Per process | Per process; call `clear()` after removing or rotating a key |
 | Clock | Host | Per host | Per host; keep NTP in sync |
 
 ### 4.2 Single relay (`Deployment::SingleRelay`)

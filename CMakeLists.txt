@@ -92,6 +92,7 @@ set(CATAPULT_SOURCES
     src/cose_key.cpp
     src/parse_limits.cpp
     src/policy_cache.cpp
+    src/verified_token_cache.cpp
     src/reference_policies.cpp
     src/request_restrictions.cpp
     src/replay_store.cpp
@@ -449,6 +450,7 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         tests/claims_decoder_diff.cpp
         tests/parse_limits.cpp
         tests/policy_cache.cpp
+        tests/verified_token_cache.cpp
         tests/reference_policies.cpp
         tests/replay_store.cpp
         tests/revalidation_callback.cpp
