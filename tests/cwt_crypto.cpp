@@ -2,9 +2,11 @@
 #include "catapult/cwt.hpp"
 #include "catapult/crypto.hpp"
 #include "catapult/base64.hpp"
+#include "test_support.hpp"
 #include <chrono>
 
 using namespace catapult;
+using catapult::test::borrow;
 
 /**
  * @brief Test suite for RFC 8392 Section 7 compliance
@@ -35,8 +37,6 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
     TEST_CASE("RFC 8392 Section 7 - Create Signed CWT with ES256") {
         // Create test token
         auto token = createTestToken();
-        Cwt cwt(ALG_ES256, token);
-        cwt.withKeyId("test-key-es256");
         
         // Generate ES256 key pair
         auto keyPair = Es256Algorithm::generateSecureKeyPair();
@@ -44,7 +44,8 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         
         // Create signed CWT according to RFC 8392 Section 7
         REQUIRE_NOTHROW({
-            std::string signedCwt = cwt.createCwtBase64(CwtMode::Signed, es256Alg);
+            std::string signedCwt =
+                issueCwtBase64(token, es256Alg, {.kid = "test-key-es256"});
             
             // Verify the result is base64url encoded
             checkBase64UrlEncoding(signedCwt);
@@ -61,8 +62,6 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
     TEST_CASE("RFC 8392 Section 7 - Create MACed CWT with HMAC-SHA256") {
         auto token = createTestToken();
-        Cwt cwt(ALG_HMAC256_256, token);
-        cwt.withKeyId("test-key-hmac256");
         
         // Generate HMAC key
         auto hmacKey = HmacSha256Algorithm::generateSecureKey();
@@ -70,7 +69,8 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         
         // Create MACed CWT according to RFC 8392 Section 7
         REQUIRE_NOTHROW({
-            std::string macedCwt = cwt.createCwtBase64(CwtMode::MACed, hmacAlg);
+            std::string macedCwt =
+                issueCwtBase64(token, hmacAlg, {.kid = "test-key-hmac256"});
             
             // Verify base64url encoding
             checkBase64UrlEncoding(macedCwt);
@@ -81,8 +81,6 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
     TEST_CASE("RFC 8392 Section 7 - Full Round Trip: Create and Validate Signed CWT") {
         auto originalToken = createTestToken();
-        Cwt originalCwt(ALG_ES256, originalToken);
-        originalCwt.withKeyId("roundtrip-test-key");
         
         // Generate key pair for signing/verification
         auto keyPair = Es256Algorithm::generateSecureKeyPair();
@@ -90,20 +88,22 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         Es256Algorithm verificationAlg(keyPair.second); // Verification-only (public key only)
         
         // Step 1: Create signed CWT according to RFC 8392
-        std::string signedCwt = originalCwt.createCwtBase64(CwtMode::Signed, signingAlg);
+        std::string signedCwt =
+            issueCwtBase64(originalToken, signingAlg, {.kid = "roundtrip-test-key"});
         
         // Step 2: Validate the CWT according to RFC 8392
         REQUIRE_NOTHROW({
-            Cwt validatedCwt = Cwt::validateCwtBase64(signedCwt, verificationAlg);
+            VerifiedCwt validatedCwt =
+                CwtVerifier(borrow(verificationAlg)).verifyBase64(signedCwt).value();
             
             // Verify payload was correctly recovered
-            CHECK(validatedCwt.payload.core.iss == originalToken.core.iss);
-            CHECK(validatedCwt.payload.core.aud == originalToken.core.aud);
-            CHECK(validatedCwt.payload.core.exp == originalToken.core.exp);
-            CHECK(validatedCwt.payload.core.nbf == originalToken.core.nbf);
-            CHECK(validatedCwt.payload.core.cti == originalToken.core.cti);
-            CHECK(validatedCwt.payload.cat.catv == originalToken.cat.catv);
-            CHECK(validatedCwt.payload.cat.catreplay == originalToken.cat.catreplay);
+            CHECK(validatedCwt.claims.core.iss == originalToken.core.iss);
+            CHECK(validatedCwt.claims.core.aud == originalToken.core.aud);
+            CHECK(validatedCwt.claims.core.exp == originalToken.core.exp);
+            CHECK(validatedCwt.claims.core.nbf == originalToken.core.nbf);
+            CHECK(validatedCwt.claims.core.cti == originalToken.core.cti);
+            CHECK(validatedCwt.claims.cat.catv == originalToken.cat.catv);
+            CHECK(validatedCwt.claims.cat.catreplay == originalToken.cat.catreplay);
 
             INFO("Round trip validation successful");
         });
@@ -111,24 +111,24 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
     TEST_CASE("RFC 8392 Section 7 - Full Round Trip: Create and Validate MACed CWT") {
         auto originalToken = createTestToken();
-        Cwt originalCwt(ALG_HMAC256_256, originalToken);
-        originalCwt.withKeyId("hmac-roundtrip-test");
         
         // Generate shared HMAC key
         auto sharedKey = HmacSha256Algorithm::generateSecureKey();
         HmacSha256Algorithm hmacAlg(sharedKey);
         
         // Step 1: Create MACed CWT
-        std::string macedCwt = originalCwt.createCwtBase64(CwtMode::MACed, hmacAlg);
+        std::string macedCwt =
+            issueCwtBase64(originalToken, hmacAlg, {.kid = "hmac-roundtrip-test"});
         
         // Step 2: Validate the CWT
         REQUIRE_NOTHROW({
-            Cwt validatedCwt = Cwt::validateCwtBase64(macedCwt, hmacAlg);
+            VerifiedCwt validatedCwt =
+                CwtVerifier(borrow(hmacAlg)).verifyBase64(macedCwt).value();
             
             // Verify payload integrity
-            CHECK(validatedCwt.payload.core.iss == originalToken.core.iss);
-            CHECK(validatedCwt.payload.core.aud == originalToken.core.aud);
-            CHECK(validatedCwt.payload.cat.catv == originalToken.cat.catv);
+            CHECK(validatedCwt.claims.core.iss == originalToken.core.iss);
+            CHECK(validatedCwt.claims.core.aud == originalToken.core.aud);
+            CHECK(validatedCwt.claims.cat.catv == originalToken.cat.catv);
             
             INFO("HMAC round trip validation successful");
         });
@@ -136,7 +136,6 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
     TEST_CASE("RFC 8392 Section 7 - Validate CWT with Wrong Key Should Fail") {
         auto token = createTestToken();
-        Cwt cwt(ALG_ES256, token);
         
         // Generate two different key pairs
         auto correctKeyPair = Es256Algorithm::generateSecureKeyPair();
@@ -146,21 +145,21 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         Es256Algorithm wrongAlg(wrongKeyPair.second); // Wrong public key
         
         // Create CWT with correct key
-        std::string signedCwt = cwt.createCwtBase64(CwtMode::Signed, correctAlg);
+        std::string signedCwt = issueCwtBase64(token, correctAlg);
         
         // Try to validate with wrong key - should fail
-        CHECK_THROWS_AS(Cwt::validateCwtBase64(signedCwt, wrongAlg), CryptoError);
+        CHECK(CwtVerifier(borrow(wrongAlg)).verifyBase64(signedCwt).error() ==
+              CwtRejection::BadSignature);
     }
 
     TEST_CASE("RFC 8392 Section 7 - Validate Tampered CWT Should Fail") {
         auto token = createTestToken();
-        Cwt cwt(ALG_ES256, token);
         
         auto keyPair = Es256Algorithm::generateSecureKeyPair();
         Es256Algorithm es256Alg(keyPair.first, keyPair.second);
         
         // Create valid CWT
-        std::string signedCwt = cwt.createCwtBase64(CwtMode::Signed, es256Alg);
+        std::string signedCwt = issueCwtBase64(token, es256Alg);
         
         // Tamper with the CWT (change one character)
 
@@ -174,17 +173,18 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         
         // Validation should fail
         Es256Algorithm verificationAlg(keyPair.second);
-        CHECK_THROWS_AS(Cwt::validateCwtBase64(tamperedCwt, verificationAlg), CryptoError);
+        CHECK(CwtVerifier(borrow(verificationAlg))
+                  .verifyBase64(tamperedCwt)
+                  .error() == CwtRejection::BadSignature);
     }
 
     TEST_CASE("RFC 8392 Section 7 - Base64url Encoding Compliance") {
         auto token = createTestToken();
-        Cwt cwt(ALG_HMAC256_256, token);
         
         auto hmacKey = HmacSha256Algorithm::generateSecureKey();
         HmacSha256Algorithm hmacAlg(hmacKey);
         
-        std::string encodedCwt = cwt.createCwtBase64(CwtMode::MACed, hmacAlg);
+        std::string encodedCwt = issueCwtBase64(token, hmacAlg);
         
         // RFC 4648 Section 5 compliance checks
         CHECK_FALSE(encodedCwt.empty());
@@ -225,7 +225,7 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         
         for (const auto& invalid : invalidInputs) {
             INFO("Testing invalid input: " << invalid);
-            CHECK_THROWS(Cwt::validateCwtBase64(invalid, es256Alg));
+            CHECK_FALSE(CwtVerifier(borrow(es256Alg)).verifyBase64(invalid));
         }
     }
 
@@ -243,14 +243,13 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
             .withVersion(1)
             .withReplayProtection(CatReplayMode::RevokeOnReplay);
         
-        Cwt largeCwt(ALG_ES256, largeToken);
-        largeCwt.withKeyId("large-test-key-identifier");
         
         auto keyPair = Es256Algorithm::generateSecureKeyPair();
         Es256Algorithm es256Alg(keyPair.first, keyPair.second);
         
         REQUIRE_NOTHROW({
-            std::string largeCwtString = largeCwt.createCwtBase64(CwtMode::Signed, es256Alg);
+            std::string largeCwtString =
+                issueCwtBase64(largeToken, es256Alg, {.kid = "large-test-key-identifier"});
             
             INFO("Large CWT size: " << largeCwtString.size() << " characters");
             CHECK_FALSE(largeCwtString.empty());
@@ -258,9 +257,10 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
             
             // Validate round trip
             Es256Algorithm verifyAlg(keyPair.second);
-            Cwt validated = Cwt::validateCwtBase64(largeCwtString, verifyAlg);
-            CHECK(validated.payload.core.iss == largeToken.core.iss);
-            CHECK(validated.payload.core.aud.value().size() == 50);
+            VerifiedCwt validated =
+                CwtVerifier(borrow(verifyAlg)).verifyBase64(largeCwtString).value();
+            CHECK(validated.claims.core.iss == largeToken.core.iss);
+            CHECK(validated.claims.core.aud.value().size() == 50);
         });
     }
 
@@ -268,22 +268,20 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         auto token = createTestToken();
         
         // Create CWT with ES256
-        Cwt es256Cwt(ALG_ES256, token);
         auto es256KeyPair = Es256Algorithm::generateSecureKeyPair();
         Es256Algorithm es256Alg(es256KeyPair.first, es256KeyPair.second);
-        std::string es256Token = es256Cwt.createCwtBase64(CwtMode::Signed, es256Alg);
+        std::string es256Token = issueCwtBase64(token, es256Alg);
         
         // Try to validate with HMAC algorithm - should fail
         auto hmacKey = HmacSha256Algorithm::generateSecureKey();
         HmacSha256Algorithm hmacAlg(hmacKey);
         
-        CHECK_THROWS(Cwt::validateCwtBase64(es256Token, hmacAlg));
+        CHECK(CwtVerifier(borrow(hmacAlg)).verifyBase64(es256Token).error() ==
+              CwtRejection::AlgorithmMismatch);
     }
 
     TEST_CASE("RFC 8392 Section 7 - Create Encrypted CWT with AES-128-GCM") {
         auto token = createTestToken();
-        Cwt cwt(ALG_A128GCM, token);
-        cwt.withKeyId("test-aes128-key");
         
         // Generate AES-128 key
         auto aesKey = AesGcmAlgorithm::generateSecureKey(crypto_constants::AES128_KEY_SIZE);
@@ -291,7 +289,8 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         
         // Create encrypted CWT according to RFC 8392 Section 7
         REQUIRE_NOTHROW({
-            std::string encryptedCwt = cwt.createCwtBase64(CwtMode::Encrypted, aes128Alg);
+            std::string encryptedCwt =
+                issueCwtBase64(token, aes128Alg, {.kid = "test-aes128-key"});
 
             // Verify the result is base64url encoded
             checkBase64UrlEncoding(encryptedCwt);
@@ -302,15 +301,14 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
     TEST_CASE("RFC 8392 Section 7 - Create Encrypted CWT with AES-256-GCM") {
         auto token = createTestToken();
-        Cwt cwt(ALG_A256GCM, token);
-        cwt.withKeyId("test-aes256-key");
         
         // Generate AES-256 key
         auto aesKey = AesGcmAlgorithm::generateSecureKey(crypto_constants::AES256_KEY_SIZE);
         AesGcmAlgorithm aes256Alg(aesKey, ALG_A256GCM);
         
         REQUIRE_NOTHROW({
-            std::string encryptedCwt = cwt.createCwtBase64(CwtMode::Encrypted, aes256Alg);
+            std::string encryptedCwt =
+                issueCwtBase64(token, aes256Alg, {.kid = "test-aes256-key"});
 
             checkBase64UrlEncoding(encryptedCwt);
 
@@ -320,15 +318,14 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
     TEST_CASE("RFC 8392 Section 7 - Create Encrypted CWT with ChaCha20-Poly1305") {
         auto token = createTestToken();
-        Cwt cwt(ALG_ChaCha20_Poly1305, token);
-        cwt.withKeyId("test-chacha20-key");
         
         // Generate ChaCha20 key
         auto chachaKey = ChaCha20Poly1305Algorithm::generateSecureKey();
         ChaCha20Poly1305Algorithm chachaAlg(chachaKey);
         
         REQUIRE_NOTHROW({
-            std::string encryptedCwt = cwt.createCwtBase64(CwtMode::Encrypted, chachaAlg);
+            std::string encryptedCwt =
+                issueCwtBase64(token, chachaAlg, {.kid = "test-chacha20-key"});
             
             checkBase64UrlEncoding(encryptedCwt);
             
@@ -338,28 +335,28 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
     TEST_CASE("RFC 8392 Section 7 - Full Round Trip: Create and Validate Encrypted CWT (AES-GCM)") {
         auto originalToken = createTestToken();
-        Cwt originalCwt(ALG_A256GCM, originalToken);
-        originalCwt.withKeyId("aes-roundtrip-test");
         
         // Generate shared AES key
         auto sharedKey = AesGcmAlgorithm::generateSecureKey(crypto_constants::AES256_KEY_SIZE);
         AesGcmAlgorithm aesAlg(sharedKey, ALG_A256GCM);
         
         // Step 1: Create encrypted CWT
-        std::string encryptedCwt = originalCwt.createCwtBase64(CwtMode::Encrypted, aesAlg);
+        std::string encryptedCwt =
+            issueCwtBase64(originalToken, aesAlg, {.kid = "aes-roundtrip-test"});
         
         // Step 2: Validate the CWT
         REQUIRE_NOTHROW({
-            Cwt validatedCwt = Cwt::validateCwtBase64(encryptedCwt, aesAlg);
+            VerifiedCwt validatedCwt =
+                CwtVerifier(borrow(aesAlg)).verifyBase64(encryptedCwt).value();
             
             // Verify payload integrity
-            CHECK(validatedCwt.payload.core.iss == originalToken.core.iss);
-            CHECK(validatedCwt.payload.core.aud == originalToken.core.aud);
-            CHECK(validatedCwt.payload.core.exp == originalToken.core.exp);
-            CHECK(validatedCwt.payload.core.nbf == originalToken.core.nbf);
-            CHECK(validatedCwt.payload.core.cti == originalToken.core.cti);
-            CHECK(validatedCwt.payload.cat.catv == originalToken.cat.catv);
-            CHECK(validatedCwt.payload.cat.catreplay == originalToken.cat.catreplay);
+            CHECK(validatedCwt.claims.core.iss == originalToken.core.iss);
+            CHECK(validatedCwt.claims.core.aud == originalToken.core.aud);
+            CHECK(validatedCwt.claims.core.exp == originalToken.core.exp);
+            CHECK(validatedCwt.claims.core.nbf == originalToken.core.nbf);
+            CHECK(validatedCwt.claims.core.cti == originalToken.core.cti);
+            CHECK(validatedCwt.claims.cat.catv == originalToken.cat.catv);
+            CHECK(validatedCwt.claims.cat.catreplay == originalToken.cat.catreplay);
 
             INFO("AES-GCM encrypted round trip validation successful");
         });
@@ -367,24 +364,24 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
     TEST_CASE("RFC 8392 Section 7 - Full Round Trip: Create and Validate Encrypted CWT (ChaCha20)") {
         auto originalToken = createTestToken();
-        Cwt originalCwt(ALG_ChaCha20_Poly1305, originalToken);
-        originalCwt.withKeyId("chacha-roundtrip-test");
         
         // Generate shared ChaCha20 key
         auto sharedKey = ChaCha20Poly1305Algorithm::generateSecureKey();
         ChaCha20Poly1305Algorithm chachaAlg(sharedKey);
         
         // Step 1: Create encrypted CWT
-        std::string encryptedCwt = originalCwt.createCwtBase64(CwtMode::Encrypted, chachaAlg);
+        std::string encryptedCwt =
+            issueCwtBase64(originalToken, chachaAlg, {.kid = "chacha-roundtrip-test"});
         
         // Step 2: Validate the CWT
         REQUIRE_NOTHROW({
-            Cwt validatedCwt = Cwt::validateCwtBase64(encryptedCwt, chachaAlg);
+            VerifiedCwt validatedCwt =
+                CwtVerifier(borrow(chachaAlg)).verifyBase64(encryptedCwt).value();
             
             // Verify payload integrity
-            CHECK(validatedCwt.payload.core.iss == originalToken.core.iss);
-            CHECK(validatedCwt.payload.core.aud == originalToken.core.aud);
-            CHECK(validatedCwt.payload.cat.catv == originalToken.cat.catv);
+            CHECK(validatedCwt.claims.core.iss == originalToken.core.iss);
+            CHECK(validatedCwt.claims.core.aud == originalToken.core.aud);
+            CHECK(validatedCwt.claims.cat.catv == originalToken.cat.catv);
             
             INFO("ChaCha20-Poly1305 encrypted round trip validation successful");
         });
@@ -392,7 +389,6 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
     TEST_CASE("RFC 8392 Section 7 - Validate Encrypted CWT with Wrong Key Should Fail") {
         auto token = createTestToken();
-        Cwt cwt(ALG_A128GCM, token);
         
         // Generate two different keys
         auto correctKey = AesGcmAlgorithm::generateSecureKey(crypto_constants::AES128_KEY_SIZE);
@@ -402,24 +398,25 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         AesGcmAlgorithm wrongAlg(wrongKey, ALG_A128GCM);
         
         // Create CWT with correct key
-        std::string encryptedCwt = cwt.createCwtBase64(CwtMode::Encrypted, correctAlg);
+        std::string encryptedCwt = issueCwtBase64(token, correctAlg);
         
         // Try to validate with wrong key - should fail
-        CHECK_THROWS_AS(Cwt::validateCwtBase64(encryptedCwt, wrongAlg), CryptoError);
+        CHECK(CwtVerifier(borrow(wrongAlg)).verifyBase64(encryptedCwt).error() ==
+              CwtRejection::BadSignature);
     }
 
     TEST_CASE("RFC 8392 Section 7 - Validate Tampered Encrypted CWT Should Fail") {
         auto token = createTestToken();
-        Cwt cwt(ALG_A256GCM, token);
         
         auto aesKey = AesGcmAlgorithm::generateSecureKey(crypto_constants::AES256_KEY_SIZE);
         AesGcmAlgorithm aesAlg(aesKey, ALG_A256GCM);
         
         // Create valid encrypted CWT
-        std::string encryptedCwt = cwt.createCwtBase64(CwtMode::Encrypted, aesAlg);
+        std::string encryptedCwt = issueCwtBase64(token, aesAlg);
         
         // First verify the original CWT validates correctly
-        REQUIRE_NOTHROW(Cwt::validateCwtBase64(encryptedCwt, aesAlg));
+        const CwtVerifier verifier(borrow(aesAlg));
+        REQUIRE(verifier.verifyBase64(encryptedCwt));
         
         // Decode the CWT to tamper with the actual encrypted data
         auto coseBytes = base64UrlDecode(encryptedCwt);
@@ -435,18 +432,8 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         std::string tamperedCwt = base64UrlEncode(coseBytes);
         
         // Validation should fail due to authentication tag mismatch
-        CHECK_THROWS_AS(Cwt::validateCwtBase64(tamperedCwt, aesAlg), CryptoError);
-    }
-
-    TEST_CASE("RFC 8392 Section 7 - Encryption with Non-Encryption Algorithm Should Fail") {
-        auto token = createTestToken();
-        Cwt cwt(ALG_ES256, token);
-        
-        auto keyPair = Es256Algorithm::generateSecureKeyPair();
-        Es256Algorithm es256Alg(keyPair.first, keyPair.second);
-        
-        // Encryption mode should throw for signature-only algorithms
-        CHECK_THROWS_AS(cwt.createCwtBase64(CwtMode::Encrypted, es256Alg), CryptoError);
+        CHECK(verifier.verifyBase64(tamperedCwt).error() ==
+              CwtRejection::BadSignature);
     }
 
     TEST_CASE("RFC 8392 Section 7 - AES-GCM Key Generation and Validation") {
@@ -536,14 +523,13 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
     TEST_CASE("PS256 - Create Signed CWT") {
         auto token = createTestToken();
-        Cwt cwt(ALG_PS256, token);
-        cwt.withKeyId("test-key-ps256");
 
         auto kp = Ps256Algorithm::generateSecureKeyPair();
         Ps256Algorithm ps256(kp.first, kp.second);
 
         REQUIRE_NOTHROW({
-            std::string signedCwt = cwt.createCwtBase64(CwtMode::Signed, ps256);
+            std::string signedCwt =
+                issueCwtBase64(token, ps256, {.kid = "test-key-ps256"});
             checkBase64UrlEncoding(signedCwt);
             auto decoded = base64UrlDecode(signedCwt);
             CHECK_FALSE(decoded.empty());
@@ -552,33 +538,31 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
 
     TEST_CASE("PS256 - Full Round Trip: Create and Validate Signed CWT") {
         auto originalToken = createTestToken();
-        Cwt originalCwt(ALG_PS256, originalToken);
-        originalCwt.withKeyId("ps256-roundtrip-key");
 
         auto kp = Ps256Algorithm::generateSecureKeyPair();
         Ps256Algorithm signingAlg(kp.first, kp.second);
         Ps256Algorithm verifyAlg(kp.second);  // verify-only
 
         std::string signedCwt =
-            originalCwt.createCwtBase64(CwtMode::Signed, signingAlg);
+            issueCwtBase64(originalToken, signingAlg, {.kid = "ps256-roundtrip-key"});
 
         REQUIRE_NOTHROW({
-            Cwt validatedCwt = Cwt::validateCwtBase64(signedCwt, verifyAlg);
-            CHECK(validatedCwt.payload.core.iss == originalToken.core.iss);
-            CHECK(validatedCwt.payload.core.aud == originalToken.core.aud);
-            CHECK(validatedCwt.payload.core.exp == originalToken.core.exp);
-            CHECK(validatedCwt.payload.core.cti == originalToken.core.cti);
-            CHECK(validatedCwt.payload.cat.catv == originalToken.cat.catv);
-            CHECK(validatedCwt.payload.cat.catreplay ==
+            VerifiedCwt validatedCwt =
+                CwtVerifier(borrow(verifyAlg)).verifyBase64(signedCwt).value();
+            CHECK(validatedCwt.claims.core.iss == originalToken.core.iss);
+            CHECK(validatedCwt.claims.core.aud == originalToken.core.aud);
+            CHECK(validatedCwt.claims.core.exp == originalToken.core.exp);
+            CHECK(validatedCwt.claims.core.cti == originalToken.core.cti);
+            CHECK(validatedCwt.claims.cat.catv == originalToken.cat.catv);
+            CHECK(validatedCwt.claims.cat.catreplay ==
                   originalToken.cat.catreplay);
             // The alg field on the decoded CWT must match what we signed with.
-            CHECK(validatedCwt.header.alg == ALG_PS256);
+            CHECK(validatedCwt.alg == ALG_PS256);
         });
     }
 
     TEST_CASE("PS256 - Wrong public key fails verification") {
         auto token = createTestToken();
-        Cwt cwt(ALG_PS256, token);
 
         auto correct = Ps256Algorithm::generateSecureKeyPair();
         auto wrong = Ps256Algorithm::generateSecureKeyPair();
@@ -586,17 +570,17 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         Ps256Algorithm correctAlg(correct.first, correct.second);
         Ps256Algorithm wrongAlg(wrong.second);
 
-        std::string signedCwt = cwt.createCwtBase64(CwtMode::Signed, correctAlg);
-        CHECK_THROWS_AS(Cwt::validateCwtBase64(signedCwt, wrongAlg), CryptoError);
+        std::string signedCwt = issueCwtBase64(token, correctAlg);
+        CHECK(CwtVerifier(borrow(wrongAlg)).verifyBase64(signedCwt).error() ==
+              CwtRejection::BadSignature);
     }
 
     TEST_CASE("PS256 - Tampered CWT fails verification") {
         auto token = createTestToken();
-        Cwt cwt(ALG_PS256, token);
 
         auto kp = Ps256Algorithm::generateSecureKeyPair();
         Ps256Algorithm ps256(kp.first, kp.second);
-        std::string signedCwt = cwt.createCwtBase64(CwtMode::Signed, ps256);
+        std::string signedCwt = issueCwtBase64(token, ps256);
 
         // Flip a byte in the base64url body — any single-byte change in the
         // encoded bytes maps to a different decoded structure (payload, sig,
@@ -607,9 +591,10 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         tampered[pos] = (tampered[pos] == 'A') ? 'B' : 'A';
 
         Ps256Algorithm verifyAlg(kp.second);
-        // Depending on which byte changed this is a signature failure or a
-        // structural one; either way the token is rejected.
-        CHECK_THROWS_AS(Cwt::validateCwtBase64(tampered, verifyAlg), CatError);
+        // Offset 10 falls in the protected header, which issueCwt writes
+        // the same way every time, so the token no longer parses as COSE.
+        CHECK(CwtVerifier(borrow(verifyAlg)).verifyBase64(tampered).error() ==
+              CwtRejection::BadStructure);
     }
 
     TEST_CASE("PS256 - Verifier algorithm mismatch is rejected") {
@@ -617,14 +602,14 @@ TEST_SUITE("RFC 8392 CWT Compliance Tests") {
         // header alg (-37) must not match the ES256 verifier (-7) and the
         // validator should refuse before reaching the crypto path.
         auto token = createTestToken();
-        Cwt cwt(ALG_PS256, token);
 
         auto psKp = Ps256Algorithm::generateSecureKeyPair();
         Ps256Algorithm signer(psKp.first, psKp.second);
-        std::string signedCwt = cwt.createCwtBase64(CwtMode::Signed, signer);
+        std::string signedCwt = issueCwtBase64(token, signer);
 
         auto esKp = Es256Algorithm::generateSecureKeyPair();
         Es256Algorithm wrongAlg(esKp.second);
-        CHECK_THROWS_AS(Cwt::validateCwtBase64(signedCwt, wrongAlg), CryptoError);
+        CHECK(CwtVerifier(borrow(wrongAlg)).verifyBase64(signedCwt).error() ==
+              CwtRejection::AlgorithmMismatch);
     }
 }

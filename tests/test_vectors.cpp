@@ -192,7 +192,7 @@ TEST_CASE("CBOR Decoding - Payload decoding from reference CBOR") {
     REQUIRE(v["id"] == "cbor_issuer_only");
     auto cborData = hexToBytes(v["payload_cbor_hex"].get<std::string>());
 
-    auto token = Cwt::decodePayload(cborData);
+    auto token = decodeClaims(cborData);
     CHECK(token.core.iss == "https://auth.example.com");
   }
 
@@ -201,7 +201,7 @@ TEST_CASE("CBOR Decoding - Payload decoding from reference CBOR") {
     REQUIRE(v["id"] == "cbor_core_claims");
     auto cborData = hexToBytes(v["payload_cbor_hex"].get<std::string>());
 
-    auto token = Cwt::decodePayload(cborData);
+    auto token = decodeClaims(cborData);
     CHECK(token.core.iss == "https://auth.example.com");
     REQUIRE(token.core.aud.has_value());
     CHECK(token.core.aud->size() == 1);
@@ -221,7 +221,7 @@ TEST_CASE("CBOR Decoding - Payload decoding from reference CBOR") {
     auto &v = cbor_vectors[2];
     REQUIRE(v["id"] == "cbor_cat_version_usage");
     auto cborData = hexToBytes(v["payload_cbor_hex"].get<std::string>());
-    CHECK_THROWS(Cwt::decodePayload(cborData));
+    CHECK_THROWS(decodeClaims(cborData));
   }
 
   SUBCASE("cbor_geographic_claims - legacy vector rejected") {
@@ -231,7 +231,7 @@ TEST_CASE("CBOR Decoding - Payload decoding from reference CBOR") {
     auto &v = cbor_vectors[4];
     REQUIRE(v["id"] == "cbor_geographic_claims");
     auto cborData = hexToBytes(v["payload_cbor_hex"].get<std::string>());
-    CHECK_THROWS(Cwt::decodePayload(cborData));
+    CHECK_THROWS(decodeClaims(cborData));
   }
 
   SUBCASE("cbor_alpn - legacy vector rejected") {
@@ -240,7 +240,7 @@ TEST_CASE("CBOR Decoding - Payload decoding from reference CBOR") {
     auto &v = cbor_vectors[6];
     REQUIRE(v["id"] == "cbor_alpn");
     auto cborData = hexToBytes(v["payload_cbor_hex"].get<std::string>());
-    CHECK_THROWS(Cwt::decodePayload(cborData));
+    CHECK_THROWS(decodeClaims(cborData));
   }
 }
 
@@ -287,7 +287,7 @@ TEST_CASE("Token Structure - HMAC-SHA256 signature verification") {
     // The legacy vector encodes catv/catu with pre-CTA-5007-B types; the
     // strict decoder now rejects it. Signature verification remains valid.
     // TODO(phase-2): regenerate this vector with the typed schema.
-    CHECK_THROWS(Cwt::decodePayload(payloadBytes));
+    CHECK_THROWS(decodeClaims(payloadBytes));
   }
 
 }
@@ -315,7 +315,7 @@ TEST_CASE("Token Structure - ES256 signature verification") {
   auto signingInput = createJwtSigningInput(headerBytes, payloadBytes);
   CHECK(es256.verify(signingInput, expectedSig));
 
-  auto token = Cwt::decodePayload(payloadBytes);
+  auto token = decodeClaims(payloadBytes);
   CHECK(token.core.iss == "https://auth.example.com");
   REQUIRE(token.core.aud.has_value());
   CHECK((*token.core.aud)[0] == "https://moq-relay.example.com");
@@ -368,9 +368,9 @@ TEST_CASE("MOQT Scopes - CBOR payload decoding") {
 
   for (auto &v : moqt_vectors) {
     auto cborData = hexToBytes(v["payload_cbor_hex"].get<std::string>());
-    REQUIRE_NOTHROW(Cwt::decodePayload(cborData));
+    REQUIRE_NOTHROW(decodeClaims(cborData));
 
-    auto token = Cwt::decodePayload(cborData);
+    auto token = decodeClaims(cborData);
     CHECK(token.core.iss == "https://auth.example.com");
     CHECK(token.core.exp == 1700086400);
   }
@@ -385,7 +385,7 @@ TEST_CASE("DPoP Binding - Payload decoding from test vectors") {
     REQUIRE(v["id"] == "dpop_jwk_binding");
 
     auto cborData = hexToBytes(v["payload_cbor_hex"].get<std::string>());
-    auto token = Cwt::decodePayload(cborData);
+    auto token = decodeClaims(cborData);
 
     CHECK(token.core.iss == "https://auth.example.com");
     CHECK(token.core.exp == 1700086400);
@@ -396,7 +396,7 @@ TEST_CASE("DPoP Binding - Payload decoding from test vectors") {
     REQUIRE(v["id"] == "dpop_es256_real_binding");
 
     auto cborData = hexToBytes(v["payload_cbor_hex"].get<std::string>());
-    auto token = Cwt::decodePayload(cborData);
+    auto token = decodeClaims(cborData);
 
     CHECK(token.core.iss == "https://auth.example.com");
     REQUIRE(token.core.aud.has_value());

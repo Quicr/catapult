@@ -1,4 +1,5 @@
 #include <doctest/doctest.h>
+#include <memory>
 #include "catapult/cwt.hpp"
 #include "catapult/crypto.hpp"
 
@@ -37,9 +38,7 @@ TEST_SUITE("CWT Encode/Decode Tests") {
 
     TEST_CASE("Encode payload with full token") {
         auto token = createFullTestToken();
-        Cwt cwt(ALG_ES256, token);
-
-        auto encoded = cwt.encodePayload();
+        auto encoded = encodeClaims(token);
 
         CHECK_FALSE(encoded.empty());
         CHECK(encoded.size() > 10);
@@ -47,21 +46,17 @@ TEST_SUITE("CWT Encode/Decode Tests") {
 
     TEST_CASE("Encode payload with minimal token") {
         auto token = createMinimalTestToken();
-        Cwt cwt(ALG_HMAC256_256, token);
-
-        auto encoded = cwt.encodePayload();
+        auto encoded = encodeClaims(token);
 
         CHECK_FALSE(encoded.empty());
     }
 
     TEST_CASE("Encode then decode round trip - full token") {
         auto originalToken = createFullTestToken();
-        Cwt cwt(ALG_ES256, originalToken);
-
-        auto encoded = cwt.encodePayload();
+        auto encoded = encodeClaims(originalToken);
         CHECK_FALSE(encoded.empty());
 
-        auto decodedToken = Cwt::decodePayload(encoded);
+        auto decodedToken = decodeClaims(encoded);
 
         // Verify core claims
         CHECK(decodedToken.core.iss == originalToken.core.iss);
@@ -81,12 +76,10 @@ TEST_SUITE("CWT Encode/Decode Tests") {
 
     TEST_CASE("Encode then decode round trip - minimal token") {
         auto originalToken = createMinimalTestToken();
-        Cwt cwt(ALG_ES256, originalToken);
-
-        auto encoded = cwt.encodePayload();
+        auto encoded = encodeClaims(originalToken);
         CHECK_FALSE(encoded.empty());
 
-        auto decodedToken = Cwt::decodePayload(encoded);
+        auto decodedToken = decodeClaims(encoded);
 
         CHECK(decodedToken.core.iss == originalToken.core.iss);
         CHECK(decodedToken.core.aud == originalToken.core.aud);
@@ -95,19 +88,19 @@ TEST_SUITE("CWT Encode/Decode Tests") {
     TEST_CASE("Decode empty payload throws error") {
         std::vector<uint8_t> emptyPayload;
 
-        CHECK_THROWS_AS(Cwt::decodePayload(emptyPayload), InvalidCborError);
+        CHECK_THROWS_AS(decodeClaims(emptyPayload), InvalidCborError);
     }
 
     TEST_CASE("Decode invalid CBOR data throws error") {
         std::vector<uint8_t> invalidCbor = {0xFF, 0xFE, 0xFD, 0xFC};
 
-        CHECK_THROWS_AS(Cwt::decodePayload(invalidCbor), InvalidCborError);
+        CHECK_THROWS_AS(decodeClaims(invalidCbor), InvalidCborError);
     }
 
     TEST_CASE("Decode non-map CBOR throws error") {
         std::vector<uint8_t> cborArray = {0x80};
 
-        CHECK_THROWS_AS(Cwt::decodePayload(cborArray), InvalidTokenFormatError);
+        CHECK_THROWS_AS(decodeClaims(cborArray), InvalidTokenFormatError);
     }
 
     TEST_CASE("Encode token with optional claims") {
@@ -118,9 +111,8 @@ TEST_SUITE("CWT Encode/Decode Tests") {
             .withVersion(1)
             .withReplayProtection(CatReplayMode::RevokeOnReplay);
 
-        Cwt cwt(ALG_HMAC256_256, token);
-        auto encoded = cwt.encodePayload();
-        auto decoded = Cwt::decodePayload(encoded);
+        auto encoded = encodeClaims(token);
+        auto decoded = decodeClaims(encoded);
 
         CHECK(decoded.core.iss.value() == "test-issuer");
         CHECK(decoded.core.aud.value().size() == 1);
@@ -137,9 +129,8 @@ TEST_SUITE("CWT Encode/Decode Tests") {
             .withGeoCoordinate(40.7128, -74.0060, 50.0)
             .withGeohash(GeohashClaimValue{std::string{"dr5reg"}});
 
-        Cwt cwt(ALG_ES256, token);
-        auto encoded = cwt.encodePayload();
-        auto decoded = Cwt::decodePayload(encoded);
+        auto encoded = encodeClaims(token);
+        auto decoded = decodeClaims(encoded);
 
         CHECK(decoded.core.iss.value() == "geo-issuer");
         REQUIRE(decoded.cat.geohash.has_value());
@@ -164,11 +155,8 @@ TEST_SUITE("CWT Encode/Decode Tests") {
             .withAudience({"bool-service"})
             .withProofOfPossession(porB);
 
-        Cwt cwtA(ALG_HMAC256_256, tokenA);
-        Cwt cwtB(ALG_HMAC256_256, tokenB);
-
-        auto decodedA = Cwt::decodePayload(cwtA.encodePayload());
-        auto decodedB = Cwt::decodePayload(cwtB.encodePayload());
+        auto decodedA = decodeClaims(encodeClaims(tokenA));
+        auto decodedB = decodeClaims(encodeClaims(tokenB));
 
         REQUIRE(decodedA.cat.catpor.has_value());
         REQUIRE(decodedB.cat.catpor.has_value());
@@ -188,9 +176,8 @@ TEST_SUITE("CWT Encode/Decode Tests") {
             .withExpiration(std::chrono::system_clock::from_time_t(1700000000))
             .withNotBefore(std::chrono::system_clock::from_time_t(1600000000));
 
-        Cwt cwt(ALG_ES256, token);
-        auto encoded = cwt.encodePayload();
-        auto decoded = Cwt::decodePayload(encoded);
+        auto encoded = encodeClaims(token);
+        auto decoded = decodeClaims(encoded);
 
         REQUIRE(decoded.cat.catu.has_value());
         CHECK(decoded.cat.catu->components.size() == 1);
@@ -200,15 +187,15 @@ TEST_SUITE("CWT Encode/Decode Tests") {
 
     TEST_CASE("Oversized encoded CWT is rejected before crypto/CBOR work") {
         std::vector<uint8_t> keyBytes(32, 0x11);
-        HmacSha256Algorithm hmac(keyBytes);
+        CwtVerifier verifier(std::make_shared<HmacSha256Algorithm>(keyBytes));
         std::string oversize(8192, 'A');
-        CHECK_THROWS_AS(Cwt::validateCwtBase64(oversize, hmac),
-                        InvalidTokenFormatError);
+        CHECK(verifier.verifyBase64(oversize).error() ==
+              CwtRejection::TooLarge);
     }
 
     TEST_CASE("Decoder rejects malformed 'iss' (int instead of string)") {
         std::vector<uint8_t> cbor = {0xa1, 0x01, 0x18, 0x2a};
-        CHECK_THROWS_AS(Cwt::decodePayload(cbor), InvalidClaimValueError);
+        CHECK_THROWS_AS(decodeClaims(cbor), InvalidClaimValueError);
     }
 
     TEST_CASE("Decoder accepts negative 'exp' NumericDate (pre-1970)") {
@@ -220,7 +207,7 @@ TEST_SUITE("CWT Encode/Decode Tests") {
         // must round-trip successfully.
         // Map(1) { exp: -1 }
         std::vector<uint8_t> cbor = {0xa1, 0x04, 0x20};
-        auto tok = Cwt::decodePayload(cbor);
+        auto tok = decodeClaims(cbor);
         REQUIRE(tok.core.exp.has_value());
         CHECK(*tok.core.exp == -1);
     }
@@ -230,7 +217,7 @@ TEST_SUITE("CWT Encode/Decode Tests") {
         // 0xfb = double-precision float major type.
         std::vector<uint8_t> cbor = {0xa1, 0x04, 0xfb, 0x40, 0x59, 0x39,
                                      0x99, 0x99, 0x99, 0x99, 0x9a};
-        auto tok = Cwt::decodePayload(cbor);
+        auto tok = decodeClaims(cbor);
         REQUIRE(tok.core.exp.has_value());
         // Floor: 100.9 → 100. Fail-closed direction for expiry.
         CHECK(*tok.core.exp == 100);
@@ -240,7 +227,7 @@ TEST_SUITE("CWT Encode/Decode Tests") {
         // Map(1) { nbf: 100.1 } as a CBOR double float.
         std::vector<uint8_t> cbor = {0xa1, 0x05, 0xfb, 0x40, 0x59, 0x06,
                                      0x66, 0x66, 0x66, 0x66, 0x66};
-        auto tok = Cwt::decodePayload(cbor);
+        auto tok = decodeClaims(cbor);
         REQUIRE(tok.core.nbf.has_value());
         // Ceil: 100.1 → 101. Fail-closed direction for not-before.
         CHECK(*tok.core.nbf == 101);
@@ -256,17 +243,17 @@ TEST_SUITE("CWT Encode/Decode Tests") {
         // shapes.
         // Map(1) { exp: NaN } as a CBOR half-precision float 0x7e00.
         std::vector<uint8_t> nan_cbor = {0xa1, 0x04, 0xf9, 0x7e, 0x00};
-        CHECK_THROWS(Cwt::decodePayload(nan_cbor));
+        CHECK_THROWS(decodeClaims(nan_cbor));
 
         // Map(1) { exp: +Infinity } as a CBOR half-precision float 0x7c00.
         std::vector<uint8_t> inf_cbor = {0xa1, 0x04, 0xf9, 0x7c, 0x00};
-        CHECK_THROWS(Cwt::decodePayload(inf_cbor));
+        CHECK_THROWS(decodeClaims(inf_cbor));
     }
 
     TEST_CASE("Decoder accepts 'iat' negint NumericDate") {
         // Map(1) { iat: -100 } (encoded as 0x38 0x63 → negint 0x63 = 99 → -100)
         std::vector<uint8_t> cbor = {0xa1, 0x06, 0x38, 0x63};
-        auto tok = Cwt::decodePayload(cbor);
+        auto tok = decodeClaims(cbor);
         REQUIRE(tok.informational.iat.has_value());
         CHECK(*tok.informational.iat == -100);
     }
@@ -284,9 +271,8 @@ TEST_SUITE("CWT Encode/Decode Tests") {
         token.core.nbf = -1500;
         token.informational.iat = -2000;
 
-        Cwt cwt(ALG_ES256, token);
-        auto encoded = cwt.encodePayload();
-        auto decoded = Cwt::decodePayload(encoded);
+        auto encoded = encodeClaims(token);
+        auto decoded = decodeClaims(encoded);
 
         REQUIRE(decoded.core.exp.has_value());
         REQUIRE(decoded.core.nbf.has_value());
@@ -298,7 +284,7 @@ TEST_SUITE("CWT Encode/Decode Tests") {
 
     TEST_CASE("Decoder rejects non-uint claim key") {
         std::vector<uint8_t> cbor = {0xa1, 0x63, 0x69, 0x73, 0x73, 0x61, 0x78};
-        CHECK_THROWS_AS(Cwt::decodePayload(cbor), InvalidTokenFormatError);
+        CHECK_THROWS_AS(decodeClaims(cbor), InvalidTokenFormatError);
     }
 
     TEST_CASE("Encode large payload") {
@@ -312,9 +298,8 @@ TEST_SUITE("CWT Encode/Decode Tests") {
             .withIssuer("large-payload-issuer")
             .withAudience(largeAudience);
 
-        Cwt cwt(ALG_ES256, token);
-        auto encoded = cwt.encodePayload();
-        auto decoded = Cwt::decodePayload(encoded);
+        auto encoded = encodeClaims(token);
+        auto decoded = decodeClaims(encoded);
 
         CHECK(decoded.core.iss.value() == "large-payload-issuer");
         CHECK(decoded.core.aud.value().size() == 100);

@@ -93,6 +93,12 @@ std::vector<uint8_t> mac0Payload(const std::function<void(CborWriter&)>& prot,
   return out.take();
 }
 
+const CwtVerifier& macVerifier() {
+  static const CwtVerifier verifier(
+      std::make_shared<HmacSha256Algorithm>(kMacKey));
+  return verifier;
+}
+
 void algHeader(CborWriter& w, int extra = 0) {
   w.map(1 + extra);
   w.integer(1);
@@ -102,12 +108,10 @@ void algHeader(CborWriter& w, int extra = 0) {
 }  // namespace
 
 TEST_SUITE("COSE header rules (RFC 9052 §3)") {
-  HmacSha256Algorithm hmac(kMacKey);
-
   TEST_CASE("Well-formed headers verify") {
     auto t = mac0([](CborWriter& w) { algHeader(w); },
                   [](CborWriter& w) { w.map(0); });
-    CHECK_NOTHROW(Cwt::validateCwt(t, hmac));
+    CHECK(macVerifier().verify(t));
   }
 
   TEST_CASE("crit names an extension we do not implement: rejected") {
@@ -121,7 +125,7 @@ TEST_SUITE("COSE header rules (RFC 9052 §3)") {
           w.integer(1);
         },
         [](CborWriter& w) { w.map(0); });
-    CHECK_THROWS(Cwt::validateCwt(t, hmac));
+    CHECK(macVerifier().verify(t).error() == CwtRejection::BadHeader);
   }
 
   TEST_CASE("alg or crit in the unprotected bucket: rejected") {
@@ -131,7 +135,7 @@ TEST_SUITE("COSE header rules (RFC 9052 §3)") {
                              w.integer(1);
                              w.integer(ALG_HMAC256_256);
                            });
-    CHECK_THROWS(Cwt::validateCwt(alg_unprot, hmac));
+    CHECK(macVerifier().verify(alg_unprot).error() == CwtRejection::BadHeader);
     auto crit_unprot = mac0([](CborWriter& w) { algHeader(w); },
                             [](CborWriter& w) {
                               w.map(1);
@@ -139,7 +143,7 @@ TEST_SUITE("COSE header rules (RFC 9052 §3)") {
                               w.array(1);
                               w.integer(4);
                             });
-    CHECK_THROWS(Cwt::validateCwt(crit_unprot, hmac));
+    CHECK(macVerifier().verify(crit_unprot).error() == CwtRejection::BadHeader);
   }
 
   TEST_CASE("A label in both buckets: rejected") {
@@ -154,7 +158,7 @@ TEST_SUITE("COSE header rules (RFC 9052 §3)") {
           w.integer(4);
           w.bytes(moqtBytes("k2"));
         });
-    CHECK_THROWS(Cwt::validateCwt(t, hmac));
+    CHECK(macVerifier().verify(t).error() == CwtRejection::BadHeader);
   }
 
   TEST_CASE("A byte-string kid routes through the resolver") {
@@ -165,11 +169,13 @@ TEST_SUITE("COSE header rules (RFC 9052 §3)") {
           w.bytes(moqtBytes("key-1"));
         },
         [](CborWriter& w) { w.map(0); });
-    CHECK(Cwt::decodeHeader(t).kid == "key-1");
-    StaticKeyResolver r;
-    r.add("key-1", ALG_HMAC256_256,
-          std::make_shared<HmacSha256Algorithm>(kMacKey));
-    CHECK_NOTHROW(Cwt::validateCwt(t, r));
+    CHECK(peekCwtHeader(t)->kid == "key-1");
+    auto r = std::make_shared<StaticKeyResolver>();
+    r->add("key-1", ALG_HMAC256_256,
+           std::make_shared<HmacSha256Algorithm>(kMacKey));
+    const auto cwt = CwtVerifier(r).verify(t);
+    REQUIRE(cwt);
+    CHECK(cwt->kid == "key-1");
   }
 }
 
@@ -217,8 +223,8 @@ TEST_SUITE("Deterministic CBOR (RFC 8949 §4.2)") {
     CatToken t;
     t.withGeoCoordinate(1.5, -0.25, 100.0);
     t.cat.catpor = CatProofOfPossession{0.5, {1}, std::nullopt};
-    auto bytes = Cwt(ALG_HMAC256_256, t).encodePayload();
-    auto back = Cwt::decodePayload(bytes);
+    auto bytes = encodeClaims(t);
+    auto back = decodeClaims(bytes);
     CHECK(back.cat.catgeocoord->front().lat == 1.5);
     CHECK(back.cat.catgeocoord->front().lon == -0.25);
     CHECK(back.cat.catpor->probability == 0.5);
@@ -259,17 +265,18 @@ TEST_SUITE("Tokens from other issuers") {
           w.array(1);
           w.bytes(std::vector<uint8_t>{'l', 'i', 'v', 'e'});
         });
-    HmacSha256Algorithm hmac(kMacKey);
-    Cwt cwt = Cwt::validateCwt(token, hmac);
-    CHECK(cwt.payload.core.iss == "auth.example");
-    CHECK(cwt.payload.core.exp == exp);
-    CHECK(cwt.payload.core.cti == std::vector<uint8_t>{'i', 'd'});
-    const auto* moqt = cwt.payload.extended.getMoqtClaimsReadOnly();
+    const auto cwt = macVerifier().verify(token);
+    REQUIRE(cwt);
+    CHECK(cwt->claims.core.iss == "auth.example");
+    CHECK(cwt->claims.core.exp == exp);
+    CHECK(cwt->claims.core.cti == std::vector<uint8_t>{'i', 'd'});
+    CHECK(cwt->alg == ALG_HMAC256_256);
+    const auto* moqt = cwt->claims.extended.getMoqtClaimsReadOnly();
     REQUIRE(moqt != nullptr);
     const MoqtTrackNamespace live{"live"};
     CHECK(
         moqt->isAuthorized(moqt_actions::PUBLISH, live.view(), moqtBytes("x")));
-    CHECK(cwt.payload.extended.revalidationInterval() ==
+    CHECK(cwt->claims.extended.revalidationInterval() ==
           std::chrono::milliseconds(300000));
   }
 
@@ -293,8 +300,7 @@ TEST_SUITE("Tokens from other issuers") {
           // 300.0 as float64
           w.raw(std::vector<uint8_t>{0xfb, 0x40, 0x72, 0xc0, 0, 0, 0, 0, 0});
         });
-    HmacSha256Algorithm hmac(kMacKey);
-    const auto t = Cwt::validateCwt(token, hmac).payload;
+    const auto t = macVerifier().verify(token).value().claims;
     CHECK(t.core.iss == "a");
     CHECK(t.core.exp == exp);
     CHECK(t.extended.revalidationInterval() ==
@@ -304,9 +310,9 @@ TEST_SUITE("Tokens from other issuers") {
   TEST_CASE("Signed input is right at every length boundary") {
     // The ToBeSigned / ToBeMaced heads change width at 24, 256 and 65536
     // bytes. An unregistered claim (ignored) pads the payload across them.
-    HmacSha256Algorithm hmac(kMacKey);
     auto [priv, pub] = Es256Algorithm::generateSecureKeyPair();
-    Es256Algorithm es256(priv, pub);
+    auto es256 = std::make_shared<Es256Algorithm>(priv, pub);
+    const CwtVerifier es256Verifier(es256);
     for (size_t pad :
          {0, 1, 5, 6, 7, 8, 200, 230, 231, 232, 233, 234, 240, 1000, 3000}) {
       CAPTURE(pad);
@@ -319,18 +325,18 @@ TEST_SUITE("Tokens from other issuers") {
                                w.integer(499);
                                w.bytes(filler);
                              });
-      CHECK_NOTHROW(Cwt::validateCwt(mac, hmac));
+      CHECK(macVerifier().verify(mac));
       CatToken t;
       t.core.iss = "a";
       t.custom[499] = std::string(pad, 'x');
-      const auto signed_token =
-          Cwt(ALG_ES256, t).createCwt(CwtMode::Signed, es256);
-      CHECK(Cwt::validateCwt(signed_token, es256).payload.core.iss == "a");
+      const auto signed_token = issueCwt(t, *es256);
+      const auto cwt = es256Verifier.verify(signed_token);
+      REQUIRE(cwt);
+      CHECK(cwt->claims.core.iss == "a");
     }
   }
 
   TEST_CASE("Duplicate keys and undefined are still rejected") {
-    HmacSha256Algorithm hmac(kMacKey);
     auto dup = mac0Payload([](CborWriter& w) { algHeader(w); },
                            [](CborWriter& w) {
                              w.map(2);
@@ -339,7 +345,7 @@ TEST_SUITE("Tokens from other issuers") {
                              w.integer(CLAIM_ISS);
                              w.text("b");
                            });
-    CHECK_THROWS(Cwt::validateCwt(dup, hmac));
+    CHECK(macVerifier().verify(dup).error() == CwtRejection::BadClaims);
     // The same key 1 twice, once in one byte and once in two (0x18 0x01).
     auto wide_dup = mac0Payload([](CborWriter& w) { algHeader(w); },
                                 [](CborWriter& w) {
@@ -349,7 +355,7 @@ TEST_SUITE("Tokens from other issuers") {
                                   w.raw(std::vector<uint8_t>{0x18, 0x01});
                                   w.text("b");
                                 });
-    CHECK_THROWS(Cwt::validateCwt(wide_dup, hmac));
+    CHECK(macVerifier().verify(wide_dup).error() == CwtRejection::BadClaims);
     // {1: undefined}
     auto undef = mac0Payload([](CborWriter& w) { algHeader(w); },
                              [](CborWriter& w) {
@@ -357,7 +363,7 @@ TEST_SUITE("Tokens from other issuers") {
                                w.integer(CLAIM_ISS);
                                w.raw(std::vector<uint8_t>{0xf7});
                              });
-    CHECK_THROWS(Cwt::validateCwt(undef, hmac));
+    CHECK(macVerifier().verify(undef).error() == CwtRejection::BadClaims);
   }
 }
 
@@ -381,9 +387,10 @@ TEST_SUITE("Relying-party claim policy") {
   }
 
   TEST_CASE("Decoding records every top-level claim key in wire order") {
-    HmacSha256Algorithm hmac(kMacKey);
-    const auto t =
-        Cwt::validateCwt(tokenWithUnknownClaim(nowS() + 600), hmac).payload;
+    const auto t = macVerifier()
+                       .verify(tokenWithUnknownClaim(nowS() + 600))
+                       .value()
+                       .claims;
     CHECK(t.presentClaimKeys() ==
           std::vector<int64_t>{CLAIM_ISS, CLAIM_EXP, CLAIM_AUD, 499});
     CHECK(t.unrecognizedClaimKeys() == std::vector<int64_t>{499});
@@ -391,9 +398,10 @@ TEST_SUITE("Relying-party claim policy") {
   }
 
   TEST_CASE("withAllowedClaims refuses a claim outside the list") {
-    HmacSha256Algorithm hmac(kMacKey);
-    const auto t =
-        Cwt::validateCwt(tokenWithUnknownClaim(nowS() + 600), hmac).payload;
+    const auto t = macVerifier()
+                       .verify(tokenWithUnknownClaim(nowS() + 600))
+                       .value()
+                       .claims;
     CatTokenValidator lax;
     CHECK_NOTHROW(lax.validate(t));  // default: unknown claims are ignored
     CatTokenValidator allow_all;
@@ -405,9 +413,10 @@ TEST_SUITE("Relying-party claim policy") {
   }
 
   TEST_CASE("withRejectUnrecognizedClaims refuses unknown claims") {
-    HmacSha256Algorithm hmac(kMacKey);
-    const auto t =
-        Cwt::validateCwt(tokenWithUnknownClaim(nowS() + 600), hmac).payload;
+    const auto t = macVerifier()
+                       .verify(tokenWithUnknownClaim(nowS() + 600))
+                       .value()
+                       .claims;
     CatTokenValidator v;
     v.withRejectUnrecognizedClaims();
     CHECK_THROWS_AS(v.validate(t), InvalidClaimValueError);
@@ -449,10 +458,10 @@ TEST_SUITE("Request restriction claims") {
         0xa1, 0x19, 0x01, 0x37, 0x84, 0xd8, 0x34, 0x44, 0xc0, 0xa8,
         0x01, 0x64, 0xd8, 0x34, 0x82, 0x08, 0x41, 0x0a, 0x19, 0xfc,
         0x00, 0x82, 0x19, 0xfc, 0x00, 0x19, 0xfd, 0x00};
-    auto t = Cwt::decodePayload(payload);
+    auto t = decodeClaims(payload);
     REQUIRE(t.cat.catnip.has_value());
     REQUIRE(t.cat.catnip->size() == 4);
-    CHECK(Cwt(ALG_HMAC256_256, t).encodePayload() == payload);
+    CHECK(encodeClaims(t) == payload);
 
     CatTokenValidator v;
     auto ip = [&](const char* addr) {
@@ -478,11 +487,11 @@ TEST_SUITE("Request restriction claims") {
     // 52([8, h'0a00']) has a trailing zero byte.
     const std::vector<uint8_t> trailing = {0xa1, 0x19, 0x01, 0x37, 0x81, 0xd8,
                                            0x34, 0x82, 0x08, 0x42, 0x0a, 0x00};
-    CHECK_THROWS(Cwt::decodePayload(trailing));
+    CHECK_THROWS(decodeClaims(trailing));
     // 52([4, h'0f']) sets bits past the prefix.
     const std::vector<uint8_t> bits = {0xa1, 0x19, 0x01, 0x37, 0x81, 0xd8,
                                        0x34, 0x82, 0x04, 0x41, 0x0f};
-    CHECK_THROWS(Cwt::decodePayload(bits));
+    CHECK_THROWS(decodeClaims(bits));
   }
 
   TEST_CASE("catnip: the encoder and builder refuse what the decoder would") {
@@ -501,8 +510,7 @@ TEST_SUITE("Request restriction claims") {
                       InvalidClaimValueError);
       CatToken t;
       t.cat.catnip = std::vector<CatNipEntry>{e};  // bypasses the builder
-      CHECK_THROWS_AS(Cwt(ALG_HMAC256_256, t).encodePayload(),
-                      InvalidClaimValueError);
+      CHECK_THROWS_AS(encodeClaims(t), InvalidClaimValueError);
     }
   }
 
@@ -526,8 +534,7 @@ TEST_SUITE("Request restriction claims") {
     };
     auto t = base();
     t.withNetworkInterfaces(good);
-    const auto back =
-        Cwt::decodePayload(Cwt(ALG_HMAC256_256, t).encodePayload());
+    const auto back = decodeClaims(encodeClaims(t));
     REQUIRE(back.cat.catnip.has_value());
     REQUIRE(back.cat.catnip->size() == good.size());
     for (size_t i = 0; i < good.size(); ++i) {
@@ -632,17 +639,17 @@ TEST_SUITE("Request restriction claims") {
     auto payload = [](uint8_t label_lo, uint8_t empty) {
       return std::vector<uint8_t>{0xa1, 0x19, 0x01, label_lo, empty};
     };
-    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x37, 0x80)),
+    CHECK_THROWS_AS(decodeClaims(payload(0x37, 0x80)),
                     InvalidClaimValueError);  // catnip
-    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x38, 0xa0)),
+    CHECK_THROWS_AS(decodeClaims(payload(0x38, 0xa0)),
                     InvalidClaimValueError);  // catu
-    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x39, 0x80)),
+    CHECK_THROWS_AS(decodeClaims(payload(0x39, 0x80)),
                     InvalidClaimValueError);  // catm
-    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x3a, 0x80)),
+    CHECK_THROWS_AS(decodeClaims(payload(0x3a, 0x80)),
                     InvalidClaimValueError);  // catalpn
-    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x3b, 0x80)),
+    CHECK_THROWS_AS(decodeClaims(payload(0x3b, 0x80)),
                     InvalidClaimValueError);  // cath
-    CHECK_THROWS_AS(Cwt::decodePayload(payload(0x3c, 0x80)),
+    CHECK_THROWS_AS(decodeClaims(payload(0x3c, 0x80)),
                     InvalidClaimValueError);  // catgeoiso3166
   }
 
@@ -779,19 +786,19 @@ TEST_SUITE("CTA-5007-B catdpop and catgeocoord") {
 
   TEST_CASE("catdpop: window optional, unknown keys ignored unless critical") {
     // {1: 1}: no window, the relay default applies.
-    auto t = Cwt::decodePayload(dpopToken({0xa1, 0x01, 0x01}));
+    auto t = decodeClaims(dpopToken({0xa1, 0x01, 0x01}));
     CHECK_FALSE(t.dpop.catdpop->window_seconds.has_value());
     // {0: 60, 7: 1}: an unknown, non-critical key is ignored.
     CHECK_NOTHROW(
-        Cwt::decodePayload(dpopToken({0xa2, 0x00, 0x18, 0x3c, 0x07, 0x01})));
+        decodeClaims(dpopToken({0xa2, 0x00, 0x18, 0x3c, 0x07, 0x01})));
     // {-1: [7], 7: 1}: the unknown key is critical, so the token is rejected.
     CHECK_THROWS_AS(
-        Cwt::decodePayload(dpopToken({0xa2, 0x07, 0x01, 0x20, 0x81, 0x07})),
+        decodeClaims(dpopToken({0xa2, 0x07, 0x01, 0x20, 0x81, 0x07})),
         InvalidClaimValueError);
     // crit may not list the keys every recipient already understands.
-    CHECK_THROWS(Cwt::decodePayload(dpopToken({0xa1, 0x20, 0x81, 0x00})));
+    CHECK_THROWS(decodeClaims(dpopToken({0xa1, 0x20, 0x81, 0x00})));
     // window 0 is meaningless.
-    CHECK_THROWS(Cwt::decodePayload(dpopToken({0xa1, 0x00, 0x00})));
+    CHECK_THROWS(decodeClaims(dpopToken({0xa1, 0x00, 0x00})));
   }
 
   TEST_CASE("catgeocoord: the draft's zone-list vector") {
@@ -800,11 +807,11 @@ TEST_SUITE("CTA-5007-B catdpop and catgeocoord") {
         0xa1, 0x19, 0x01, 0x3d, 0x81, 0x83, 0xfb, 0x40, 0x42,
         0xe3, 0x2f, 0xec, 0x56, 0xd5, 0xd0, 0xfb, 0xc0, 0x5e,
         0x9a, 0xd7, 0x73, 0x18, 0xfc, 0x50, 0x18, 0x64};
-    auto t = Cwt::decodePayload(payload);
+    auto t = decodeClaims(payload);
     REQUIRE(t.cat.catgeocoord.has_value());
     REQUIRE(t.cat.catgeocoord->size() == 1);
     CHECK(t.cat.catgeocoord->front().radius == 100.0);
-    CHECK(Cwt(ALG_HMAC256_256, t).encodePayload() == payload);
+    CHECK(encodeClaims(t) == payload);
   }
 
   TEST_CASE("catgeocoord: a request inside any zone is accepted") {
@@ -831,35 +838,28 @@ TEST_SUITE("Multi-signature policy") {
   TEST_CASE("Every configured signer must have signed by default") {
     CatToken t;
     t.core.iss = "multi";
-    Es256Algorithm es;
+    auto es = std::make_shared<Es256Algorithm>();
     auto ps_keys = Ps256Algorithm::generateSecureKeyPair();
-    Ps256Algorithm ps(ps_keys.first, ps_keys.second);
+    auto ps = std::make_shared<Ps256Algorithm>(ps_keys.first, ps_keys.second);
 
-    Cwt only_es(ALG_ES256, t);
-    only_es.addSignature(es);
-    const auto wire = only_es.createCwtBase64(CwtMode::MultiSigned, es);
+    const auto wire = base64UrlEncode(issueMultiSignedCwt(t, {*es}));
 
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        both;
-    both.emplace(ALG_ES256, std::cref(es));
-    both.emplace(ALG_PS256, std::cref(ps));
-    CHECK_THROWS_AS(Cwt::validateMultiSignedCwtBase64(wire, both), CryptoError);
-    CHECK_NOTHROW(Cwt::validateMultiSignedCwtBase64(
-        wire, both, Cwt::MultiSignaturePolicy::RequireAny));
+    CHECK(MultiSignedCwtVerifier({es, ps}).verifyBase64(wire).error() ==
+          CwtRejection::BadSignature);
+    CHECK(MultiSignedCwtVerifier({es, ps}, MultiSignaturePolicy::RequireAny)
+              .verifyBase64(wire));
   }
 
-  TEST_CASE("A verifier registered under the wrong algorithm is refused") {
+  TEST_CASE("A signature with no key of its algorithm is refused") {
     CatToken t;
     Es256Algorithm es;
-    Cwt cwt(ALG_ES256, t);
-    cwt.addSignature(es);
-    const auto wire = cwt.createCwtBase64(CwtMode::MultiSigned, es);
-    HmacSha256Algorithm hmac(kMacKey);
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        wrong;
-    wrong.emplace(ALG_ES256, std::cref(hmac));
-    CHECK_THROWS_AS(Cwt::validateMultiSignedCwtBase64(wire, wrong),
-                    CryptoError);
+    const auto wire = base64UrlEncode(issueMultiSignedCwt(t, {es}));
+    auto hmac = std::make_shared<HmacSha256Algorithm>(kMacKey);
+    for (auto policy :
+         {MultiSignaturePolicy::RequireAll, MultiSignaturePolicy::RequireAny}) {
+      CHECK(MultiSignedCwtVerifier({hmac}, policy).verifyBase64(wire).error() ==
+            CwtRejection::BadSignature);
+    }
   }
 }
 
@@ -978,8 +978,8 @@ TEST_SUITE("revalidate()") {
     t.withMoqtRevalidationInterval(60s);
 
     HmacSha256Algorithm key(kMacKey);
-    auto bytes = Cwt(ALG_HMAC256_256, t).createCwt(CwtMode::MACed, key);
-    auto decoded = Cwt::validateCwt(bytes, key).payload;
+    auto bytes = issueCwt(t, key);
+    auto decoded = macVerifier().verify(bytes).value().claims;
 
     auto usage = std::make_shared<InMemoryUsageState>();
     auto dpop = std::make_shared<DpopProofValidator>();
@@ -1040,22 +1040,21 @@ TEST_SUITE("revalidate()") {
 TEST_SUITE("Issuer-bound keys and the relay preset") {
   TEST_CASE("A key bound to an issuer cannot sign for another") {
     auto key = std::make_shared<HmacSha256Algorithm>(kMacKey);
-    StaticKeyResolver r;
-    r.add("tenant-a", ALG_HMAC256_256, key, {"https://a.example"});
+    auto r = std::make_shared<StaticKeyResolver>();
+    r->add("tenant-a", ALG_HMAC256_256, key, {"https://a.example"});
     auto sign = [&](const char* iss) {
       CatToken t;
       t.core.iss = iss;
-      Cwt cwt(ALG_HMAC256_256, t);
-      cwt.withKeyId("tenant-a");
-      return cwt.createCwt(CwtMode::MACed, *key);
+      return issueCwt(t, *key, {.kid = "tenant-a"});
     };
-    CHECK_NOTHROW(Cwt::validateCwt(sign("https://a.example"), r));
-    CHECK_THROWS_AS(Cwt::validateCwt(sign("https://b.example"), r),
-                    InvalidIssuerError);
+    const CwtVerifier bound(r);
+    CHECK(bound.verify(sign("https://a.example")));
+    CHECK(bound.verify(sign("https://b.example")).error() ==
+          CwtRejection::IssuerNotAllowed);
     // An unbound key still accepts any issuer.
-    StaticKeyResolver open;
-    open.add("tenant-a", ALG_HMAC256_256, key);
-    CHECK_NOTHROW(Cwt::validateCwt(sign("https://b.example"), open));
+    auto open = std::make_shared<StaticKeyResolver>();
+    open->add("tenant-a", ALG_HMAC256_256, key);
+    CHECK(CwtVerifier(open).verify(sign("https://b.example")));
   }
 
   TEST_CASE("forMoqtRelay requires issuers, audiences and a named action") {
@@ -1108,8 +1107,7 @@ TEST_SUITE("JSON round-trips keep restrictions exact") {
     CatToken back;
     json_serialization::from_json(j, back);
     // The CBOR encodings are identical, so no restriction changed.
-    CHECK(Cwt(ALG_HMAC256_256, back).encodePayload() ==
-          Cwt(ALG_HMAC256_256, t).encodePayload());
+    CHECK(encodeClaims(back) == encodeClaims(t));
   }
 
   TEST_CASE("Malformed restriction JSON is rejected, not dropped") {

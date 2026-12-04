@@ -5623,6 +5623,10 @@ Result<CwtHeader, CwtRejection> peekCwtHeader(std::span<const uint8_t> token,
   if (const auto r = parseSingleCose(token, envelope, v, encrypt0)) {
     return fail<Outcome>(r);
   }
+  if (v.alg == 0) {
+    return fail<Outcome>(
+        reject(R::MissingAlgorithm, "Token missing required algorithm header"));
+  }
   std::optional<std::string_view> kid, typ;
   if (const auto r = readKidAndTyp(v.prot, kid, typ)) return fail<Outcome>(r);
   CwtHeader header;

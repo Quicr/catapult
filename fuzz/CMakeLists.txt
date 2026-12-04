@@ -16,7 +16,7 @@ set(CATAPULT_FUZZ_TARGETS
     fuzz_strict_cbor
     fuzz_cbor_reader
     fuzz_claims_decoder
-    fuzz_try_validate
+    fuzz_cwt_verify
     fuzz_cwt_decode_payload
     fuzz_cwt_header
     fuzz_base64url

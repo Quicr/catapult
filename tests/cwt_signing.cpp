@@ -9,11 +9,16 @@
 #include <cbor.h>
 #include <doctest/doctest.h>
 
+#include <functional>
 #include <memory>
+#include <string>
+#include <vector>
 
+#include "catapult/base64.hpp"
 #include "catapult/crypto.hpp"
 #include "catapult/cwt.hpp"
 #include "catapult/logging.hpp"
+#include "test_support.hpp"
 
 using namespace catapult;
 
@@ -158,18 +163,18 @@ TEST_SUITE("CWT Single Signature (COSE_Sign1) Tests") {
     token.core.exp = 1234567890;
     token.cat.catv = 1u;
 
-    auto algorithm = std::make_unique<Es256Algorithm>();
+    auto algorithm = std::make_shared<Es256Algorithm>();
 
     // Create single-signed CWT
-    Cwt cwt(algorithm->algorithmId(), token);
-    std::string singleSigCwt = cwt.createCwtBase64(CwtMode::Signed, *algorithm);
+    std::string singleSigCwt = issueCwtBase64(token, *algorithm);
     CHECK_FALSE(singleSigCwt.empty());
 
     // Validate the CWT
-    Cwt validatedCwt = Cwt::validateCwtBase64(singleSigCwt, *algorithm);
-    CHECK(validatedCwt.payload.core.iss == "single-sig-issuer");
-    CHECK(validatedCwt.payload.core.exp == 1234567890);
-    CHECK(validatedCwt.payload.cat.catv == 1u);
+    auto validatedCwt = CwtVerifier(algorithm).verifyBase64(singleSigCwt);
+    REQUIRE(validatedCwt);
+    CHECK(validatedCwt->claims.core.iss == "single-sig-issuer");
+    CHECK(validatedCwt->claims.core.exp == 1234567890);
+    CHECK(validatedCwt->claims.cat.catv == 1u);
   }
 
   TEST_CASE("COSE_Sign1 with Key ID") {
@@ -177,34 +182,34 @@ TEST_SUITE("CWT Single Signature (COSE_Sign1) Tests") {
     token.core.iss = "keyid-test";
     token.core.exp = 9876543210;
 
-    auto algorithm = std::make_unique<Es256Algorithm>();
+    auto algorithm = std::make_shared<Es256Algorithm>();
 
-    Cwt cwt(algorithm->algorithmId(), token);
-    cwt.withKeyId("test-key-2024");
-
-    std::string cwtString = cwt.createCwtBase64(CwtMode::Signed, *algorithm);
+    std::string cwtString =
+        issueCwtBase64(token, *algorithm, {.kid = "test-key-2024"});
 
     // Should validate successfully
-    Cwt validated = Cwt::validateCwtBase64(cwtString, *algorithm);
-    CHECK(validated.payload.core.iss == "keyid-test");
-    CHECK(validated.payload.core.exp == 9876543210);
+    auto validated = CwtVerifier(algorithm).verifyBase64(cwtString);
+    REQUIRE(validated);
+    CHECK(validated->claims.core.iss == "keyid-test");
+    CHECK(validated->claims.core.exp == 9876543210);
+    CHECK(validated->kid == "test-key-2024");
   }
 
   TEST_CASE("COSE_Sign1 Error Cases") {
     CatToken token;
     token.core.iss = "error-test";
 
-    auto algorithm = std::make_unique<Es256Algorithm>();
+    auto algorithm = std::make_shared<Es256Algorithm>();
 
     SUBCASE("Invalid CWT validation") {
-      Cwt cwt(algorithm->algorithmId(), token);
-      std::string validCwt = cwt.createCwtBase64(CwtMode::Signed, *algorithm);
+      std::string validCwt = issueCwtBase64(token, *algorithm);
 
       // Corrupt the CWT
       std::string corruptedCwt = validCwt;
       corruptedCwt[10] = 'X';  // Corrupt a character
 
-      CHECK_THROWS(Cwt::validateCwtBase64(corruptedCwt, *algorithm));
+      CHECK(CwtVerifier(algorithm).verifyBase64(corruptedCwt).error() ==
+            CwtRejection::BadStructure);
     }
   }
 }
@@ -222,30 +227,16 @@ TEST_SUITE("CWT Multi-Signature (COSE_Sign) Tests") {
     std::vector<uint8_t> testKey(
         reinterpret_cast<const uint8_t*>("test-key-16-bytes"),
         reinterpret_cast<const uint8_t*>("test-key-16-bytes") + 16);
-    auto hmac = std::make_unique<HmacSha256Algorithm>(testKey);
+    auto hmac = std::make_shared<HmacSha256Algorithm>(testKey);
 
-    // Create CWT and add multiple signatures with same key
-    Cwt cwt(hmac->algorithmId(), token);
-    cwt.addSignature(*hmac);
-    cwt.addSignature(*hmac);
-    cwt.addSignature(*hmac);
-
-    // Verify signatures were added
-    CHECK(cwt.signatures.size() == 3);
-
-    // Create COSE_Sign CWT
-    std::string multiSignedCwt =
-        cwt.createCwtBase64(CwtMode::MultiSigned, *hmac);
+    // Create COSE_Sign CWT with multiple signatures from the same key
+    auto multiSignedCwt = issueMultiSignedCwt(token, {*hmac, *hmac, *hmac});
     CHECK_FALSE(multiSignedCwt.empty());
 
-    // Validate the CWT using validateMultiSignedCwt
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        algorithms;
-    algorithms.emplace(hmac->algorithmId(), std::cref(*hmac));
-    Cwt validatedCwt =
-        Cwt::validateMultiSignedCwtBase64(multiSignedCwt, algorithms);
-    CHECK(validatedCwt.signatures.size() == 3);
-    CHECK(validatedCwt.payload.core.iss == "multi-sig-issuer");
+    auto validatedCwt = MultiSignedCwtVerifier({hmac}).verify(multiSignedCwt);
+    REQUIRE(validatedCwt);
+    CHECK(validatedCwt->signers.size() == 3);
+    CHECK(validatedCwt->claims.core.iss == "multi-sig-issuer");
   }
 
   TEST_CASE("RFC 8392 Section 7.2 - COSE_Sign Validation") {
@@ -253,27 +244,19 @@ TEST_SUITE("CWT Multi-Signature (COSE_Sign) Tests") {
     token.core.iss = "validation-test";
     token.core.exp = 9876543210;
 
-    auto algorithm = std::make_unique<Es256Algorithm>();
+    auto algorithm = std::make_shared<Es256Algorithm>();
 
-    // Create and sign CWT
-    Cwt cwt(algorithm->algorithmId(), token);
-    cwt.addSignature(*algorithm);
-    cwt.addSignature(*algorithm);  // Add second signature with same key
-
-    std::string cwtString =
-        cwt.createCwtBase64(CwtMode::MultiSigned, *algorithm);
+    // Create and sign CWT, second signature with same key
+    auto cwtBytes = issueMultiSignedCwt(token, {*algorithm, *algorithm});
 
     // Validate - should succeed
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        algorithms;
-    algorithms.emplace(algorithm->algorithmId(), std::cref(*algorithm));
-    REQUIRE_NOTHROW(Cwt::validateMultiSignedCwtBase64(cwtString, algorithms));
+    auto validated = MultiSignedCwtVerifier({algorithm}).verify(cwtBytes);
+    REQUIRE(validated);
 
     // Validate structure
-    Cwt validated = Cwt::validateMultiSignedCwtBase64(cwtString, algorithms);
-    CHECK(validated.signatures.size() == 2);
-    CHECK(validated.payload.core.iss == "validation-test");
-    CHECK(validated.payload.core.exp == 9876543210);
+    CHECK(validated->signers.size() == 2);
+    CHECK(validated->claims.core.iss == "validation-test");
+    CHECK(validated->claims.core.exp == 9876543210);
   }
 
   TEST_CASE("Empty signatures array is rejected (RFC 8152 §4.1)") {
@@ -297,12 +280,10 @@ TEST_SUITE("CWT Multi-Signature (COSE_Sign) Tests") {
     std::vector<uint8_t> zero_sig_wire = {0xd8, 0x62, 0x84, 0x40, 0xa0,
                                           0x43, 0xa1, 0x01, 0x01, 0x80};
 
-    auto algorithm = std::make_unique<Es256Algorithm>();
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        algorithms;
-    algorithms.emplace(algorithm->algorithmId(), std::cref(*algorithm));
+    const MultiSignedCwtVerifier verifier({std::make_shared<Es256Algorithm>()});
 
-    CHECK_THROWS(Cwt::validateMultiSignedCwt(zero_sig_wire, algorithms));
+    const auto zeroSigs = verifier.verify(zero_sig_wire);
+    CHECK(zeroSigs.error() == CwtRejection::BadStructure);
 
     // Positive control: swap the empty signatures array for a
     // signatures array containing one well-formed (but bogus) triple.
@@ -318,44 +299,36 @@ TEST_SUITE("CWT Multi-Signature (COSE_Sign) Tests") {
     std::vector<uint8_t> one_bogus_sig_wire = {
         0xd8, 0x62, 0x84, 0x40, 0xa0, 0x43, 0xa1, 0x01, 0x01,
         0x81, 0x83, 0x40, 0xa0, 0x40};
-    // Must throw for a *different* reason: the empty-signature
-    // rejection has left this path. Not asserting the exact exception
-    // type — just that we no longer reject at the size-check gate.
-    CHECK_THROWS(Cwt::validateMultiSignedCwt(one_bogus_sig_wire, algorithms));
+    // Must be rejected for a *different* reason: the empty-signature
+    // rejection has left this path.
+    const auto bogusSig = verifier.verify(one_bogus_sig_wire);
+    CHECK(bogusSig.error() == CwtRejection::BadSignature);
   }
 
   TEST_CASE("COSE_Sign vs COSE_Sign1 Structure Validation") {
     CatToken token;
     token.core.iss = "structure-test";
 
-    auto algorithm = std::make_unique<Es256Algorithm>();
+    auto algorithm = std::make_shared<Es256Algorithm>();
 
     // Create COSE_Sign1 (single signature)
-    Cwt singleCwt(algorithm->algorithmId(), token);
-    std::string singleSigCwt =
-        singleCwt.createCwtBase64(CwtMode::Signed, *algorithm);
+    std::string singleSigCwt = issueCwtBase64(token, *algorithm);
 
     // Create COSE_Sign (multi signature)
-    Cwt multiCwt(algorithm->algorithmId(), token);
-    multiCwt.addSignature(*algorithm);
-    std::string multiSigCwt =
-        multiCwt.createCwtBase64(CwtMode::MultiSigned, *algorithm);
+    auto multiSigCwt = issueMultiSignedCwt(token, {*algorithm});
 
     // Both should validate successfully
-    Cwt validatedSingle = Cwt::validateCwtBase64(singleSigCwt, *algorithm);
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        algorithms;
-    algorithms.emplace(algorithm->algorithmId(), std::cref(*algorithm));
-    Cwt validatedMulti =
-        Cwt::validateMultiSignedCwtBase64(multiSigCwt, algorithms);
+    auto validatedSingle = CwtVerifier(algorithm).verifyBase64(singleSigCwt);
+    auto validatedMulti =
+        MultiSignedCwtVerifier({algorithm}).verify(multiSigCwt);
+    REQUIRE(validatedSingle);
+    REQUIRE(validatedMulti);
 
     // Check structure differences
-    CHECK(validatedSingle.signatures.size() ==
-          0);  // COSE_Sign1 doesn't populate signatures array
-    CHECK(validatedMulti.signatures.size() == 1);  // COSE_Sign does
+    CHECK(validatedMulti->signers.size() == 1);
 
     // Payload should be identical
-    CHECK(validatedSingle.payload.core.iss == validatedMulti.payload.core.iss);
+    CHECK(validatedSingle->claims.core.iss == validatedMulti->claims.core.iss);
   }
 
   TEST_CASE("Multiple Algorithms in COSE_Sign") {
@@ -367,52 +340,40 @@ TEST_SUITE("CWT Multi-Signature (COSE_Sign) Tests") {
     std::vector<uint8_t> multiAlgKey(
         reinterpret_cast<const uint8_t*>("multi-alg-key-16b"),
         reinterpret_cast<const uint8_t*>("multi-alg-key-16b") + 16);
-    auto hmac = std::make_unique<HmacSha256Algorithm>(multiAlgKey);
+    auto hmac = std::make_shared<HmacSha256Algorithm>(multiAlgKey);
 
-    Cwt cwt(hmac->algorithmId(), token);
-    cwt.addSignature(*hmac);
-    cwt.addSignature(*hmac);  // Use same algorithm for consistent validation
-    cwt.addSignature(*hmac);
-
-    CHECK(cwt.signatures.size() == 3);
-
-    std::string cwtString = cwt.createCwtBase64(CwtMode::MultiSigned, *hmac);
+    // Use same algorithm for consistent validation
+    auto cwtBytes = issueMultiSignedCwt(token, {*hmac, *hmac, *hmac});
 
     // Should validate successfully
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        algorithms;
-    algorithms.emplace(hmac->algorithmId(), std::cref(*hmac));
-    REQUIRE_NOTHROW(Cwt::validateMultiSignedCwtBase64(cwtString, algorithms));
+    auto validated = MultiSignedCwtVerifier({hmac}).verify(cwtBytes);
+    REQUIRE(validated);
+    CHECK(validated->signers.size() == 3);
   }
 
   TEST_CASE("Error Cases - COSE_Sign") {
     CatToken token;
     token.core.iss = "error-test";
 
-    auto algorithm = std::make_unique<Es256Algorithm>();
+    auto algorithm = std::make_shared<Es256Algorithm>();
 
     SUBCASE("No signatures for MultiSigned mode") {
-      Cwt cwt(algorithm->algorithmId(), token);
-      // Don't add any signatures
-      CHECK_THROWS_AS(cwt.createCwtBase64(CwtMode::MultiSigned, *algorithm),
-                      CryptoError);
+      // Don't pass any keys
+      CHECK_THROWS_AS(issueMultiSignedCwt(token, {}), CryptoError);
     }
 
     SUBCASE("Invalid CWT validation") {
       // Create a valid CWT first
-      Cwt cwt(algorithm->algorithmId(), token);
-      cwt.addSignature(*algorithm);
       std::string validCwt =
-          cwt.createCwtBase64(CwtMode::MultiSigned, *algorithm);
+          base64UrlEncode(issueMultiSignedCwt(token, {*algorithm}));
 
       // Corrupt the CWT
       std::string corruptedCwt = validCwt;
       corruptedCwt[10] = 'X';  // Corrupt a character
 
-      std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-          algorithms;
-      algorithms.emplace(algorithm->algorithmId(), std::cref(*algorithm));
-      CHECK_THROWS(Cwt::validateMultiSignedCwtBase64(corruptedCwt, algorithms));
+      CHECK(MultiSignedCwtVerifier({algorithm})
+                .verifyBase64(corruptedCwt)
+                .error() == CwtRejection::BadStructure);
     }
   }
 
@@ -423,27 +384,19 @@ TEST_SUITE("CWT Multi-Signature (COSE_Sign) Tests") {
     std::vector<uint8_t> perfKey(
         reinterpret_cast<const uint8_t*>("perf-test-key-16"),
         reinterpret_cast<const uint8_t*>("perf-test-key-16") + 16);
-    auto algorithm = std::make_unique<HmacSha256Algorithm>(perfKey);
-
-    Cwt cwt(algorithm->algorithmId(), token);
+    auto algorithm = std::make_shared<HmacSha256Algorithm>(perfKey);
 
     // Add multiple signatures (HMAC is faster for this test)
     constexpr int NUM_SIGNATURES = 10;
-    for (int i = 0; i < NUM_SIGNATURES; i++) {
-      cwt.addSignature(*algorithm);
-    }
-
-    CHECK(cwt.signatures.size() == NUM_SIGNATURES);
+    std::vector<std::reference_wrapper<const CryptographicAlgorithm>> keys(
+        NUM_SIGNATURES, std::cref(*algorithm));
 
     // Should create and validate successfully
-    std::string cwtString =
-        cwt.createCwtBase64(CwtMode::MultiSigned, *algorithm);
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        algorithms;
-    algorithms.emplace(algorithm->algorithmId(), std::cref(*algorithm));
-    Cwt validated = Cwt::validateMultiSignedCwtBase64(cwtString, algorithms);
+    auto cwtBytes = issueMultiSignedCwt(token, keys);
+    auto validated = MultiSignedCwtVerifier({algorithm}).verify(cwtBytes);
+    REQUIRE(validated);
 
-    CHECK(validated.signatures.size() == NUM_SIGNATURES);
+    CHECK(validated->signers.size() == NUM_SIGNATURES);
   }
 }
 
@@ -467,40 +420,30 @@ TEST_SUITE("CWT Signing Integration Tests") {
     std::vector<uint8_t> sharedKey(
         reinterpret_cast<const uint8_t*>("shared-secret-16b"),
         reinterpret_cast<const uint8_t*>("shared-secret-16b") + 16);
-    auto caAlgorithm = std::make_unique<HmacSha256Algorithm>(sharedKey);
-    auto deptAlgorithm = std::make_unique<HmacSha256Algorithm>(sharedKey);
-    auto userAlgorithm = std::make_unique<HmacSha256Algorithm>(sharedKey);
+    auto caAlgorithm = std::make_shared<HmacSha256Algorithm>(sharedKey);
+    auto deptAlgorithm = std::make_shared<HmacSha256Algorithm>(sharedKey);
+    auto userAlgorithm = std::make_shared<HmacSha256Algorithm>(sharedKey);
 
-    // Create CWT with multiple authority signatures
-    Cwt corporateCwt(caAlgorithm->algorithmId(), token);
-    corporateCwt.withKeyId("corporate-ca-2024");
+    // Create the multi-signed token with signatures from different
+    // authorities: CA, department, user
+    auto corporateToken = issueMultiSignedCwt(
+        token, {*caAlgorithm, *deptAlgorithm, *userAlgorithm},
+        {.kid = "corporate-ca-2024"});
 
-    // Add signatures from different authorities
-    corporateCwt.addSignature(*caAlgorithm);    // CA signature
-    corporateCwt.addSignature(*deptAlgorithm);  // Department signature
-    corporateCwt.addSignature(*userAlgorithm);  // User signature
-
-    // Create the multi-signed token
-    std::string corporateToken =
-        corporateCwt.createCwtBase64(CwtMode::MultiSigned, *caAlgorithm);
-
-    // Validate with algorithm map
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        algorithms;
-    algorithms.emplace(caAlgorithm->algorithmId(), std::cref(*caAlgorithm));
-    Cwt caValidated =
-        Cwt::validateMultiSignedCwtBase64(corporateToken, algorithms);
+    auto caValidated =
+        MultiSignedCwtVerifier({caAlgorithm}).verify(corporateToken);
+    REQUIRE(caValidated);
 
     // Check all claims are preserved
-    CHECK(caValidated.payload.core.iss == "corporate-ca");
-    CHECK(caValidated.payload.core.aud.has_value());
-    CHECK(caValidated.payload.core.aud->size() == 2);
-    CHECK(caValidated.payload.core.exp == 1234567890);
-    CHECK(caValidated.payload.core.nbf == 1234500000);
-    CHECK(caValidated.payload.cat.catv == 1u);
-    REQUIRE(caValidated.payload.cat.catu.has_value());
-    CHECK(caValidated.payload.cat.catu->components.size() == 1);
-    CHECK(caValidated.signatures.size() == 3);
+    CHECK(caValidated->claims.core.iss == "corporate-ca");
+    CHECK(caValidated->claims.core.aud.has_value());
+    CHECK(caValidated->claims.core.aud->size() == 2);
+    CHECK(caValidated->claims.core.exp == 1234567890);
+    CHECK(caValidated->claims.core.nbf == 1234500000);
+    CHECK(caValidated->claims.cat.catv == 1u);
+    REQUIRE(caValidated->claims.cat.catu.has_value());
+    CHECK(caValidated->claims.cat.catu->components.size() == 1);
+    CHECK(caValidated->signers.size() == 3);
 
     CAT_LOG_INFO("End-to-end multi-signature workflow completed successfully");
   }
@@ -512,47 +455,27 @@ TEST_SUITE("CWT Signing Integration Tests") {
     token.core.exp = 1234567890;
 
     // Create different algorithms
-    auto es256 = std::make_unique<Es256Algorithm>();
+    auto es256 = std::make_shared<Es256Algorithm>();
     std::vector<uint8_t> hmacKey(
         reinterpret_cast<const uint8_t*>("hmac-key-16-bytes"),
         reinterpret_cast<const uint8_t*>("hmac-key-16-bytes") + 16);
-    auto hmac = std::make_unique<HmacSha256Algorithm>(hmacKey);
+    auto hmac = std::make_shared<HmacSha256Algorithm>(hmacKey);
 
-    // Create CWT with mixed algorithm signatures
-    Cwt cwt(es256->algorithmId(), token);
-    cwt.addSignature(*es256);
-    cwt.addSignature(*hmac);
-
-    CHECK(cwt.signatures.size() == 2);
-    CHECK(cwt.signatures[0].algorithmId == es256->algorithmId());
-    CHECK(cwt.signatures[1].algorithmId == hmac->algorithmId());
-
-    // Create the token
-    std::string cwtString = cwt.createCwtBase64(CwtMode::MultiSigned, *es256);
-
-    // Create algorithm map for validation
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        algorithms;
-    algorithms.emplace(es256->algorithmId(), std::cref(*es256));
-    algorithms.emplace(hmac->algorithmId(), std::cref(*hmac));
+    // Create the token with mixed algorithm signatures
+    auto cwtBytes = issueMultiSignedCwt(token, {*es256, *hmac});
 
     // Validate with per-signature algorithms
-    Cwt validated = Cwt::validateMultiSignedCwtBase64(cwtString, algorithms);
+    auto validated = MultiSignedCwtVerifier({es256, hmac}).verify(cwtBytes);
+    REQUIRE(validated);
 
-    CHECK(validated.signatures.size() == 2);
-    CHECK(validated.signatures[0].algorithmId == es256->algorithmId());
-    CHECK(validated.signatures[1].algorithmId == hmac->algorithmId());
-    CHECK(validated.payload.core.iss == "per-sig-test");
+    REQUIRE(validated->signers.size() == 2);
+    CHECK(validated->signers[0] == es256->algorithmId());
+    CHECK(validated->signers[1] == hmac->algorithmId());
+    CHECK(validated->claims.core.iss == "per-sig-test");
 
-    // Test missing algorithm error
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        incompleteAlgorithms;
-    incompleteAlgorithms.emplace(es256->algorithmId(), std::cref(*es256));
-    // Missing hmac
-
-    CHECK_THROWS_AS(
-        Cwt::validateMultiSignedCwtBase64(cwtString, incompleteAlgorithms),
-        CryptoError);
+    // Test missing algorithm error: no key for the HMAC signature
+    CHECK(MultiSignedCwtVerifier({es256}).verify(cwtBytes).error() ==
+          CwtRejection::BadSignature);
   }
 
   TEST_CASE("Single vs Multi-Signature Mode Comparison") {
@@ -560,60 +483,49 @@ TEST_SUITE("CWT Signing Integration Tests") {
     token.core.iss = "comparison-test";
     token.core.exp = 1234567890;
 
-    auto algorithm = std::make_unique<Es256Algorithm>();
+    auto algorithm = std::make_shared<Es256Algorithm>();
 
     // Create single signature CWT
-    Cwt singleCwt(algorithm->algorithmId(), token);
-    std::string singleToken =
-        singleCwt.createCwtBase64(CwtMode::Signed, *algorithm);
+    std::string singleToken = issueCwtBase64(token, *algorithm);
 
     // Create multi signature CWT with one signature
-    Cwt multiCwt(algorithm->algorithmId(), token);
-    multiCwt.addSignature(*algorithm);
     std::string multiToken =
-        multiCwt.createCwtBase64(CwtMode::MultiSigned, *algorithm);
+        base64UrlEncode(issueMultiSignedCwt(token, {*algorithm}));
 
     // Tokens should be different despite same content
     CHECK(singleToken != multiToken);
 
     // Both should validate to same payload
-    Cwt validatedSingle = Cwt::validateCwtBase64(singleToken, *algorithm);
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        algorithms;
-    algorithms.emplace(algorithm->algorithmId(), std::cref(*algorithm));
-    Cwt validatedMulti =
-        Cwt::validateMultiSignedCwtBase64(multiToken, algorithms);
+    auto validatedSingle = CwtVerifier(algorithm).verifyBase64(singleToken);
+    auto validatedMulti =
+        MultiSignedCwtVerifier({algorithm}).verifyBase64(multiToken);
+    REQUIRE(validatedSingle);
+    REQUIRE(validatedMulti);
 
-    CHECK(validatedSingle.payload.core.iss == validatedMulti.payload.core.iss);
-    CHECK(validatedSingle.payload.core.exp == validatedMulti.payload.core.exp);
+    CHECK(validatedSingle->claims.core.iss == validatedMulti->claims.core.iss);
+    CHECK(validatedSingle->claims.core.exp == validatedMulti->claims.core.exp);
   }
 
   TEST_CASE("RFC 8392 Compliance - CWT Tags") {
     CatToken token;
     token.core.iss = "tag-test";
 
-    auto algorithm = std::make_unique<Es256Algorithm>();
+    auto algorithm = std::make_shared<Es256Algorithm>();
 
     SUBCASE("Single signature with tags") {
-      Cwt cwt(algorithm->algorithmId(), token);
-      std::string cwtString = cwt.createCwtBase64(CwtMode::Signed, *algorithm);
+      std::string cwtString = issueCwtBase64(token, *algorithm);
 
-      Cwt validated = Cwt::validateCwtBase64(cwtString, *algorithm);
-      CHECK(validated.payload.core.iss == "tag-test");
+      auto validated = CwtVerifier(algorithm).verifyBase64(cwtString);
+      REQUIRE(validated);
+      CHECK(validated->claims.core.iss == "tag-test");
     }
 
     SUBCASE("Multi signature with tags") {
-      Cwt cwt(algorithm->algorithmId(), token);
-      cwt.addSignature(*algorithm);
+      auto cwtBytes = issueMultiSignedCwt(token, {*algorithm});
 
-      std::string cwtString =
-          cwt.createCwtBase64(CwtMode::MultiSigned, *algorithm);
-
-      std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-          algorithms;
-      algorithms.emplace(algorithm->algorithmId(), std::cref(*algorithm));
-      Cwt validated = Cwt::validateMultiSignedCwtBase64(cwtString, algorithms);
-      CHECK(validated.payload.core.iss == "tag-test");
+      auto validated = MultiSignedCwtVerifier({algorithm}).verify(cwtBytes);
+      REQUIRE(validated);
+      CHECK(validated->claims.core.iss == "tag-test");
     }
   }
 
@@ -628,15 +540,15 @@ TEST_SUITE("CWT Signing Integration Tests") {
     token.core.iss = "tag-binding-test";
 
     Es256Algorithm es256;
-    Cwt cwt(ALG_ES256, token);
-    auto emitted = cwt.createCwt(CwtMode::Signed, es256);
+    const CwtVerifier verifier(test::borrow(es256));
+    auto emitted = issueCwt(token, es256);
     REQUIRE(emitted.size() >= 2);
     REQUIRE(emitted[0] == 0xd2);  // tag 18, COSE_Sign1
     std::vector<uint8_t> sign1Body(emitted.begin() + 1, emitted.end());
     REQUIRE(sign1Body[0] == 0x84);  // 4-element definite array
 
     SUBCASE("Untagged Sign1 is still accepted") {
-      CHECK_NOTHROW(Cwt::validateCwt(sign1Body, es256));
+      CHECK(verifier.verify(sign1Body));
     }
 
     auto withTag = [](uint8_t tag, const std::vector<uint8_t>& body) {
@@ -649,28 +561,28 @@ TEST_SUITE("CWT Signing Integration Tests") {
 
     SUBCASE("Correctly-tagged Sign1 (0xd2) validates") {
       auto tagged = withTag(0xd2, sign1Body);
-      CHECK_NOTHROW(Cwt::validateCwt(tagged, es256));
+      CHECK(verifier.verify(tagged));
     }
 
     SUBCASE("Sign1 body labelled as Mac0 (0xd1) is rejected") {
       auto tampered = withTag(0xd1, sign1Body);
-      CHECK_THROWS(Cwt::validateCwt(tampered, es256));
+      CHECK(verifier.verify(tampered).error() == CwtRejection::BadStructure);
     }
 
     SUBCASE("Sign1 body labelled as Encrypt0 (0xd0) is rejected") {
       auto tampered = withTag(0xd0, sign1Body);
       // Encrypt0-shape check fires first because arraySize==4≠3.
-      CHECK_THROWS(Cwt::validateCwt(tampered, es256));
+      CHECK(verifier.verify(tampered).error() == CwtRejection::BadStructure);
     }
 
     SUBCASE("Mac0 body labelled as Sign1 (0xd2) is rejected") {
       HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 0xAB));
-      Cwt macCwt(ALG_HMAC256_256, token);
-      auto macTagged = macCwt.createCwt(CwtMode::MACed, hmac);
+      auto macTagged = issueCwt(token, hmac);
       REQUIRE(macTagged[0] == 0xd1);  // tag 17, COSE_Mac0
       std::vector<uint8_t> macBody(macTagged.begin() + 1, macTagged.end());
       auto tampered = withTag(0xd2, macBody);
-      CHECK_THROWS(Cwt::validateCwt(tampered, hmac));
+      CHECK(CwtVerifier(test::borrow(hmac)).verify(tampered).error() ==
+            CwtRejection::BadStructure);
     }
   }
 
@@ -679,27 +591,24 @@ TEST_SUITE("CWT Signing Integration Tests") {
     token.core.iss = "multi-tag-binding";
 
     Es256Algorithm es256;
-    Cwt cwt(ALG_ES256, token);
-    cwt.addSignature(es256);
-    auto emitted = cwt.createCwt(CwtMode::MultiSigned, es256);
+    auto emitted = issueMultiSignedCwt(token, {es256});
     REQUIRE(emitted.size() > 2);
     REQUIRE(emitted[0] == 0xd8);  // tag 98, COSE_Sign
     REQUIRE(emitted[1] == 0x62);
     std::vector<uint8_t> cwtBytes(emitted.begin() + 2, emitted.end());
 
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        algorithms;
-    algorithms.emplace(ALG_ES256, std::cref(es256));
+    const MultiSignedCwtVerifier verifier({test::borrow(es256)});
 
     SUBCASE("Baseline validates") {
-      Cwt v = Cwt::validateMultiSignedCwt(cwtBytes, algorithms);
-      CHECK(v.payload.core.iss == "multi-tag-binding");
+      auto v = verifier.verify(cwtBytes);
+      REQUIRE(v);
+      CHECK(v->claims.core.iss == "multi-tag-binding");
     }
 
     SUBCASE("Trailing bytes rejected") {
       auto tampered = cwtBytes;
       tampered.push_back(0x00);
-      CHECK_THROWS(Cwt::validateMultiSignedCwt(tampered, algorithms));
+      CHECK(verifier.verify(tampered).error() == CwtRejection::MalformedCbor);
     }
 
     SUBCASE("Wrong outer tag rejected") {
@@ -708,36 +617,34 @@ TEST_SUITE("CWT Signing Integration Tests") {
       std::vector<uint8_t> tampered;
       tampered.push_back(0xd2);
       tampered.insert(tampered.end(), cwtBytes.begin(), cwtBytes.end());
-      CHECK_THROWS(Cwt::validateMultiSignedCwt(tampered, algorithms));
+      CHECK(verifier.verify(tampered).error() == CwtRejection::MalformedCbor);
     }
 
     SUBCASE("Correct outer tag 98 accepted") {
       // Prepend CBOR tag 98 (0xd862) — the registered COSE_Sign tag.
       std::vector<uint8_t> tagged = {0xd8, 0x62};
       tagged.insert(tagged.end(), cwtBytes.begin(), cwtBytes.end());
-      Cwt v = Cwt::validateMultiSignedCwt(tagged, algorithms);
-      CHECK(v.payload.core.iss == "multi-tag-binding");
+      auto v = verifier.verify(tagged);
+      REQUIRE(v);
+      CHECK(v->claims.core.iss == "multi-tag-binding");
     }
   }
 }
 
-TEST_SUITE("Cwt::decodeHeader") {
+TEST_SUITE("peekCwtHeader") {
   TEST_CASE("Extracts alg and kid from HMAC CWT") {
     CatToken token;
     token.core.iss = "decode-header-test";
 
-    Cwt cwt(ALG_HMAC256_256, token);
-    cwt.withKeyId("key-42");
-
     HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 0xAB));
-    auto cwtBytes = cwt.createCwt(CwtMode::MACed, hmac);
+    auto cwtBytes = issueCwt(token, hmac, {.kid = "key-42"});
 
-    auto header = Cwt::decodeHeader(
-        std::span<const uint8_t>(cwtBytes.data(), cwtBytes.size()));
+    auto header = peekCwtHeader(cwtBytes);
+    REQUIRE(header);
 
-    CHECK(header.alg == ALG_HMAC256_256);
-    REQUIRE(header.kid.has_value());
-    CHECK(*header.kid == "key-42");
+    CHECK(header->alg == ALG_HMAC256_256);
+    REQUIRE(header->kid.has_value());
+    CHECK(*header->kid == "key-42");
   }
 
   TEST_CASE("Extracts alg from ECDSA CWT without kid") {
@@ -747,14 +654,13 @@ TEST_SUITE("Cwt::decodeHeader") {
     auto keyPair = Es256Algorithm::generateSecureKeyPair();
     Es256Algorithm ecdsa(keyPair.first, keyPair.second);
 
-    Cwt cwt(ALG_ES256, token);
-    auto cwtBytes = cwt.createCwt(CwtMode::Signed, ecdsa);
+    auto cwtBytes = issueCwt(token, ecdsa);
 
-    auto header = Cwt::decodeHeader(
-        std::span<const uint8_t>(cwtBytes.data(), cwtBytes.size()));
+    auto header = peekCwtHeader(cwtBytes);
+    REQUIRE(header);
 
-    CHECK(header.alg == ALG_ES256);
-    CHECK_FALSE(header.kid.has_value());
+    CHECK(header->alg == ALG_ES256);
+    CHECK_FALSE(header->kid.has_value());
   }
 
   TEST_CASE("Extracts header from encrypted CWT") {
@@ -764,29 +670,23 @@ TEST_SUITE("Cwt::decodeHeader") {
     std::vector<uint8_t> aesKey(16, 0xCC);
     AesGcmAlgorithm aes(aesKey, ALG_A128GCM);
 
-    Cwt cwt(ALG_A128GCM, token);
-    cwt.withKeyId("enc-key-1");
-    auto cwtBytes = cwt.createCwt(CwtMode::Encrypted, aes);
+    auto cwtBytes = issueCwt(token, aes, {.kid = "enc-key-1"});
 
-    auto header = Cwt::decodeHeader(
-        std::span<const uint8_t>(cwtBytes.data(), cwtBytes.size()));
+    auto header = peekCwtHeader(cwtBytes);
+    REQUIRE(header);
 
-    CHECK(header.alg == ALG_A128GCM);
-    REQUIRE(header.kid.has_value());
-    CHECK(*header.kid == "enc-key-1");
+    CHECK(header->alg == ALG_A128GCM);
+    REQUIRE(header->kid.has_value());
+    CHECK(*header->kid == "enc-key-1");
   }
 
-  TEST_CASE("Throws on invalid CBOR") {
+  TEST_CASE("Rejects invalid CBOR") {
     std::vector<uint8_t> garbage = {0xFF, 0xFE, 0x00};
-    CHECK_THROWS_AS(Cwt::decodeHeader(std::span<const uint8_t>(garbage.data(),
-                                                               garbage.size())),
-                    InvalidCborError);
+    CHECK(peekCwtHeader(garbage).error() == CwtRejection::MalformedCbor);
   }
 
-  TEST_CASE("Throws on non-array CBOR") {
+  TEST_CASE("Rejects non-array CBOR") {
     std::vector<uint8_t> notArray = {0x05};
-    CHECK_THROWS_AS(Cwt::decodeHeader(std::span<const uint8_t>(
-                        notArray.data(), notArray.size())),
-                    InvalidTokenFormatError);
+    CHECK(peekCwtHeader(notArray).error() == CwtRejection::BadStructure);
   }
 }

@@ -85,46 +85,41 @@ class Mldsa65SizedAlgorithm final : public CryptographicAlgorithm {
 };
 
 std::vector<uint8_t> smallMacToken(const HmacSha256Algorithm& key) {
-  return Cwt(ALG_HMAC256_256, CatToken().withIssuer("issuer"))
-      .createCwt(CwtMode::MACed, key);
+  return issueCwt(CatToken().withIssuer("issuer"), key);
 }
 
 }  // namespace
 
 TEST_SUITE("CTA-5007-B parse boundary hardening") {
-  TEST_CASE("Cwt::decodeHeader rejects trailing bytes on the COSE root") {
+  TEST_CASE("peekCwtHeader rejects trailing bytes on the COSE root") {
     // Minimal untagged Sign1: [h'', {}, h'', h'']  → 0x84 0x40 0xa0 0x40 0x40
     std::vector<uint8_t> good = {0x84, 0x40, 0xa0, 0x40, 0x40};
     // Append a spurious second CBOR item to trigger the trailing-byte
     // rejection path.
     std::vector<uint8_t> withTrailer = good;
     withTrailer.push_back(0x01);
-    CHECK_THROWS_AS(Cwt::decodeHeader(std::span<const uint8_t>(withTrailer)),
-                    InvalidCborError);
+    CHECK(peekCwtHeader(withTrailer).error() == CwtRejection::MalformedCbor);
   }
 
-  TEST_CASE("Cwt::decodeHeader rejects a COSE input exceeding the size cap") {
+  TEST_CASE("peekCwtHeader rejects a COSE input exceeding the size cap") {
     std::vector<uint8_t> oversized(catapult::internal::kMaxDecodedCborBytes + 1,
                                    0x00);
-    CHECK_THROWS_AS(Cwt::decodeHeader(std::span<const uint8_t>(oversized)),
-                    InvalidCborError);
+    CHECK(peekCwtHeader(oversized).error() == CwtRejection::TooLarge);
   }
 
-  TEST_CASE("Cwt::decodeHeader rejects protected header with duplicate keys") {
+  TEST_CASE("peekCwtHeader rejects protected header with duplicate keys") {
     // Protected header map contains alg=ES256 twice: {1: -7, 1: -7}
     std::vector<uint8_t> dupHdr = {0xa2, 0x01, 0x26, 0x01, 0x26};
     auto cose = buildTaggedCoseSign1(dupHdr, /*payload=*/{}, /*sig=*/{});
-    CHECK_THROWS_AS(Cwt::decodeHeader(std::span<const uint8_t>(cose)),
-                    InvalidTokenFormatError);
+    CHECK(peekCwtHeader(cose).error() == CwtRejection::BadStructure);
   }
 
   TEST_CASE(
-      "Cwt::decodeHeader rejects protected header with indefinite-length map") {
+      "peekCwtHeader rejects protected header with indefinite-length map") {
     // 0xbf ... 0xff would be an indefinite-length map; strict parse rejects.
     std::vector<uint8_t> indefHdr = {0xbf, 0x01, 0x26, 0xff};
     auto cose = buildTaggedCoseSign1(indefHdr, {}, {});
-    CHECK_THROWS_AS(Cwt::decodeHeader(std::span<const uint8_t>(cose)),
-                    InvalidTokenFormatError);
+    CHECK(peekCwtHeader(cose).error() == CwtRejection::BadStructure);
   }
 
   TEST_CASE(
@@ -177,7 +172,7 @@ TEST_SUITE("Public ParseLimits configuration") {
   }
 
   TEST_CASE(
-      "validateCwtBase64 with a tightened ParseLimits rejects oversized "
+      "verifyBase64 with a tightened ParseLimits rejects oversized "
       "input the default overload would have accepted") {
     // Build an encoded input larger than the tightened cap but smaller
     // than the default cap. The overload MUST honour the caller.
@@ -186,55 +181,64 @@ TEST_SUITE("Public ParseLimits configuration") {
     // A 40-char base64 string; content does not need to be valid CBOR
     // because the size check fires first.
     std::string oversize(40, 'A');
-    HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 0x00));
-    CHECK_THROWS_AS(Cwt::validateCwtBase64(oversize, hmac, tight),
-                    InvalidTokenFormatError);
+    auto hmac =
+        std::make_shared<HmacSha256Algorithm>(std::vector<uint8_t>(32, 0x00));
+    CHECK(CwtVerifier(hmac, tight).verifyBase64(oversize).error() ==
+          CwtRejection::TooLarge);
   }
 
   TEST_CASE(
-      "validateCwtBase64 with an invalid ParseLimits reports it as a "
-      "configuration error before touching the input") {
+      "CwtVerifier with an invalid ParseLimits reports it as a "
+      "configuration error at construction") {
     ParseLimits bad = ParseLimits::defaults();
     bad.max_encoded_token_bytes = 0;
-    HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 0x00));
-    CHECK_THROWS_AS(Cwt::validateCwtBase64("ignored", hmac, bad),
-                    InvalidParseLimitsError);
+    auto hmac =
+        std::make_shared<HmacSha256Algorithm>(std::vector<uint8_t>(32, 0x00));
+    CHECK_THROWS_AS(CwtVerifier(hmac, bad), InvalidParseLimitsError);
   }
 
-  TEST_CASE("The raw-bytes validateCwt honours tightened limits") {
-    HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 0x07));
-    const auto token = smallMacToken(hmac);
+  TEST_CASE("The raw-bytes verify honours tightened limits") {
+    auto hmac =
+        std::make_shared<HmacSha256Algorithm>(std::vector<uint8_t>(32, 0x07));
+    const auto token = smallMacToken(*hmac);
     ParseLimits exact = ParseLimits::defaults();
     exact.max_decoded_cbor_bytes = token.size();
     ParseLimits tight = exact;
     tight.max_decoded_cbor_bytes = token.size() - 1;
 
-    CHECK_NOTHROW(Cwt::validateCwt(token, hmac));
-    CHECK_NOTHROW(Cwt::validateCwt(token, hmac, exact));
-    CHECK_THROWS_AS(Cwt::validateCwt(token, hmac, tight), InvalidCborError);
-    CHECK_NOTHROW(Cwt::decodeHeader(token, exact));
-    CHECK_THROWS_AS(Cwt::decodeHeader(token, tight), InvalidCborError);
+    CHECK(CwtVerifier(hmac).verify(token));
+    CHECK(CwtVerifier(hmac, exact).verify(token));
+    CHECK(CwtVerifier(hmac, tight).verify(token).error() ==
+          CwtRejection::TooLarge);
+    CHECK(peekCwtHeader(token, exact));
+    CHECK(peekCwtHeader(token, tight).error() == CwtRejection::TooLarge);
 
-    StaticKeyResolver resolver;
-    resolver.add(
+    auto resolver = std::make_shared<StaticKeyResolver>();
+    resolver->add(
         "", ALG_HMAC256_256,
         std::make_shared<HmacSha256Algorithm>(std::vector<uint8_t>(32, 0x07)));
-    CHECK_NOTHROW(Cwt::validateCwt(token, resolver, exact));
-    CHECK_THROWS_AS(Cwt::validateCwt(token, resolver, tight), InvalidCborError);
+    CHECK(CwtVerifier(resolver, exact).verify(token));
+    CHECK(CwtVerifier(resolver, tight).verify(token).error() ==
+          CwtRejection::TooLarge);
 
     ParseLimits shallow = ParseLimits::defaults();
     shallow.max_cbor_depth = 1;  // the COSE array holds a map
-    CHECK_THROWS_AS(Cwt::validateCwt(token, hmac, shallow), InvalidCborError);
+    CHECK(CwtVerifier(hmac, shallow).verify(token).error() ==
+          CwtRejection::MalformedCbor);
   }
 
-  TEST_CASE("The raw-bytes overloads refuse limits above the ceiling") {
-    HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 0x07));
-    const auto token = smallMacToken(hmac);
+  TEST_CASE("Verifiers and peekCwtHeader refuse limits above the ceiling") {
+    auto hmac =
+        std::make_shared<HmacSha256Algorithm>(std::vector<uint8_t>(32, 0x07));
+    const auto token = smallMacToken(*hmac);
     ParseLimits loose = ParseLimits::defaults();
     loose.max_decoded_cbor_bytes = kAbsoluteMaxDecodedCborBytes + 1;
-    CHECK_THROWS_AS(Cwt::validateCwt(token, hmac, loose),
-                    InvalidParseLimitsError);
-    CHECK_THROWS_AS(Cwt::decodeHeader(token, loose), InvalidParseLimitsError);
+    CHECK_THROWS_AS(CwtVerifier(hmac, loose), InvalidParseLimitsError);
+    CHECK_THROWS_AS(
+        MultiSignedCwtVerifier({std::make_shared<Es256Algorithm>()},
+                               MultiSignaturePolicy::RequireAll, loose),
+        InvalidParseLimitsError);
+    CHECK_THROWS_AS((void)peekCwtHeader(token, loose), InvalidParseLimitsError);
   }
 
   TEST_CASE("A token with an ML-DSA-65-sized signature exceeds the ceiling") {
@@ -242,14 +246,15 @@ TEST_SUITE("Public ParseLimits configuration") {
     // signature plus a small claim set is over the 3,200-byte decoded
     // ceiling, so no ParseLimits can admit it. Raising the ceiling for
     // post-quantum tokens changes this test, deliberately.
-    Mldsa65SizedAlgorithm pq;
-    const auto token = Cwt(ALG_PS256, CatToken().withIssuer("issuer"))
-                           .createCwt(CwtMode::Signed, pq);
+    auto pq = std::make_shared<Mldsa65SizedAlgorithm>();
+    const auto token = issueCwt(CatToken().withIssuer("issuer"), *pq);
+    CHECK(token.front() == 0xd2);  // COSE_Sign1
     CHECK(token.size() > Mldsa65SizedAlgorithm::kSignatureBytes);
     CHECK(token.size() > kAbsoluteMaxDecodedCborBytes);
-    CHECK_THROWS_AS(Cwt::validateCwt(token, pq), InvalidCborError);
+    CHECK(CwtVerifier(pq).verify(token).error() == CwtRejection::TooLarge);
     ParseLimits widest = ParseLimits::defaults();
     widest.max_decoded_cbor_bytes = kAbsoluteMaxDecodedCborBytes;
-    CHECK_THROWS_AS(Cwt::validateCwt(token, pq, widest), InvalidCborError);
+    CHECK(CwtVerifier(pq, widest).verify(token).error() ==
+          CwtRejection::TooLarge);
   }
 }

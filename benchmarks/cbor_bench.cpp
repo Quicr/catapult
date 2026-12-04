@@ -99,10 +99,9 @@ static CatToken CreateComplexToken() {
 // CBOR Encoding Benchmarks
 static void BM_CBOR_Encode_Simple(benchmark::State& state) {
     auto token = CreateSimpleToken();
-    Cwt cwt(ALG_HMAC256_256, token);
     
     for (auto _ : state) {
-        auto encoded = cwt.encodePayload();
+        auto encoded = encodeClaims(token);
         benchmark::DoNotOptimize(encoded);
     }
 }
@@ -110,10 +109,9 @@ BENCHMARK(BM_CBOR_Encode_Simple);
 
 static void BM_CBOR_Encode_Medium(benchmark::State& state) {
     auto token = CreateMediumToken();
-    Cwt cwt(ALG_ES256, token);
     
     for (auto _ : state) {
-        auto encoded = cwt.encodePayload();
+        auto encoded = encodeClaims(token);
         benchmark::DoNotOptimize(encoded);
     }
 }
@@ -121,10 +119,9 @@ BENCHMARK(BM_CBOR_Encode_Medium);
 
 static void BM_CBOR_Encode_Complex(benchmark::State& state) {
     auto token = CreateComplexToken();
-    Cwt cwt(ALG_ES256, token);
     
     for (auto _ : state) {
-        auto encoded = cwt.encodePayload();
+        auto encoded = encodeClaims(token);
         benchmark::DoNotOptimize(encoded);
     }
 }
@@ -133,11 +130,10 @@ BENCHMARK(BM_CBOR_Encode_Complex);
 // CBOR Decoding Benchmarks
 static void BM_CBOR_Decode_Simple(benchmark::State& state) {
     auto token = CreateSimpleToken();
-    Cwt cwt(ALG_HMAC256_256, token);
-    auto encoded = cwt.encodePayload();
+    auto encoded = encodeClaims(token);
     
     for (auto _ : state) {
-        auto decoded = Cwt::decodePayload(encoded);
+        auto decoded = decodeClaims(encoded);
         benchmark::DoNotOptimize(decoded);
     }
 }
@@ -146,12 +142,11 @@ BENCHMARK(BM_CBOR_Decode_Simple);
 // The same decode reusing a recycled token's buffers (ClaimBuffers).
 static void BM_CBOR_Decode_Simple_Recycled(benchmark::State& state) {
     auto token = CreateSimpleToken();
-    Cwt cwt(ALG_HMAC256_256, token);
-    auto encoded = cwt.encodePayload();
+    auto encoded = encodeClaims(token);
     ClaimBuffers buffers;
 
     for (auto _ : state) {
-        auto decoded = Cwt::decodePayload(encoded, buffers);
+        auto decoded = decodeClaims(encoded, buffers);
         benchmark::DoNotOptimize(decoded);
         buffers.recycle(std::move(decoded));
     }
@@ -160,11 +155,10 @@ BENCHMARK(BM_CBOR_Decode_Simple_Recycled);
 
 static void BM_CBOR_Decode_Medium(benchmark::State& state) {
     auto token = CreateMediumToken();
-    Cwt cwt(ALG_ES256, token);
-    auto encoded = cwt.encodePayload();
+    auto encoded = encodeClaims(token);
     
     for (auto _ : state) {
-        auto decoded = Cwt::decodePayload(encoded);
+        auto decoded = decodeClaims(encoded);
         benchmark::DoNotOptimize(decoded);
     }
 }
@@ -172,11 +166,10 @@ BENCHMARK(BM_CBOR_Decode_Medium);
 
 static void BM_CBOR_Decode_Complex(benchmark::State& state) {
     auto token = CreateComplexToken();
-    Cwt cwt(ALG_ES256, token);
-    auto encoded = cwt.encodePayload();
+    auto encoded = encodeClaims(token);
     
     for (auto _ : state) {
-        auto decoded = Cwt::decodePayload(encoded);
+        auto decoded = decodeClaims(encoded);
         benchmark::DoNotOptimize(decoded);
     }
 }
@@ -184,12 +177,11 @@ BENCHMARK(BM_CBOR_Decode_Complex);
 
 static void BM_CBOR_Decode_Complex_Recycled(benchmark::State& state) {
     auto token = CreateComplexToken();
-    Cwt cwt(ALG_ES256, token);
-    auto encoded = cwt.encodePayload();
+    auto encoded = encodeClaims(token);
     ClaimBuffers buffers;
 
     for (auto _ : state) {
-        auto decoded = Cwt::decodePayload(encoded, buffers);
+        auto decoded = decodeClaims(encoded, buffers);
         benchmark::DoNotOptimize(decoded);
         buffers.recycle(std::move(decoded));
     }
@@ -199,11 +191,10 @@ BENCHMARK(BM_CBOR_Decode_Complex_Recycled);
 // CBOR Roundtrip Benchmarks
 static void BM_CBOR_Roundtrip_Simple(benchmark::State& state) {
     auto token = CreateSimpleToken();
-    Cwt cwt(ALG_HMAC256_256, token);
     
     for (auto _ : state) {
-        auto encoded = cwt.encodePayload();
-        auto decoded = Cwt::decodePayload(encoded);
+        auto encoded = encodeClaims(token);
+        auto decoded = decodeClaims(encoded);
         benchmark::DoNotOptimize(decoded);
     }
 }
@@ -211,11 +202,10 @@ BENCHMARK(BM_CBOR_Roundtrip_Simple);
 
 static void BM_CBOR_Roundtrip_Medium(benchmark::State& state) {
     auto token = CreateMediumToken();
-    Cwt cwt(ALG_ES256, token);
     
     for (auto _ : state) {
-        auto encoded = cwt.encodePayload();
-        auto decoded = Cwt::decodePayload(encoded);
+        auto encoded = encodeClaims(token);
+        auto decoded = decodeClaims(encoded);
         benchmark::DoNotOptimize(decoded);
     }
 }
@@ -223,57 +213,14 @@ BENCHMARK(BM_CBOR_Roundtrip_Medium);
 
 static void BM_CBOR_Roundtrip_Complex(benchmark::State& state) {
     auto token = CreateComplexToken();
-    Cwt cwt(ALG_ES256, token);
     
     for (auto _ : state) {
-        auto encoded = cwt.encodePayload();
-        auto decoded = Cwt::decodePayload(encoded);
+        auto encoded = encodeClaims(token);
+        auto decoded = decodeClaims(encoded);
         benchmark::DoNotOptimize(decoded);
     }
 }
 BENCHMARK(BM_CBOR_Roundtrip_Complex);
-
-// Algorithm-specific CBOR Benchmarks
-static void BM_CBOR_ByAlgorithm_Encode(benchmark::State& state) {
-    const int algorithm = state.range(0); // 0=HMAC, 1=ES256
-    auto token = CreateMediumToken();
-
-    int64_t alg_id;
-    switch (algorithm) {
-        case 0: alg_id = ALG_HMAC256_256; break;
-        case 1: alg_id = ALG_ES256; break;
-        default: alg_id = ALG_HMAC256_256; break;
-    }
-
-    Cwt cwt(alg_id, token);
-
-    for (auto _ : state) {
-        auto encoded = cwt.encodePayload();
-        benchmark::DoNotOptimize(encoded);
-    }
-}
-BENCHMARK(BM_CBOR_ByAlgorithm_Encode)->DenseRange(0, 1);
-
-static void BM_CBOR_ByAlgorithm_Decode(benchmark::State& state) {
-    const int algorithm = state.range(0); // 0=HMAC, 1=ES256
-    auto token = CreateMediumToken();
-
-    int64_t alg_id;
-    switch (algorithm) {
-        case 0: alg_id = ALG_HMAC256_256; break;
-        case 1: alg_id = ALG_ES256; break;
-        default: alg_id = ALG_HMAC256_256; break;
-    }
-
-    Cwt cwt(alg_id, token);
-    auto encoded = cwt.encodePayload();
-
-    for (auto _ : state) {
-        auto decoded = Cwt::decodePayload(encoded);
-        benchmark::DoNotOptimize(decoded);
-    }
-}
-BENCHMARK(BM_CBOR_ByAlgorithm_Decode)->DenseRange(0, 1);
 
 // Size Analysis Benchmark
 static void BM_CBOR_SizeAnalysis(benchmark::State& state) {
@@ -281,14 +228,11 @@ static void BM_CBOR_SizeAnalysis(benchmark::State& state) {
     auto medium_token = CreateMediumToken();
     auto complex_token = CreateComplexToken();
     
-    Cwt simple_cwt(ALG_HMAC256_256, simple_token);
-    Cwt medium_cwt(ALG_ES256, medium_token);
-    Cwt complex_cwt(ALG_ES256, complex_token);
     
     // Pre-calculate sizes for analysis
-    auto simple_size = simple_cwt.encodePayload().size();
-    auto medium_size = medium_cwt.encodePayload().size();
-    auto complex_size = complex_cwt.encodePayload().size();
+    auto simple_size = encodeClaims(simple_token).size();
+    auto medium_size = encodeClaims(medium_token).size();
+    auto complex_size = encodeClaims(complex_token).size();
     
     // Output size information
     static bool size_logged = false;
@@ -307,13 +251,13 @@ static void BM_CBOR_SizeAnalysis(benchmark::State& state) {
         std::vector<uint8_t> encoded;
         switch (token_type) {
             case 0:
-                encoded = simple_cwt.encodePayload();
+                encoded = encodeClaims(simple_token);
                 break;
             case 1:
-                encoded = medium_cwt.encodePayload();
+                encoded = encodeClaims(medium_token);
                 break;
             case 2:
-                encoded = complex_cwt.encodePayload();
+                encoded = encodeClaims(complex_token);
                 break;
         }
         benchmark::DoNotOptimize(encoded.size());

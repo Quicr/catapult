@@ -13,6 +13,7 @@
 #include "catapult/error.hpp"
 #include "catapult/token.hpp"
 #include "catapult/validator.hpp"
+#include "test_support.hpp"
 
 #include <openssl/bn.h>
 #include <openssl/ec.h>
@@ -169,7 +170,7 @@ TEST_CASE("CBOR payloads decode where the schema is implemented") {
     auto& v = arr[0];
     REQUIRE(v["id"] == "cbor_issuer_only");
     auto bytes = hexToBytes(v["payload_cbor_hex"].get<std::string>());
-    auto token = Cwt::decodePayload(bytes);
+    auto token = decodeClaims(bytes);
     CHECK(token.core.iss == "https://auth.example.com");
   }
 
@@ -177,7 +178,7 @@ TEST_CASE("CBOR payloads decode where the schema is implemented") {
     auto& v = arr[1];
     REQUIRE(v["id"] == "cbor_core_claims");
     auto bytes = hexToBytes(v["payload_cbor_hex"].get<std::string>());
-    auto token = Cwt::decodePayload(bytes);
+    auto token = decodeClaims(bytes);
     CHECK(token.core.iss == "https://auth.example.com");
     REQUIRE(token.core.aud.has_value());
     CHECK(token.core.aud->size() == 1);
@@ -193,7 +194,7 @@ TEST_CASE("CBOR payloads decode where the schema is implemented") {
   SUBCASE("cbor_cat_version_uri decodes catu") {
     auto& v = arr[2];
     REQUIRE(v["id"] == "cbor_cat_version_uri");
-    auto token = Cwt::decodePayload(hexToBytes(v["payload_cbor_hex"].get<std::string>()));
+    auto token = decodeClaims(hexToBytes(v["payload_cbor_hex"].get<std::string>()));
     REQUIRE(token.cat.catu.has_value());
     CHECK(token.cat.catu->components.at(1).type == UriMatchType::Exact);
   }
@@ -202,13 +203,13 @@ TEST_CASE("CBOR payloads decode where the schema is implemented") {
     auto& v = arr[3];
     REQUIRE(v["id"] == "cbor_network_identifiers");
     auto bytes = hexToBytes(v["payload_cbor_hex"].get<std::string>());
-    CHECK_THROWS(Cwt::decodePayload(bytes));
+    CHECK_THROWS(decodeClaims(bytes));
   }
 
   SUBCASE("cbor_uri_match_rules decodes catu") {
     auto& v = arr[5];
     REQUIRE(v["id"] == "cbor_uri_match_rules");
-    auto token = Cwt::decodePayload(hexToBytes(v["payload_cbor_hex"].get<std::string>()));
+    auto token = decodeClaims(hexToBytes(v["payload_cbor_hex"].get<std::string>()));
     REQUIRE(token.cat.catu.has_value());
     CHECK(token.cat.catu->components.at(3).type == UriMatchType::Prefix);
   }
@@ -244,7 +245,7 @@ TEST_CASE("HMAC-SHA256 MAC0 tag matches independent reference") {
 
 // Full-token validation via the public entry point. This is the interop
 // contract that matters most: given the base64url-encoded COSE bytes the
-// draft publishes, `validateCwt` must accept the token, reject a wrong key,
+// draft publishes, `CwtVerifier` must accept the token, reject a wrong key,
 // and expose the decoded core claims. The COSE-tag unwrap in src/cwt.cpp
 // (introduced alongside this test file) is what makes the tagged tokens
 // from PR #47 acceptable.
@@ -258,20 +259,18 @@ TEST_CASE("token_hmac_minimal validates end-to-end") {
   auto tokenBytes = base64UrlDecode(v["cose_b64"].get<std::string>());
   CHECK(bytesToHex(tokenBytes) == v["cose_hex"].get<std::string>());
 
-  auto cwt = Cwt::validateCwt(tokenBytes, hmac);
-  auto token = cwt.payload;
+  auto cwt = test::verifyWith(hmac, tokenBytes).value();
+  auto token = cwt.claims;
   CHECK(token.core.iss == "https://auth.example.com");
   REQUIRE(token.core.aud.has_value());
   CHECK((*token.core.aud)[0] == "https://relay.example.com");
   CHECK(token.core.exp == 1700086400);
 
-  // Same token, wrong key — MAC verification must fail. The catapult path
-  // surfaces MAC mismatches as CryptoError (see cwt.cpp: "COSE_Mac0 tag
-  // verification failed"), so anchor on that base class rather than the
-  // signature-specific subclass.
+  // Same token, wrong key — MAC verification must fail.
   std::vector<uint8_t> wrongKey(32, 0xff);
   HmacSha256Algorithm wrong(wrongKey);
-  CHECK_THROWS_AS(Cwt::validateCwt(tokenBytes, wrong), CryptoError);
+  CHECK(test::verifyWith(wrong, tokenBytes).error() ==
+        CwtRejection::BadSignature);
 }
 
 // ES256 token: the reference vector was produced deterministically per RFC
@@ -287,8 +286,8 @@ TEST_CASE("token_es256 validates end-to-end") {
   Es256Algorithm es256(derPub);  // verify-only constructor
 
   auto tokenBytes = base64UrlDecode(v["cose_b64"].get<std::string>());
-  auto cwt = Cwt::validateCwt(tokenBytes, es256);
-  auto token = cwt.payload;
+  auto cwt = test::verifyWith(es256, tokenBytes).value();
+  auto token = cwt.claims;
   CHECK(token.core.iss == "https://auth.example.com");
   REQUIRE(token.core.aud.has_value());
   CHECK((*token.core.aud)[0] == "https://moq-relay.example.com");
@@ -319,8 +318,8 @@ TEST_CASE("Validation vectors reach the draft-specified outcome") {
     REQUIRE(v["id"] == "valid_basic");
     HmacSha256Algorithm hmac(stdKey);
     auto tokenBytes = base64UrlDecode(v["token"].get<std::string>());
-    auto cwt = Cwt::validateCwt(tokenBytes, hmac);
-    CHECK(cwt.payload.core.iss == "https://auth.example.com");
+    auto cwt = test::verifyWith(hmac, tokenBytes).value();
+    CHECK(cwt.claims.core.iss == "https://auth.example.com");
     // Validation would fail under wallclock now (exp is in the past); crypto
     // and structural decode is what this subcase asserts.
   }
@@ -330,9 +329,9 @@ TEST_CASE("Validation vectors reach the draft-specified outcome") {
     REQUIRE(v["id"] == "invalid_expired");
     HmacSha256Algorithm hmac(stdKey);
     auto tokenBytes = base64UrlDecode(v["token"].get<std::string>());
-    auto cwt = Cwt::validateCwt(tokenBytes, hmac);
+    auto cwt = test::verifyWith(hmac, tokenBytes).value();
     CatTokenValidator validator;
-    CHECK_THROWS_AS(validator.validate(cwt.payload), TokenExpiredError);
+    CHECK_THROWS_AS(validator.validate(cwt.claims), TokenExpiredError);
   }
 
   SUBCASE("invalid_not_yet_valid: either not-yet-valid or expired at now") {
@@ -340,14 +339,14 @@ TEST_CASE("Validation vectors reach the draft-specified outcome") {
     REQUIRE(v["id"] == "invalid_not_yet_valid");
     HmacSha256Algorithm hmac(stdKey);
     auto tokenBytes = base64UrlDecode(v["token"].get<std::string>());
-    auto cwt = Cwt::validateCwt(tokenBytes, hmac);
+    auto cwt = test::verifyWith(hmac, tokenBytes).value();
     CatTokenValidator validator;
     // The vector's nbf/exp are both in 2023 (relative to reference_time
     // 1700000000). Under wallclock now, `exp` fires first, so the semantic
     // outcome that survives clock-injection unavailability is "some
     // temporal claim rejected the token". Either error is a valid interop
     // rejection.
-    CHECK_THROWS_AS(validator.validate(cwt.payload), CatError);
+    CHECK_THROWS_AS(validator.validate(cwt.claims), CatError);
   }
 
   SUBCASE("invalid_wrong_issuer raises InvalidIssuerError") {
@@ -359,14 +358,14 @@ TEST_CASE("Validation vectors reach the draft-specified outcome") {
     REQUIRE(v["id"] == "invalid_wrong_issuer");
     HmacSha256Algorithm hmac(stdKey);
     auto tokenBytes = base64UrlDecode(v["token"].get<std::string>());
-    auto cwt = Cwt::validateCwt(tokenBytes, hmac);
+    auto cwt = test::verifyWith(hmac, tokenBytes).value();
     // Strip the (already-past) exp so the issuer check is the sole failure
     // mode the wallclock-dependent path can hit.
-    cwt.payload.core.exp.reset();
-    cwt.payload.core.nbf.reset();
+    cwt.claims.core.exp.reset();
+    cwt.claims.core.nbf.reset();
     CatTokenValidator validator;
     validator.withExpectedIssuers({"https://auth.example.com"});
-    CHECK_THROWS_AS(validator.validate(cwt.payload), InvalidIssuerError);
+    CHECK_THROWS_AS(validator.validate(cwt.claims), InvalidIssuerError);
   }
 
   SUBCASE("invalid_wrong_audience raises InvalidAudienceError") {
@@ -374,24 +373,22 @@ TEST_CASE("Validation vectors reach the draft-specified outcome") {
     REQUIRE(v["id"] == "invalid_wrong_audience");
     HmacSha256Algorithm hmac(stdKey);
     auto tokenBytes = base64UrlDecode(v["token"].get<std::string>());
-    auto cwt = Cwt::validateCwt(tokenBytes, hmac);
-    cwt.payload.core.exp.reset();
-    cwt.payload.core.nbf.reset();
+    auto cwt = test::verifyWith(hmac, tokenBytes).value();
+    cwt.claims.core.exp.reset();
+    cwt.claims.core.nbf.reset();
     CatTokenValidator validator;
     validator.withExpectedIssuers({"https://auth.example.com"})
         .withExpectedAudiences({"https://relay.example.com"});
-    CHECK_THROWS_AS(validator.validate(cwt.payload), InvalidAudienceError);
+    CHECK_THROWS_AS(validator.validate(cwt.claims), InvalidAudienceError);
   }
 
   SUBCASE("invalid_tampered_signature: MAC verify fails") {
-    // catapult raises CryptoError on MAC0 mismatch — assert the base class
-    // that covers both CryptoError and SignatureVerificationError so future
-    // subclassing doesn't break the interop guarantee.
     auto& v = arr[5];
     REQUIRE(v["id"] == "invalid_tampered_signature");
     HmacSha256Algorithm hmac(stdKey);
     auto tokenBytes = base64UrlDecode(v["token"].get<std::string>());
-    CHECK_THROWS_AS(Cwt::validateCwt(tokenBytes, hmac), CryptoError);
+    CHECK(test::verifyWith(hmac, tokenBytes).error() ==
+          CwtRejection::BadSignature);
   }
 
   SUBCASE("invalid_wrong_key: MAC verify fails") {
@@ -401,14 +398,13 @@ TEST_CASE("Validation vectors reach the draft-specified outcome") {
         hexToBytes(v["validation"]["wrong_key_hex"].get<std::string>());
     HmacSha256Algorithm wrong(wrongKey);
     auto tokenBytes = base64UrlDecode(v["token"].get<std::string>());
-    CHECK_THROWS_AS(Cwt::validateCwt(tokenBytes, wrong), CryptoError);
+    CHECK(test::verifyWith(wrong, tokenBytes).error() ==
+          CwtRejection::BadSignature);
   }
 
   SUBCASE("invalid_algorithm_mismatch: MAC0 token rejected by ES256 verifier") {
-    // Token is COSE_Mac0 (tag 17, alg 5) but verifier holds ES256 (alg -7).
-    // validateCwt dispatches by array shape and algorithm — a MAC0 token
-    // passed with a signature algorithm must not be accepted, whether the
-    // rejection surfaces as InvalidTokenFormatError or CryptoError.
+    // Token is COSE_Mac0 (tag 17, alg 5) but verifier holds ES256 (alg -7):
+    // rejected on the algorithm, before any crypto.
     auto& v = arr[7];
     REQUIRE(v["id"] == "invalid_algorithm_mismatch");
     // Real P-256 public key from the ES256 test vector — a dummy 0x02.../0x03...
@@ -418,7 +414,8 @@ TEST_CASE("Validation vectors reach the draft-specified outcome") {
     auto derPub = buildDerPublicKey(x, y);
     Es256Algorithm es256(derPub);
     auto tokenBytes = base64UrlDecode(v["token"].get<std::string>());
-    CHECK_THROWS_AS(Cwt::validateCwt(tokenBytes, es256), CatError);
+    CHECK(test::verifyWith(es256, tokenBytes).error() ==
+          CwtRejection::AlgorithmMismatch);
   }
 }
 

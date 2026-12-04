@@ -54,9 +54,8 @@ int main() {
   token.withMoqtRevalidationInterval(std::chrono::minutes{30});
 
   // Create signed CWT
-  Cwt cwt(ALG_ES256, token);
-  cwt.withKeyId("auth-server-key-2024");
-  std::string signed_token = cwt.createCwtBase64(CwtMode::Signed, signer);
+  std::string signed_token =
+      issueCwtBase64(token, signer, {.kid = "auth-server-key-2024"});
 
   std::cout << "Issued token:\n" << signed_token << "\n\n";
   std::cout << "Token length: " << signed_token.size() << " bytes\n";

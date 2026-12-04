@@ -8,7 +8,7 @@
  *                --proof proof.b64
  *
  * Runs the same two steps a relay runs: COSE signature / MAC verification
- * (`Cwt::validateCwt`) and then every semantic check in
+ * (`CwtVerifier`) and then every semantic check in
  * `CatTokenValidator::intoValidated`. Exit status: 0 valid, 1 invalid,
  * 2 bad usage or unreadable input. Run with `--help` for every option.
  */
@@ -224,6 +224,7 @@ struct Report {
 };
 
 std::string errorType(const std::exception& e) {
+  if (dynamic_cast<const CwtRejectedError*>(&e)) return "CwtRejectedError";
   if (dynamic_cast<const SignatureVerificationError*>(&e))
     return "SignatureVerificationError";
   if (dynamic_cast<const TokenExpiredError*>(&e)) return "TokenExpiredError";
@@ -418,7 +419,7 @@ int main(int argc, char* argv[]) {
   report.stage = "header";
   std::optional<int64_t> header_alg;
   try {
-    CwtHeader h = Cwt::decodeHeader(token);
+    CwtHeader h = peekCwtHeader(token).value();
     header_alg = h.alg;
     report.header["alg"] = algName(h.alg);
     if (h.kid) report.header["kid"] = *h.kid;
@@ -434,7 +435,7 @@ int main(int argc, char* argv[]) {
       std::optional<uint64_t> tag;
       auto payload = unverifiedPayload(token, tag);
       report.header["envelope"] = envelopeName(tag);
-      CatToken claims = Cwt::decodePayload(payload);
+      CatToken claims = decodeClaims(payload);
       json_serialization::to_json(report.claims, claims);
       report.warnings.push_back(
           "--decode-only: signature and claims were NOT checked");
@@ -496,10 +497,13 @@ int main(int argc, char* argv[]) {
       std::cerr << "error: " << e.what() << "\n";
       return 2;
     }
-    Cwt cwt = Cwt::validateCwt(token, *verifier);
+    VerifiedCwt cwt = CwtVerifier(std::shared_ptr<const CryptographicAlgorithm>(
+                                      std::move(verifier)))
+                          .verify(token)
+                          .value();
     report.checks.push_back(algName(use_alg) + " " +
                             (use_alg == ALG_HMAC256_256 ? "MAC" : "signature"));
-    json_serialization::to_json(report.claims, cwt.payload);
+    json_serialization::to_json(report.claims, cwt.claims);
     report.claims_verified = true;
     if (signature_only) {
       report.warnings.push_back(
@@ -558,16 +562,16 @@ int main(int argc, char* argv[]) {
       report.checks.push_back(
           "moqt scope for " + std::string(moqt_actions::action_name(*action)) +
           (ns ? " " + *ns : "") + (track ? " / " + *track : ""));
-    } else if (cwt.payload.extended.getMoqtClaimsReadOnly()) {
+    } else if (cwt.claims.extended.getMoqtClaimsReadOnly()) {
       validator.withMoqtScopeContextOptional(true);
       report.warnings.push_back(
           "moqt scopes not checked (no --action / --namespace / --track)");
     }
 
-    bool bound = cwt.payload.dpop.cnf.has_value();
+    bool bound = cwt.claims.dpop.cnf.has_value();
     if (bound && skip_dpop) {
-      cwt.payload.dpop.cnf.reset();
-      cwt.payload.dpop.catdpop.reset();
+      cwt.claims.dpop.cnf.reset();
+      cwt.claims.dpop.catdpop.reset();
       report.warnings.push_back(
           "token is DPoP-bound (cnf) but --skip-dpop ignored the binding");
     } else if (bound) {
@@ -581,7 +585,7 @@ int main(int argc, char* argv[]) {
     }
 
     ValidatedCatToken validated =
-        validator.intoValidated(std::move(cwt.payload), ctx);
+        validator.intoValidated(std::move(cwt.claims), ctx);
     report.valid = true;
     report.stage = "done";
   } catch (const std::exception& e) {

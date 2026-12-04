@@ -102,9 +102,7 @@ std::vector<uint8_t> issue_token(const DpopProofSigner& client,
   catdpop.honor_jti = true;
   token.withDpopClaim(std::move(catdpop));
 
-  Cwt cwt(ALG_ES256, token);
-  cwt.withKeyId("issuer-key-2026");
-  return cwt.createCwt(CwtMode::Signed, issuer_signer);
+  return issueCwt(token, issuer_signer, {.kid = "issuer-key-2026"});
 }
 
 /**
@@ -113,12 +111,12 @@ std::vector<uint8_t> issue_token(const DpopProofSigner& client,
  *        and shared by every connection.
  */
 struct Relay {
-  const CryptographicAlgorithm& issuer_verifier;
+  CwtVerifier issuer;
   std::shared_ptr<DpopProofValidator> dpop;
   CatTokenValidator validator;
 
-  explicit Relay(const CryptographicAlgorithm& verifier)
-      : issuer_verifier(verifier),
+  explicit Relay(std::shared_ptr<const CryptographicAlgorithm> issuer_key)
+      : issuer(std::move(issuer_key)),
         dpop(std::make_shared<DpopProofValidator>(DpopValidatorConfig{})) {
     validator.withExpectedIssuers({kIssuer})
         .withExpectedAudiences({kRelay})
@@ -140,10 +138,11 @@ struct Relay {
   std::string authorize(std::span<const uint8_t> token_bytes,
                         std::span<const uint8_t> proof,
                         const MoqtRequest& request) const {
+    // 1. Verify the issuer's signature and decode the claims. A bad token
+    //    is reported, not thrown.
+    auto cwt = issuer.verify(token_bytes);
+    if (!cwt) return "token: " + std::string(rejectionToString(cwt.error()));
     try {
-      // 1. Verify the issuer's signature and decode the claims.
-      Cwt cwt = Cwt::validateCwt(token_bytes, issuer_verifier);
-
       // 2. Run every semantic check, DPoP included. `presented_token` must be
       //    the bytes as received so the proof's `ath` can be checked.
       PolicyContext ctx;
@@ -155,7 +154,7 @@ struct Relay {
       ctx.request_time = std::chrono::system_clock::now();
 
       const ValidatedCatToken validated =
-          validator.intoValidated(std::move(cwt.payload), ctx);
+          validator.intoValidated(std::move(cwt->claims), ctx);
       if (auto reval = validated.revalidationInterval()) {
         std::cout
             << "      (revalidate within "
@@ -182,7 +181,7 @@ int run_demo(int64_t alg_id) {
     auto [issuer_private, issuer_public] =
         Es256Algorithm::generateSecureKeyPair();
     Es256Algorithm issuer_signer(issuer_private, issuer_public);
-    Es256Algorithm issuer_verifier(issuer_public);
+    auto issuer_verifier = std::make_shared<Es256Algorithm>(issuer_public);
 
     // 1. Client generates its DPoP key pair and registers the public key
     //    (or its thumbprint) with the issuer during authentication.

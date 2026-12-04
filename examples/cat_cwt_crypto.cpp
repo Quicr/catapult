@@ -153,24 +153,21 @@ void perform_hmac_operation(const CatToken& token, bool single_key) {
               << bytes_to_hex(std::vector<uint8_t>(key1.begin(), key1.end()))
               << "\n";
 
-    HmacSha256Algorithm hmac_algo(key1);
-
-    // Create CWT
-    Cwt cwt(ALG_HMAC256_256, token);
+    auto hmac_algo = std::make_shared<HmacSha256Algorithm>(key1);
 
     if (single_key) {
       // Single MAC
-      std::string mac_cwt = cwt.createCwtBase64(CwtMode::MACed, hmac_algo);
+      std::string mac_cwt = issueCwtBase64(token, *hmac_algo);
       std::cout << "Single MAC CWT (Base64): " << mac_cwt << "\n";
       std::cout << "Single MAC CWT (Hex): "
                 << bytes_to_hex(base64UrlDecode(mac_cwt)) << "\n";
 
       // Verify
-      auto verified_cwt = Cwt::validateCwtBase64(mac_cwt, hmac_algo);
+      auto verified_cwt = CwtVerifier(hmac_algo).verifyBase64(mac_cwt).value();
       std::cout << "MAC Verification: SUCCESS\n";
       std::cout << "Verified Token Issuer: "
-                << (verified_cwt.payload.core.iss.has_value()
-                        ? *verified_cwt.payload.core.iss
+                << (verified_cwt.claims.core.iss.has_value()
+                        ? *verified_cwt.claims.core.iss
                         : "none")
                 << "\n";
     } else {
@@ -181,10 +178,10 @@ void perform_hmac_operation(const CatToken& token, bool single_key) {
                 << bytes_to_hex(std::vector<uint8_t>(key2.begin(), key2.end()))
                 << "\n";
 
-      HmacSha256Algorithm hmac_algo2(key2);
+      auto hmac_algo2 = std::make_shared<HmacSha256Algorithm>(key2);
 
-      std::string mac_cwt1 = cwt.createCwtBase64(CwtMode::MACed, hmac_algo);
-      std::string mac_cwt2 = cwt.createCwtBase64(CwtMode::MACed, hmac_algo2);
+      std::string mac_cwt1 = issueCwtBase64(token, *hmac_algo);
+      std::string mac_cwt2 = issueCwtBase64(token, *hmac_algo2);
 
       std::cout << "Multiple MAC CWT 1 (Base64): " << mac_cwt1 << "\n";
       std::cout << "Multiple MAC CWT 1 (Hex): "
@@ -194,8 +191,10 @@ void perform_hmac_operation(const CatToken& token, bool single_key) {
                 << bytes_to_hex(base64UrlDecode(mac_cwt2)) << "\n";
 
       // Verify both
-      auto verified_cwt1 = Cwt::validateCwtBase64(mac_cwt1, hmac_algo);
-      auto verified_cwt2 = Cwt::validateCwtBase64(mac_cwt2, hmac_algo2);
+      auto verified_cwt1 =
+          CwtVerifier(hmac_algo).verifyBase64(mac_cwt1).value();
+      auto verified_cwt2 =
+          CwtVerifier(hmac_algo2).verifyBase64(mac_cwt2).value();
       std::cout << "Multiple MAC Verification: SUCCESS\n";
     }
 
@@ -222,23 +221,21 @@ void perform_sign_operation(const CatToken& token, bool single_signer) {
 
     Es256Algorithm sign_algo(private_key1, public_key1);
 
-    // Create CWT
-    Cwt cwt(ALG_ES256, token);
-
     if (single_signer) {
       // Single signature
-      std::string signed_cwt = cwt.createCwtBase64(CwtMode::Signed, sign_algo);
+      std::string signed_cwt = issueCwtBase64(token, sign_algo);
       std::cout << "Single Signature CWT (Base64): " << signed_cwt << "\n";
       std::cout << "Single Signature CWT (Hex): "
                 << bytes_to_hex(base64UrlDecode(signed_cwt)) << "\n";
 
       // Verify with public key only
-      Es256Algorithm verify_algo(public_key1);
-      auto verified_cwt = Cwt::validateCwtBase64(signed_cwt, verify_algo);
+      auto verify_algo = std::make_shared<Es256Algorithm>(public_key1);
+      auto verified_cwt =
+          CwtVerifier(verify_algo).verifyBase64(signed_cwt).value();
       std::cout << "Signature Verification: SUCCESS\n";
       std::cout << "Verified Token Issuer: "
-                << (verified_cwt.payload.core.iss.has_value()
-                        ? *verified_cwt.payload.core.iss
+                << (verified_cwt.claims.core.iss.has_value()
+                        ? *verified_cwt.claims.core.iss
                         : "none")
                 << "\n";
     } else {
@@ -254,9 +251,8 @@ void perform_sign_operation(const CatToken& token, bool single_signer) {
 
       Es256Algorithm sign_algo2(private_key2, public_key2);
 
-      std::string signed_cwt1 = cwt.createCwtBase64(CwtMode::Signed, sign_algo);
-      std::string signed_cwt2 =
-          cwt.createCwtBase64(CwtMode::Signed, sign_algo2);
+      std::string signed_cwt1 = issueCwtBase64(token, sign_algo);
+      std::string signed_cwt2 = issueCwtBase64(token, sign_algo2);
 
       std::cout << "Multiple Signature CWT 1 (Base64): " << signed_cwt1 << "\n";
       std::cout << "Multiple Signature CWT 1 (Hex): "
@@ -266,10 +262,12 @@ void perform_sign_operation(const CatToken& token, bool single_signer) {
                 << bytes_to_hex(base64UrlDecode(signed_cwt2)) << "\n";
 
       // Verify both
-      Es256Algorithm verify_algo1(public_key1);
-      Es256Algorithm verify_algo2(public_key2);
-      auto verified_cwt1 = Cwt::validateCwtBase64(signed_cwt1, verify_algo1);
-      auto verified_cwt2 = Cwt::validateCwtBase64(signed_cwt2, verify_algo2);
+      auto verify_algo1 = std::make_shared<Es256Algorithm>(public_key1);
+      auto verify_algo2 = std::make_shared<Es256Algorithm>(public_key2);
+      auto verified_cwt1 =
+          CwtVerifier(verify_algo1).verifyBase64(signed_cwt1).value();
+      auto verified_cwt2 =
+          CwtVerifier(verify_algo2).verifyBase64(signed_cwt2).value();
       std::cout << "Multiple Signature Verification: SUCCESS\n";
     }
 
@@ -300,20 +298,20 @@ void perform_sign_ps256_operation(const CatToken& token, bool single_signer) {
 
     Ps256Algorithm sign_algo(private_key1, public_key1);
 
-    Cwt cwt(ALG_PS256, token);
-
     if (single_signer) {
-      std::string signed_cwt = cwt.createCwtBase64(CwtMode::Signed, sign_algo);
+      std::string signed_cwt = issueCwtBase64(token, sign_algo);
       std::cout << "Single Signature CWT (Base64): " << signed_cwt << "\n";
       std::cout << "Single Signature CWT ("
                 << base64UrlDecode(signed_cwt).size() << " bytes CBOR)\n";
 
-      Ps256Algorithm verify_algo(public_key1);  // verify-only
-      auto verified_cwt = Cwt::validateCwtBase64(signed_cwt, verify_algo);
+      auto verify_algo =
+          std::make_shared<Ps256Algorithm>(public_key1);  // verify-only
+      auto verified_cwt =
+          CwtVerifier(verify_algo).verifyBase64(signed_cwt).value();
       std::cout << "Signature Verification: SUCCESS\n";
       std::cout << "Verified Token Issuer: "
-                << (verified_cwt.payload.core.iss.has_value()
-                        ? *verified_cwt.payload.core.iss
+                << (verified_cwt.claims.core.iss.has_value()
+                        ? *verified_cwt.claims.core.iss
                         : "none")
                 << "\n";
     } else {
@@ -325,17 +323,18 @@ void perform_sign_ps256_operation(const CatToken& token, bool single_signer) {
 
       Ps256Algorithm sign_algo2(private_key2, public_key2);
 
-      std::string signed_cwt1 = cwt.createCwtBase64(CwtMode::Signed, sign_algo);
-      std::string signed_cwt2 =
-          cwt.createCwtBase64(CwtMode::Signed, sign_algo2);
+      std::string signed_cwt1 = issueCwtBase64(token, sign_algo);
+      std::string signed_cwt2 = issueCwtBase64(token, sign_algo2);
 
       std::cout << "Multiple Signature CWT 1 (Base64): " << signed_cwt1 << "\n";
       std::cout << "Multiple Signature CWT 2 (Base64): " << signed_cwt2 << "\n";
 
-      Ps256Algorithm verify_algo1(public_key1);
-      Ps256Algorithm verify_algo2(public_key2);
-      auto verified_cwt1 = Cwt::validateCwtBase64(signed_cwt1, verify_algo1);
-      auto verified_cwt2 = Cwt::validateCwtBase64(signed_cwt2, verify_algo2);
+      auto verify_algo1 = std::make_shared<Ps256Algorithm>(public_key1);
+      auto verify_algo2 = std::make_shared<Ps256Algorithm>(public_key2);
+      auto verified_cwt1 =
+          CwtVerifier(verify_algo1).verifyBase64(signed_cwt1).value();
+      auto verified_cwt2 =
+          CwtVerifier(verify_algo2).verifyBase64(signed_cwt2).value();
       std::cout << "Multiple Signature Verification: SUCCESS\n";
     }
 
@@ -360,26 +359,23 @@ void perform_encrypt_operation(const CatToken& token, bool single_recipient) {
               << "\n";
     std::cout << "AES IV 1: " << bytes_to_hex(iv1) << "\n";
 
-    AesGcmAlgorithm aes_algo(key1, ALG_A256GCM);
-
-    // Create CWT
-    Cwt cwt(ALG_A256GCM, token);
+    auto aes_algo = std::make_shared<AesGcmAlgorithm>(key1, ALG_A256GCM);
 
     if (single_recipient) {
       // Single recipient
-      std::string encrypted_cwt =
-          cwt.createCwtBase64(CwtMode::Encrypted, aes_algo);
+      std::string encrypted_cwt = issueCwtBase64(token, *aes_algo);
       std::cout << "Single Recipient Encrypted CWT (Base64): " << encrypted_cwt
                 << "\n";
       std::cout << "Single Recipient Encrypted CWT (Hex): "
                 << bytes_to_hex(base64UrlDecode(encrypted_cwt)) << "\n";
 
       // Decrypt
-      auto decrypted_cwt = Cwt::validateCwtBase64(encrypted_cwt, aes_algo);
+      auto decrypted_cwt =
+          CwtVerifier(aes_algo).verifyBase64(encrypted_cwt).value();
       std::cout << "Decryption: SUCCESS\n";
       std::cout << "Decrypted Token Issuer: "
-                << (decrypted_cwt.payload.core.iss.has_value()
-                        ? *decrypted_cwt.payload.core.iss
+                << (decrypted_cwt.claims.core.iss.has_value()
+                        ? *decrypted_cwt.claims.core.iss
                         : "none")
                 << "\n";
     } else {
@@ -392,12 +388,10 @@ void perform_encrypt_operation(const CatToken& token, bool single_recipient) {
                 << "\n";
       std::cout << "AES IV 2: " << bytes_to_hex(iv2) << "\n";
 
-      AesGcmAlgorithm aes_algo2(key2, ALG_A256GCM);
+      auto aes_algo2 = std::make_shared<AesGcmAlgorithm>(key2, ALG_A256GCM);
 
-      std::string encrypted_cwt1 =
-          cwt.createCwtBase64(CwtMode::Encrypted, aes_algo);
-      std::string encrypted_cwt2 =
-          cwt.createCwtBase64(CwtMode::Encrypted, aes_algo2);
+      std::string encrypted_cwt1 = issueCwtBase64(token, *aes_algo);
+      std::string encrypted_cwt2 = issueCwtBase64(token, *aes_algo2);
 
       std::cout << "Multiple Recipients Encrypted CWT 1 (Base64): "
                 << encrypted_cwt1 << "\n";
@@ -409,8 +403,10 @@ void perform_encrypt_operation(const CatToken& token, bool single_recipient) {
                 << bytes_to_hex(base64UrlDecode(encrypted_cwt2)) << "\n";
 
       // Decrypt both
-      auto decrypted_cwt1 = Cwt::validateCwtBase64(encrypted_cwt1, aes_algo);
-      auto decrypted_cwt2 = Cwt::validateCwtBase64(encrypted_cwt2, aes_algo2);
+      auto decrypted_cwt1 =
+          CwtVerifier(aes_algo).verifyBase64(encrypted_cwt1).value();
+      auto decrypted_cwt2 =
+          CwtVerifier(aes_algo2).verifyBase64(encrypted_cwt2).value();
       std::cout << "Multiple Recipients Decryption: SUCCESS\n";
     }
 

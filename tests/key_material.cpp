@@ -105,11 +105,14 @@ TEST_SUITE("KeyMaterial") {
                        .issuer("auth.example")
                        .expiresIn(std::chrono::minutes(5))
                        .build();
-      const auto bytes =
-          Cwt(signer.alg, token)
-              .createCwt(CwtMode::Signed, *signer.tokenAlgorithm());
-      const auto cwt = Cwt::validateCwt(bytes, *verifier.tokenAlgorithm());
-      CHECK(cwt.payload.core.iss == "auth.example");
+      const auto bytes = issueCwt(token, *signer.tokenAlgorithm());
+      const auto cwt =
+          CwtVerifier(std::shared_ptr<const CryptographicAlgorithm>(
+                          verifier.tokenAlgorithm()))
+              .verify(bytes);
+      REQUIRE(cwt);
+      CHECK(cwt->claims.core.iss == "auth.example");
+      CHECK(cwt->alg == signer.alg);
     }
   }
 

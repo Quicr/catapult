@@ -19,6 +19,7 @@
 #include "catapult/token.hpp"
 #include "catapult/usage_state.hpp"
 #include "catapult/validator.hpp"
+#include "test_support.hpp"
 
 using namespace catapult;
 using namespace std::chrono_literals;
@@ -67,8 +68,8 @@ struct Flow {
       s.honor_jti = true;
       token.dpop.catdpop = s;
     }
-    token_bytes = Cwt(ALG_HMAC256_256, token).createCwt(CwtMode::MACed, issuer_key);
-    decoded = Cwt::validateCwt(token_bytes, issuer_key).payload;
+    token_bytes = issueCwt(token, issuer_key);
+    decoded = CwtVerifier(test::borrow(issuer_key)).verify(token_bytes)->claims;
   }
 
   std::vector<uint8_t> proof(const Req& r) const {
@@ -351,11 +352,11 @@ TEST_SUITE("Relay flow: composite claims") {
 
   TEST_CASE("Composite claims survive the wire") {
     auto t = orToken();
-    auto bytes = Cwt(ALG_HMAC256_256, t).encodePayload();
-    auto decoded = Cwt::decodePayload(bytes);
+    auto bytes = encodeClaims(t);
+    auto decoded = decodeClaims(bytes);
     REQUIRE(decoded.composite.orClaim.has_value());
     CHECK((*decoded.composite.orClaim)->claims.size() == 2);
-    CHECK(Cwt(ALG_HMAC256_256, decoded).encodePayload() == bytes);
+    CHECK(encodeClaims(decoded) == bytes);
   }
 
   TEST_CASE("nor deny-list cannot be bypassed by a missing request context") {
@@ -433,7 +434,7 @@ TEST_SUITE("Relay flow: composite claims") {
     w.array(1);
     w.array(1);
     w.integer(moqt_actions::SUBSCRIBE_NAMESPACE);
-    auto token = Cwt::decodePayload(w.data());
+    auto token = decodeClaims(w.data());
     CatTokenValidator v;
     PolicyContext setup;
     setup.moqt_action = moqt_actions::SETUP;
@@ -465,7 +466,7 @@ TEST_SUITE("Relay flow: composite claims") {
     w.integer(moqt_actions::SETUP);
     w.integer(1);
     w.integer(0);
-    auto token = Cwt::decodePayload(w.data());
+    auto token = decodeClaims(w.data());
     token.withMoqtScope(std::vector<int>{moqt_actions::SETUP});
     CatTokenValidator v;
     PolicyContext setup;
@@ -483,7 +484,7 @@ TEST_SUITE("Relay flow: composite claims") {
       w.map(1);
       w.integer(claim);
       w.integer(1);
-      CHECK_THROWS_AS(Cwt::decodePayload(w.data()), InvalidClaimValueError);
+      CHECK_THROWS_AS(decodeClaims(w.data()), InvalidClaimValueError);
     }
   }
 }

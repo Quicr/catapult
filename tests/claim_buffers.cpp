@@ -16,7 +16,6 @@
 
 #include "catapult/crypto.hpp"
 #include "catapult/cwt.hpp"
-#include "catapult/key_resolver.hpp"
 #include "catapult/moqt_claims.hpp"
 #include "catapult/token.hpp"
 
@@ -38,7 +37,7 @@ Outcome describe(const CatToken& t) {
   o.present = t.presentClaimKeys();
   o.unrecognized = t.unrecognizedClaimKeys();
   try {
-    o.encoded = Cwt(ALG_HMAC256_256, t).encodePayload();
+    o.encoded = encodeClaims(t);
   } catch (const std::exception& e) {
     o.error = std::string("encode: ") + typeid(e).name();
   }
@@ -47,7 +46,7 @@ Outcome describe(const CatToken& t) {
 
 Outcome fresh(const Bytes& in) {
   try {
-    return describe(Cwt::decodePayload(in));
+    return describe(decodeClaims(in));
   } catch (const std::exception& e) {
     return {typeid(e).name(), {}, {}, {}};
   }
@@ -55,7 +54,7 @@ Outcome fresh(const Bytes& in) {
 
 Outcome reused(const Bytes& in, ClaimBuffers& buffers) {
   try {
-    CatToken t = Cwt::decodePayload(in, buffers);
+    CatToken t = decodeClaims(in, buffers);
     Outcome o = describe(t);
     buffers.recycle(std::move(t));
     return o;
@@ -83,9 +82,7 @@ CatToken richToken() {
   return t;
 }
 
-Bytes payload(const CatToken& t) {
-  return Cwt(ALG_HMAC256_256, t).encodePayload();
-}
+Bytes payload(const CatToken& t) { return encodeClaims(t); }
 
 std::vector<Bytes> corpus() {
   std::vector<Bytes> out;
@@ -130,10 +127,10 @@ TEST_SUITE("ClaimBuffers") {
 
   TEST_CASE("Nothing of a recycled token reaches the next one") {
     ClaimBuffers buffers;
-    buffers.recycle(Cwt::decodePayload(payload(richToken())));
+    buffers.recycle(decodeClaims(payload(richToken())));
     CatToken sparse;
     sparse.core.iss = "only";
-    const CatToken t = Cwt::decodePayload(payload(sparse), buffers);
+    const CatToken t = decodeClaims(payload(sparse), buffers);
     CHECK(t.core.iss == "only");
     CHECK_FALSE(t.informational.sub.has_value());
     CHECK_FALSE(t.core.aud.has_value());
@@ -142,43 +139,23 @@ TEST_SUITE("ClaimBuffers") {
     CHECK(t.presentClaimKeys() == std::vector<int64_t>{CLAIM_ISS});
 
     // Shorter values in recycled, longer buffers: no stale tail.
-    buffers.recycle(Cwt::decodePayload(payload(richToken())));
+    buffers.recycle(decodeClaims(payload(richToken())));
     CatToken shorter = richToken();
     shorter.core.aud = std::vector<std::string>{"a"};
     shorter.core.cti = Bytes{1};
-    const CatToken u = Cwt::decodePayload(payload(shorter), buffers);
+    const CatToken u = decodeClaims(payload(shorter), buffers);
     CHECK(payload(u) == payload(shorter));
   }
 
   TEST_CASE("A moved ClaimBuffers keeps working") {
     ClaimBuffers buffers;
-    buffers.recycle(Cwt::decodePayload(payload(richToken())));
+    buffers.recycle(decodeClaims(payload(richToken())));
     ClaimBuffers moved = std::move(buffers);
-    CHECK(payload(Cwt::decodePayload(payload(richToken()), moved)) ==
+    CHECK(payload(decodeClaims(payload(richToken()), moved)) ==
           payload(richToken()));
     // The moved-from one starts over, empty.
     buffers = ClaimBuffers();  // NOLINT(bugprone-use-after-move)
-    CHECK(payload(Cwt::decodePayload(payload(richToken()), buffers)) ==
+    CHECK(payload(decodeClaims(payload(richToken()), buffers)) ==
           payload(richToken()));
-  }
-
-  TEST_CASE("tryValidateCwt with buffers matches tryValidateCwt without") {
-    HmacSha256Algorithm hmac(std::vector<uint8_t>(32, 0x44));
-    StaticKeyResolver resolver;
-    resolver.add(
-        "", ALG_HMAC256_256,
-        std::make_shared<HmacSha256Algorithm>(std::vector<uint8_t>(32, 0x44)));
-    const auto token =
-        Cwt(ALG_HMAC256_256, richToken()).createCwt(CwtMode::MACed, hmac);
-    ClaimBuffers buffers;
-    for (int i = 0; i < 3; ++i) {
-      auto with = Cwt::tryValidateCwt(token, resolver, ParseLimits::defaults(),
-                                      nullptr, &buffers);
-      const auto without = Cwt::tryValidateCwt(token, resolver);
-      REQUIRE(with.has_value());
-      REQUIRE(without.has_value());
-      CHECK(with->encodePayload() == without->encodePayload());
-      buffers.recycle(*std::move(with));
-    }
   }
 }

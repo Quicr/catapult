@@ -1,4 +1,4 @@
-// Differential fuzzer: the zero-copy claim decoder (Cwt::decodePayload) must
+// Differential fuzzer: the zero-copy claim decoder (decodeClaims) must
 // agree with the libcbor reference decoder (internal::decodePayloadReference)
 // on every input: both throw the same exception class, or both succeed with
 // byte-identical re-encodings, equal claim-key lists and the same moqt
@@ -45,7 +45,7 @@ Outcome run(Decode decode, std::span<const uint8_t> in,
       o.moqt_unrecognized = m->isUnrecognized();
     }
     try {
-      o.encoded = Cwt(ALG_HMAC256_256, t).encodePayload();
+      o.encoded = encodeClaims(t);
     } catch (const std::exception& e) {
       o.encode_error = typeid(e).name();
     }
@@ -61,7 +61,7 @@ Outcome run(Decode decode, std::span<const uint8_t> in,
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   const std::span<const uint8_t> in(data, size);
   const Outcome zero_copy =
-      run([](std::span<const uint8_t> b) { return Cwt::decodePayload(b); }, in);
+      run([](std::span<const uint8_t> b) { return decodeClaims(b); }, in);
   const Outcome reference = run(
       [](std::span<const uint8_t> b) {
         return internal::decodePayloadReference(b);
@@ -69,9 +69,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       in);
   if (!(zero_copy == reference)) std::abort();
   static ClaimBuffers buffers;
-  const Outcome recycled = run(
-      [](std::span<const uint8_t> b) { return Cwt::decodePayload(b, buffers); },
-      in, &buffers);
+  const Outcome recycled =
+      run([](std::span<const uint8_t> b) { return decodeClaims(b, buffers); },
+          in, &buffers);
   if (!(recycled == zero_copy)) std::abort();
   return 0;
 }

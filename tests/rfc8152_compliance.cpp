@@ -10,11 +10,12 @@
 #include "catapult/cwt.hpp"
 #include "catapult/crypto.hpp"
 #include <cbor.h>
+#include <memory>
 
 using namespace catapult;
 
 namespace {
-// createCwt emits tagged COSE (RFC 9052 §2). Check the tag and return the
+// issueCwt emits tagged COSE (RFC 9052 §2). Check the tag and return the
 // message array (owned reference) so the structure checks below apply.
 cbor_item_t* loadCoseBody(const std::vector<uint8_t>& bytes,
                           struct cbor_load_result* result) {
@@ -41,11 +42,7 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
                                      reinterpret_cast<const uint8_t*>("test-key-16-bytes") + 16);
         auto hmac = std::make_unique<HmacSha256Algorithm>(hmacKey);
         
-        Cwt cwt(hmac->algorithmId(), token);
-        cwt.addSignature(*hmac);
-        
-        std::string cwtString = cwt.createCwtBase64(CwtMode::MultiSigned, *hmac);
-        auto coseBytes = base64UrlDecode(cwtString);
+        auto coseBytes = issueMultiSignedCwt(token, {*hmac});
         
         // Parse COSE structure
         struct cbor_load_result result;
@@ -82,13 +79,9 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
         CatToken token;
         token.core.iss = "rfc8152-sign1-test";
         
-        std::vector<uint8_t> hmacKey(reinterpret_cast<const uint8_t*>("sign1-key-16-byte"), 
-                                     reinterpret_cast<const uint8_t*>("sign1-key-16-byte") + 16);
-        auto hmac = std::make_unique<HmacSha256Algorithm>(hmacKey);
+        auto es256 = std::make_unique<Es256Algorithm>();
         
-        Cwt cwt(hmac->algorithmId(), token);
-        std::string cwtString = cwt.createCwtBase64(CwtMode::Signed, *hmac);
-        auto coseBytes = base64UrlDecode(cwtString);
+        auto coseBytes = issueCwt(token, *es256);
         
         // Parse COSE structure
         struct cbor_load_result result;
@@ -129,12 +122,7 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
                                      reinterpret_cast<const uint8_t*>("sig-array-key-16b") + 16);
         auto hmac = std::make_unique<HmacSha256Algorithm>(hmacKey);
         
-        Cwt cwt(hmac->algorithmId(), token);
-        cwt.addSignature(*hmac);
-        cwt.addSignature(*hmac);
-        
-        std::string cwtString = cwt.createCwtBase64(CwtMode::MultiSigned, *hmac);
-        auto coseBytes = base64UrlDecode(cwtString);
+        auto coseBytes = issueMultiSignedCwt(token, {*hmac, *hmac});
         
         struct cbor_load_result result;
         cbor_item_t* coseItem = loadCoseBody(coseBytes, &result);
@@ -173,16 +161,10 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
         CatToken token;
         token.core.iss = "protected-header-test";
         
-        std::vector<uint8_t> hmacKey(reinterpret_cast<const uint8_t*>("protected-hdr-16b"), 
-                                     reinterpret_cast<const uint8_t*>("protected-hdr-16b") + 16);
-        auto hmac = std::make_unique<HmacSha256Algorithm>(hmacKey);
-        
-        Cwt cwt(hmac->algorithmId(), token);
-        cwt.withKeyId("test-key-id");
+        auto es256 = std::make_unique<Es256Algorithm>();
         
         // Test COSE_Sign1
-        std::string sign1Cwt = cwt.createCwtBase64(CwtMode::Signed, *hmac);
-        auto sign1Bytes = base64UrlDecode(sign1Cwt);
+        auto sign1Bytes = issueCwt(token, *es256, {.kid = "test-key-id"});
         
         struct cbor_load_result result;
         cbor_item_t* coseItem = loadCoseBody(sign1Bytes, &result);
@@ -221,9 +203,7 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
                                      reinterpret_cast<const uint8_t*>("unprotected-key16") + 16);
         auto hmac = std::make_unique<HmacSha256Algorithm>(hmacKey);
         
-        Cwt cwt(hmac->algorithmId(), token);
-        std::string cwtString = cwt.createCwtBase64(CwtMode::Signed, *hmac);
-        auto coseBytes = base64UrlDecode(cwtString);
+        auto coseBytes = issueCwt(token, *hmac);
         
         struct cbor_load_result result;
         cbor_item_t* coseItem = loadCoseBody(coseBytes, &result);
@@ -249,9 +229,7 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
                                      reinterpret_cast<const uint8_t*>("payload-test-16b") + 16);
         auto hmac = std::make_unique<HmacSha256Algorithm>(hmacKey);
         
-        Cwt cwt(hmac->algorithmId(), token);
-        std::string cwtString = cwt.createCwtBase64(CwtMode::Signed, *hmac);
-        auto coseBytes = base64UrlDecode(cwtString);
+        auto coseBytes = issueCwt(token, *hmac);
         
         struct cbor_load_result result;
         cbor_item_t* coseItem = loadCoseBody(coseBytes, &result);
@@ -274,28 +252,22 @@ TEST_SUITE("RFC 8152 Section 4.1 Compliance Tests") {
         CatToken token;
         token.core.iss = "structure-id-test";
         
-        std::vector<uint8_t> hmacKey(reinterpret_cast<const uint8_t*>("struct-id-key-16"), 
-                                     reinterpret_cast<const uint8_t*>("struct-id-key-16") + 16);
-        auto hmac = std::make_unique<HmacSha256Algorithm>(hmacKey);
+        auto es256 = std::make_shared<Es256Algorithm>();
         
         // Create COSE_Sign1
-        Cwt sign1Cwt(hmac->algorithmId(), token);
-        std::string sign1Token = sign1Cwt.createCwtBase64(CwtMode::Signed, *hmac);
+        auto sign1Token = issueCwt(token, *es256);
         
         // Create COSE_Sign with same payload
-        Cwt signCwt(hmac->algorithmId(), token);
-        signCwt.addSignature(*hmac);
-        std::string signToken = signCwt.createCwtBase64(CwtMode::MultiSigned, *hmac);
+        auto signToken = issueMultiSignedCwt(token, {*es256});
         
         // Tokens should be different even with same algorithm and payload
         CHECK(sign1Token != signToken);
         
         // COSE_Sign1 validation should fail on COSE_Sign token
-        CHECK_THROWS(Cwt::validateCwtBase64(signToken, *hmac));
+        CHECK(CwtVerifier(es256).verify(signToken).error() ==
+              CwtRejection::MalformedCbor);
         
         // COSE_Sign validation should succeed on COSE_Sign token
-        std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>> algorithms;
-        algorithms.emplace(hmac->algorithmId(), std::cref(*hmac));
-        REQUIRE_NOTHROW(Cwt::validateMultiSignedCwtBase64(signToken, algorithms));
+        REQUIRE(MultiSignedCwtVerifier({es256}).verify(signToken));
     }
 }

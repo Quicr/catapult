@@ -21,6 +21,7 @@
 #include "catapult/error.hpp"
 #include "catapult/token.hpp"
 #include "catapult/validator.hpp"
+#include "test_support.hpp"
 
 using namespace catapult;
 using json = nlohmann::json;
@@ -95,14 +96,14 @@ PolicyContext at(int64_t t) {
 
 TEST_SUITE("draft-ietf-moq-c4m latest: Appendix A") {
   TEST_CASE("CBOR encoding vectors decode") {
-    CHECK(Cwt::decodePayload(hexToBytes(
+    CHECK(decodeClaims(hexToBytes(
               byId("cbor_encoding", "cbor_issuer_only")["payload_cbor_hex"]))
               .core.iss == "https://auth.example.com");
-    auto core = Cwt::decodePayload(
+    auto core = decodeClaims(
         hexToBytes(byId("cbor_encoding", "cbor_core_claims")["payload_cbor_hex"]));
     CHECK(core.core.exp == 1700086400);
     CHECK(core.core.nbf == 1700000000);
-    auto both = Cwt::decodePayload(hexToBytes(
+    auto both = decodeClaims(hexToBytes(
         byId("cbor_encoding", "cbor_catu_with_moqt")["payload_cbor_hex"]));
     REQUIRE(both.cat.catu.has_value());
     REQUIRE(both.extended.hasMoqtClaims());
@@ -113,7 +114,7 @@ TEST_SUITE("draft-ietf-moq-c4m latest: Appendix A") {
                                            moqtBytes("x")));
     CHECK_FALSE(both.extended.moqt->isAuthorized(moqt_actions::PUBLISH,
                                                  vod.view(), moqtBytes("x")));
-    auto alpn = Cwt::decodePayload(
+    auto alpn = decodeClaims(
         hexToBytes(byId("cbor_encoding", "cbor_alpn")["payload_cbor_hex"]));
     REQUIRE(alpn.cat.catalpn.has_value());
   }
@@ -125,16 +126,17 @@ TEST_SUITE("draft-ietf-moq-c4m latest: Appendix A") {
       const auto& v = byId("token_structure", id);
       auto bytes = base64UrlDecode(v["cose_b64"].get<std::string>());
       CHECK(bytes == hexToBytes(v["cose_hex"]));
-      auto cwt = Cwt::validateCwt(bytes, hmac);
-      CHECK(cwt.payload.core.iss.has_value());
+      auto cwt = test::verifyWith(hmac, bytes).value();
+      CHECK(cwt.claims.core.iss.has_value());
     }
     const auto& es = byId("token_structure", "token_es256");
     Es256Algorithm verifier(
         derPublicKey(hexToBytes(es["public_key_x_hex"]),
                      hexToBytes(es["public_key_y_hex"])));
-    auto cwt = Cwt::validateCwt(base64UrlDecode(es["cose_b64"].get<std::string>()),
-                                verifier);
-    CHECK(cwt.payload.core.nbf == 1700000000);
+    auto cwt = test::verifyWith(
+                   verifier, base64UrlDecode(es["cose_b64"].get<std::string>()))
+                   .value();
+    CHECK(cwt.claims.core.nbf == 1700000000);
   }
 
   TEST_CASE("DPoP binding vectors carry cnf.jkt and catdpop") {
@@ -142,7 +144,7 @@ TEST_SUITE("draft-ietf-moq-c4m latest: Appendix A") {
     for (const char* id : {"dpop_jwk_binding", "dpop_no_jti"}) {
       CAPTURE(id);
       const auto& v = byId("dpop_binding", id);
-      auto token = Cwt::validateCwt(hexToBytes(v["cose_hex"]), hmac).payload;
+      auto token = test::verifyWith(hmac, hexToBytes(v["cose_hex"]))->claims;
       REQUIRE(token.dpop.cnf.has_value());
       CHECK(token.dpop.cnf->jkt == hexToBytes(v["dpop"]["cnf_jkt_hex"]));
       REQUIRE(token.dpop.catdpop.has_value());
@@ -155,7 +157,7 @@ TEST_SUITE("draft-ietf-moq-c4m latest: Appendix A") {
     auto x = hexToBytes(v["public_key_x_hex"]);
     auto y = hexToBytes(v["public_key_y_hex"]);
     Es256Algorithm verifier(derPublicKey(x, y));
-    auto token = Cwt::validateCwt(hexToBytes(v["cose_hex"]), verifier).payload;
+    auto token = test::verifyWith(verifier, hexToBytes(v["cose_hex"]))->claims;
     CHECK_FALSE(token.dpop.catdpop->honor_jti.has_value());
     CHECK(token.dpop.catdpop->window_seconds == 120);
     CosePublicKey key;
@@ -176,13 +178,13 @@ TEST_SUITE("draft-ietf-moq-c4m latest: Appendix A") {
     for (const auto& v : vectors()["vectors"]["moqt_scopes"]) {
       const std::string id = v["id"];
       CAPTURE(id);
-      auto payload = Cwt::decodePayload(hexToBytes(v["payload_cbor_hex"]));
-      auto token = Cwt::validateCwt(hexToBytes(v["cose_hex"]), hmac).payload;
+      auto payload = decodeClaims(hexToBytes(v["payload_cbor_hex"]));
+      auto token = test::verifyWith(hmac, hexToBytes(v["cose_hex"]))->claims;
       REQUIRE(token.extended.hasMoqtClaims());
       CHECK(*token.extended.moqt == *payload.extended.moqt);
       CHECK(token.extended.moqt->getScopeCount() == v["moqt_scopes"].size());
       // Our encoder reproduces the draft's bytes exactly.
-      CHECK(Cwt(ALG_HMAC256_256, token).encodePayload() ==
+      CHECK(encodeClaims(token) ==
             hexToBytes(v["payload_cbor_hex"]));
       if (v.contains("moqt_reval")) {
         CHECK(token.extended.moqt_reval ==
@@ -217,7 +219,7 @@ TEST_SUITE("draft-ietf-moq-c4m latest: Appendix A") {
   TEST_CASE("Composite vectors use key 0, which a verifier must not parse") {
     for (const auto& v : vectors()["vectors"]["composite"]) {
       CAPTURE(v["id"].get<std::string>());
-      CHECK_THROWS(Cwt::decodePayload(hexToBytes(v["payload_cbor_hex"])));
+      CHECK_THROWS(decodeClaims(hexToBytes(v["payload_cbor_hex"])));
     }
   }
 
@@ -235,18 +237,20 @@ TEST_SUITE("draft-ietf-moq-c4m latest: Appendix A") {
         Es256Algorithm es(derPublicKey(
             hexToBytes(vectors()["keys"]["es256_public_key_x"]),
             hexToBytes(vectors()["keys"]["es256_public_key_y"])));
-        CHECK_THROWS_AS(Cwt::validateCwt(bytes, es), CatError);
+        CHECK(test::verifyWith(es, bytes).error() ==
+              CwtRejection::AlgorithmMismatch);
         continue;
       }
       std::vector<uint8_t> verify_key = key;
       if (val.contains("wrong_key_hex")) verify_key = hexToBytes(val["wrong_key_hex"]);
       HmacSha256Algorithm hmac(verify_key);
       if (expected == "SignatureVerificationFailed") {
-        CHECK_THROWS_AS(Cwt::validateCwt(bytes, hmac), CryptoError);
+        CHECK(test::verifyWith(hmac, bytes).error() ==
+              CwtRejection::BadSignature);
         continue;
       }
 
-      auto token = Cwt::validateCwt(bytes, hmac).payload;
+      auto token = test::verifyWith(hmac, bytes)->claims;
       CatTokenValidator validator;
       if (val.contains("expected_issuers")) {
         validator.withExpectedIssuers(val["expected_issuers"]);

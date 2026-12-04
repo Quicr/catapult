@@ -1,6 +1,6 @@
 /**
  * @file claims_decoder_diff.cpp
- * @brief The zero-copy claim decoder (Cwt::decodePayload) must agree with
+ * @brief The zero-copy claim decoder (decodeClaims) must agree with
  *        the libcbor reference decoder on every input.
  *
  * Agreement means: both throw the same exception class, or both succeed
@@ -58,7 +58,7 @@ Outcome run(Decode decode, const Bytes& in) {
       o.moqt_unrecognized = m->isUnrecognized();
     }
     try {
-      o.encoded = Cwt(ALG_HMAC256_256, t).encodePayload();
+      o.encoded = encodeClaims(t);
     } catch (const std::exception& e) {
       o.encode_error = typeid(e).name();
     }
@@ -89,7 +89,7 @@ Bytes fromHex(const std::string& h) {
 // Returns false (and reports) on disagreement.
 bool agree(const Bytes& in) {
   const Outcome zero_copy =
-      run([](const Bytes& b) { return Cwt::decodePayload(b); }, in);
+      run([](const Bytes& b) { return decodeClaims(b); }, in);
   const Outcome reference = run(
       [](const Bytes& b) { return internal::decodePayloadReference(b); }, in);
   if (zero_copy == reference) return true;
@@ -124,9 +124,7 @@ std::vector<Bytes> vectorPayloads() {
 // Payloads built to exercise every claim type the decoder handles.
 std::vector<Bytes> builtPayloads() {
   std::vector<Bytes> out;
-  auto add = [&](const CatToken& t) {
-    out.push_back(Cwt(ALG_HMAC256_256, t).encodePayload());
-  };
+  auto add = [&](const CatToken& t) { out.push_back(encodeClaims(t)); };
 
   CatUriMatchMap catu;
   catu.components[1] = UriComponentMatch{UriMatchType::Exact, {'h', 'o'}};
@@ -244,7 +242,7 @@ TEST_SUITE("Zero-copy claim decoder") {
     const auto payloads = builtPayloads();
     for (const auto& p : payloads) {
       CHECK(agree(p));
-      CHECK_NOTHROW((void)Cwt::decodePayload(p));
+      CHECK_NOTHROW((void)decodeClaims(p));
     }
   }
 
@@ -260,8 +258,7 @@ TEST_SUITE("Zero-copy claim decoder") {
     w.raw(Bytes{0x18, 0x02});
     const Bytes catif = w.take();
     CHECK(agree(catif));
-    CHECK(Cwt::decodePayload(catif).request.catif->raw ==
-          Bytes{0xa1, 0x01, 0x02});
+    CHECK(decodeClaims(catif).request.catif->raw == Bytes{0xa1, 0x01, 0x02});
 
     // cnf with a COSE_Key whose keys are not in canonical order.
     const auto key = CoseSigningKey::generate(ALG_ES256).publicKey();
@@ -283,7 +280,7 @@ TEST_SUITE("Zero-copy claim decoder") {
     c.raw(k.take());
     const Bytes unsorted = c.take();
     CHECK(agree(unsorted));
-    CHECK(Cwt::decodePayload(unsorted).dpop.cnf->cose_key == key.encode());
+    CHECK(decodeClaims(unsorted).dpop.cnf->cose_key == key.encode());
   }
 
   TEST_CASE("Agrees on the fuzz_claims_decoder seed corpus") {
@@ -328,7 +325,7 @@ TEST_SUITE("Zero-copy claim decoder") {
       }
       if (!agree(m)) ++disagreements;
       try {
-        (void)Cwt::decodePayload(m);
+        (void)decodeClaims(m);
         ++accepted;
       } catch (const std::exception&) {
       }
@@ -341,24 +338,19 @@ TEST_SUITE("Zero-copy claim decoder") {
 }
 
 TEST_SUITE("Header decoder differential") {
-  // Cwt::decodeHeader (views) against the libcbor reference: same
-  // accept/reject, same exception class, same alg / kid / typ.
+  // peekCwtHeader (views) against the libcbor reference. peekCwtHeader
+  // parses the whole COSE message, as CwtVerifier does, so it may reject
+  // more; whatever it accepts, the reference accepts with the same alg,
+  // kid and typ.
   bool headersAgree(const Bytes& token) {
-    std::optional<CwtHeader> a, b;
-    const std::type_info* ea = nullptr;
-    const std::type_info* eb = nullptr;
-    try {
-      a = Cwt::decodeHeader(token);
-    } catch (const CatError& e) {
-      ea = &typeid(e);
-    }
+    const auto a = peekCwtHeader(token);
+    if (!a) return true;
+    std::optional<CwtHeader> b;
     try {
       b = internal::decodeHeaderReference(token);
-    } catch (const CatError& e) {
-      eb = &typeid(e);
+    } catch (const CatError&) {
+      return false;
     }
-    if (a.has_value() != b.has_value()) return false;
-    if (!a) return *ea == *eb;
     return a->alg == b->alg && a->kid == b->kid && a->typ == b->typ;
   }
 
@@ -370,16 +362,15 @@ TEST_SUITE("Header decoder differential") {
     t.core.iss = "auth.example";
     std::vector<Bytes> seeds;
     for (const char* kid : {"", "k1", "a-much-longer-key-identifier"}) {
-      Cwt mac(ALG_HMAC256_256, t);
-      Cwt sig(ALG_ES256, t);
-      if (*kid) {
-        mac.withKeyId(kid);
-        sig.withKeyId(kid);
-      }
-      seeds.push_back(mac.createCwt(CwtMode::MACed, hmac));
-      seeds.push_back(sig.createCwt(CwtMode::Signed, es256));
+      CwtIssueOptions options;
+      if (*kid) options.kid = kid;
+      seeds.push_back(issueCwt(t, hmac, options));
+      seeds.push_back(issueCwt(t, es256, options));
     }
-    for (const auto& s : seeds) CHECK(headersAgree(s));
+    for (const auto& s : seeds) {
+      REQUIRE(peekCwtHeader(s));
+      CHECK(headersAgree(s));
+    }
     std::mt19937 rng(20261206);
     int disagreements = 0;
     for (int i = 0; i < 20000 && disagreements < 5; ++i) {
