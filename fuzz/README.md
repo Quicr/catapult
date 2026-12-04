@@ -11,6 +11,7 @@ directly to the parser under test rather than to a composition of them.
 |---|---|---|
 | `fuzz_strict_cbor` | `internal::loadStrict` | The post-parse validator that gates every CBOR-carrying claim path — must not crash on any byte string. |
 | `fuzz_cbor_reader` | `internal::validateStrict` vs `internal::loadStrict` | Differential: the allocation-free validator must accept and reject exactly what the libcbor-based loader does, under each option set the token path uses, and `CborReader` must walk any accepted input to its end. |
+| `fuzz_claims_decoder` | `Cwt::decodePayload` vs `internal::decodePayloadReference` | Differential: the zero-copy claim decoder must agree with the libcbor reference decoder on every payload — same exception class, or byte-identical re-encoding, claim-key lists and moqt flags. |
 | `fuzz_cwt_decode_payload` | `Cwt::decodePayload` | Payload-only decode; exercises the CBOR-to-CatToken conversion without triggering crypto. |
 | `fuzz_cwt_header` | `Cwt::decodeHeader` | Header extraction the KeyResolver dispatch depends on. |
 | `fuzz_base64url` | `base64UrlDecode` | Input surface for every base64url-encoded token. |

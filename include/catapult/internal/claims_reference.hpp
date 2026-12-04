@@ -1,0 +1,24 @@
+/**
+ * @file claims_reference.hpp
+ * @brief The libcbor-based claim decoder, for tests and fuzzing only.
+ *
+ * `Cwt::decodePayload` decodes claims in place over validated bytes. This is
+ * the previous decoder, built on a libcbor tree, kept so the two can be
+ * checked against each other (tests/claims_decoder_diff.cpp and the
+ * fuzz_claims_decoder target). Not for production use.
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <span>
+
+#include "catapult/token.hpp"
+
+namespace catapult::internal {
+
+/// Decode a CWT claim set with the libcbor reference decoder. Same contract
+/// as `Cwt::decodePayload`.
+CatToken decodePayloadReference(std::span<const uint8_t> cborData);
+
+}  // namespace catapult::internal

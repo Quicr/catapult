@@ -113,8 +113,9 @@ jobs:
           -DCMAKE_CXX_COMPILER=clang++ \
           -DCMAKE_BUILD_TYPE=Debug
         cmake --build build-fuzz --target catapult_fuzz_all -j$(nproc)
-        for h in fuzz_strict_cbor fuzz_cbor_reader fuzz_cwt_decode_payload \
-                 fuzz_cwt_header fuzz_base64url fuzz_dpop_deserialize; do
+        for h in fuzz_strict_cbor fuzz_cbor_reader fuzz_claims_decoder \
+                 fuzz_cwt_decode_payload fuzz_cwt_header fuzz_base64url \
+                 fuzz_dpop_deserialize; do
           echo "=== $h ==="
           ./build-fuzz/fuzz/$h -max_total_time=30 fuzz/corpus/$h
         done

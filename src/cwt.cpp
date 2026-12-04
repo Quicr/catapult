@@ -14,6 +14,7 @@
 #include "catapult/internal/cbor_extract.hpp"
 #include "catapult/internal/cbor_owned.hpp"
 #include "catapult/internal/cbor_reader.hpp"
+#include "catapult/internal/claims_reference.hpp"
 #include "catapult/internal/parse_limits.hpp"
 #include "catapult/internal/strict_cbor.hpp"
 #include "catapult/key_resolver.hpp"
@@ -1534,7 +1535,9 @@ namespace {
 CatToken decodeClaimSet(cbor_item_t* item, size_t depth);
 }  // namespace
 
-CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
+// The libcbor-based claim decoder, kept as the reference the zero-copy
+// decoder is differentially tested against (claims_reference.hpp).
+CatToken internal::decodePayloadReference(std::span<const uint8_t> cborData) {
   // Strict load enforces empty/oversize rejection, definite-length forms,
   // no duplicate keys, no unrecognized tags, no trailing bytes, and the
   // per-token size cap. This is the primary CAT payload parse entry
@@ -2500,7 +2503,1252 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
   return token;
 }
 
+// ---------------------------------------------------------------------------
+// Zero-copy claim decoding
+//
+// The decoders below mirror decodeClaimSet() and its helpers above, case for
+// case, but read the validated payload in place through ItemView instead of
+// a libcbor tree. They make the same accept/reject decisions and throw the
+// same exception types; tests/claims_decoder_diff.cpp and the
+// fuzz_claims_decoder target hold them to that against the libcbor version
+// (internal::decodePayloadReference).
+// ---------------------------------------------------------------------------
+
+// One complete CBOR item that internal::validateStrict() has accepted.
+class ItemView {
+ public:
+  ItemView() = default;
+  explicit ItemView(std::span<const uint8_t> raw) : raw_(raw) {}
+
+  std::span<const uint8_t> raw() const noexcept { return raw_; }
+  uint8_t major() const noexcept { return raw_[0] >> 5; }
+  bool isUint() const noexcept { return major() == 0; }
+  bool isNegint() const noexcept { return major() == 1; }
+  bool isBytes() const noexcept { return major() == 2; }
+  bool isText() const noexcept { return major() == 3; }
+  bool isArray() const noexcept { return major() == 4; }
+  bool isMap() const noexcept { return major() == 5; }
+  bool isTag() const noexcept { return major() == 6; }
+  /// A half, single or double float (libcbor: float_ctrl, not ctrl).
+  bool isFloat() const noexcept {
+    const uint8_t info = raw_[0] & 0x1f;
+    return major() == 7 && info >= 25 && info <= 27;
+  }
+  bool isNull() const noexcept { return raw_[0] == 0xf6; }
+  bool isBool() const noexcept { return raw_[0] == 0xf4 || raw_[0] == 0xf5; }
+  bool boolValue() const noexcept { return raw_[0] == 0xf5; }
+
+  /// Integer magnitude (as cbor_get_int), string length, element or pair
+  /// count, or tag number.
+  uint64_t arg() const {
+    const uint8_t info = raw_[0] & 0x1f;
+    if (info <= 23) return info;
+    const size_t n = info == 24 ? 1 : info == 25 ? 2 : info == 26 ? 4 : 8;
+    if (raw_.size() < 1 + n) throw InvalidCborError("Truncated CBOR head");
+    uint64_t v = 0;
+    for (size_t i = 1; i <= n; ++i) v = (v << 8) | raw_[i];
+    return v;
+  }
+  std::span<const uint8_t> bytes() const {
+    internal::CborReader r(raw_);
+    return r.readBytes();
+  }
+  std::string_view text() const {
+    internal::CborReader r(raw_);
+    return r.readText();
+  }
+  double floatValue() const {
+    internal::CborReader r(raw_);
+    return r.readFloat();
+  }
+  ItemView tagged() const {
+    internal::CborReader r(raw_);
+    (void)r.readTag();
+    return ItemView(r.readRawItem());
+  }
+
+ private:
+  std::span<const uint8_t> raw_;
+};
+
+// Walks the elements of an array, or the keys and values of a map,
+// alternating.
+class Children {
+ public:
+  explicit Children(ItemView container) : r_(container.raw()) {
+    count_ = container.isArray() ? r_.readArrayHeader() : r_.readMapHeader();
+  }
+  size_t count() const noexcept { return count_; }
+  ItemView next() { return ItemView(r_.readRawItem()); }
+
+ private:
+  internal::CborReader r_;
+  size_t count_ = 0;
+};
+
+// The first `n` elements of a small array (n <= N), like cbor_array_handle.
+template <size_t N>
+std::array<ItemView, N> elementsOf(ItemView array, size_t n) {
+  std::array<ItemView, N> out{};
+  Children c(array);
+  for (size_t i = 0; i < n && i < N; ++i) out[i] = c.next();
+  return out;
+}
+
+std::string textOf(ItemView v, std::string_view field, size_t max_bytes) {
+  const auto t = v.text();
+  if (t.size() > max_bytes) {
+    throw InvalidClaimValueError(std::string(field) +
+                                 " exceeds maximum length");
+  }
+  return std::string(t);
+}
+
+std::vector<uint8_t> bytesOf(ItemView v, std::string_view field,
+                             size_t max_bytes) {
+  const auto b = v.bytes();
+  if (b.size() > max_bytes) {
+    throw InvalidClaimValueError(std::string(field) +
+                                 " exceeds maximum length");
+  }
+  return std::vector<uint8_t>(b.begin(), b.end());
+}
+
+bool decodeNumericDateV(ItemView value, bool round_up_on_fraction,
+                        int64_t& out) {
+  if (value.isUint()) {
+    const uint64_t raw = value.arg();
+    if (raw > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return false;
+    }
+    out = static_cast<int64_t>(raw);
+    return true;
+  }
+  if (value.isNegint()) {
+    const uint64_t magnitude = value.arg();
+    if (magnitude >
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return false;
+    }
+    out = -static_cast<int64_t>(magnitude) - 1;
+    return true;
+  }
+  if (value.isFloat()) {
+    const double d = value.floatValue();
+    if (std::isnan(d) || std::isinf(d)) return false;
+    constexpr double kMax = 9223372036854774784.0;   // largest double < 2^63
+    constexpr double kMin = -9223372036854775808.0;  // exactly -2^63
+    if (d > kMax || d < kMin) return false;
+    const double rounded = round_up_on_fraction ? std::ceil(d) : std::floor(d);
+    out = static_cast<int64_t>(rounded);
+    return true;
+  }
+  return false;
+}
+
+bool decodeAlgV(ItemView value, int64_t& out) {
+  if (value.isUint()) {
+    const uint64_t raw = value.arg();
+    if (raw > static_cast<uint64_t>(kMaxCoseAlgId)) return false;
+    out = static_cast<int64_t>(raw);
+    return true;
+  }
+  if (value.isNegint()) {
+    const uint64_t magnitude = value.arg();
+    if (magnitude > static_cast<uint64_t>(-(kMinCoseAlgId + 1))) return false;
+    out = -static_cast<int64_t>(magnitude) - 1;
+    return true;
+  }
+  return false;
+}
+
+CatNipEntry decodeCatNipEntryV(ItemView item) {
+  auto asn = [](ItemView v) {
+    if (!v.isUint() || v.arg() > 0xFFFFFFFFull) {
+      throw InvalidClaimValueError("'catnip' ASN must be a 32-bit uint");
+    }
+    return static_cast<uint32_t>(v.arg());
+  };
+  if (item.isUint()) return CatNipEntry::asn(asn(item));
+  if (item.isArray()) {
+    if (item.arg() != 2) {
+      throw InvalidClaimValueError("'catnip' ASN range must be [lo, hi]");
+    }
+    const auto r = elementsOf<2>(item, 2);
+    const uint32_t lo = asn(r[0]);
+    const uint32_t hi = asn(r[1]);
+    if (lo > hi) throw InvalidClaimValueError("'catnip' ASN range is empty");
+    return CatNipEntry::asnRange(lo, hi);
+  }
+  if (!item.isTag()) {
+    throw InvalidClaimValueError("'catnip' entry has an unsupported type");
+  }
+  const uint64_t tag = item.arg();
+  if (tag != kRfc9164IPv4Tag && tag != kRfc9164IPv6Tag) {
+    throw InvalidClaimValueError(
+        "'catnip' entry uses an unrecognised tag (only RFC 9164 52/54)");
+  }
+  const size_t width =
+      tag == kRfc9164IPv4Tag ? kRfc9164IPv4Bytes : kRfc9164IPv6Bytes;
+  const ItemView inner = item.tagged();
+  if (inner.isBytes()) {
+    const auto d = inner.bytes();
+    if (d.size() != width) {
+      throw InvalidClaimValueError(
+          "'catnip' address length does not match its tag (RFC 9164 §3)");
+    }
+    return CatNipEntry{tag, std::vector<uint8_t>(d.begin(), d.end())};
+  }
+  if (!inner.isArray() || inner.arg() != 2) {
+    throw InvalidClaimValueError(
+        "'catnip' tagged item must be an address or [prefix-len, bytes]");
+  }
+  const auto pr = elementsOf<2>(inner, 2);
+  if (!pr[0].isUint() || !pr[1].isBytes()) {
+    throw InvalidClaimValueError("'catnip' prefix must be [uint, bstr]");
+  }
+  const uint64_t len = pr[0].arg();
+  const auto d = pr[1].bytes();
+  const size_t nbytes = d.size();
+  if (len > width * 8 || nbytes > (len + 7) / 8 ||
+      (nbytes > 0 && d[nbytes - 1] == 0)) {
+    throw InvalidClaimValueError("'catnip' prefix is not canonical (RFC 9164)");
+  }
+  std::vector<uint8_t> addr(width, 0);
+  std::copy(d.begin(), d.end(), addr.begin());
+  if (len % 8 != 0 && nbytes == (len + 7) / 8 &&
+      (addr[len / 8] & static_cast<uint8_t>(0xFF >> (len % 8))) != 0) {
+    throw InvalidClaimValueError(
+        "'catnip' prefix has bits set past its length");
+  }
+  return CatNipEntry::prefix(tag, std::move(addr), static_cast<uint8_t>(len));
+}
+
+MoqtBytes bstrViewV(ItemView item) {
+  const auto b = item.bytes();
+  if (b.size() > kMaxMoqtMatchBytes) {
+    throw InvalidClaimValueError("MOQT match value too long");
+  }
+  return b;
+}
+
+MoqtBinaryMatch parseMoqtBinaryMatchV(ItemView item) {
+  if (item.isBytes()) {
+    return MoqtBinaryMatch::exact(bstrViewV(item));
+  }
+  if (item.isArray() && item.arg() == 2) {
+    const auto el = elementsOf<2>(item, 2);
+    if (!el[0].isUint() || !el[1].isBytes()) {
+      throw InvalidClaimValueError("MOQT match tuple must be [uint, bstr]");
+    }
+    switch (el[0].arg()) {
+      case 1:
+        return MoqtBinaryMatch::prefix(bstrViewV(el[1]));
+      case 2:
+        return MoqtBinaryMatch::suffix(bstrViewV(el[1]));
+      default:
+        throw InvalidClaimValueError("MOQT match tuple has unknown type");
+    }
+  }
+  throw InvalidClaimValueError(
+      "MOQT match must be a byte string or [type, byte string]");
+}
+
+MoqtScope parseMoqtScopeV(ItemView scope) {
+  if (!scope.isArray()) {
+    throw InvalidClaimValueError("MOQT scope must be an array");
+  }
+  const size_t len = scope.arg();
+  if (len < 1 || len > 3) {
+    throw InvalidClaimValueError("MOQT scope must have 1 to 3 elements");
+  }
+  const auto el = elementsOf<3>(scope, len);
+
+  if (!el[0].isArray()) {
+    throw InvalidClaimValueError("MOQT scope actions must be an array");
+  }
+  const size_t n_actions = el[0].arg();
+  if (n_actions == 0 || n_actions > kMaxMoqtActionsPerScope) {
+    throw InvalidClaimValueError("MOQT scope action count out of range");
+  }
+  std::vector<uint64_t> actions;
+  actions.reserve(n_actions);
+  Children acts(el[0]);
+  for (size_t i = 0; i < n_actions; ++i) {
+    const ItemView a = acts.next();
+    if (!a.isUint()) {
+      throw InvalidClaimValueError("MOQT action must be an unsigned integer");
+    }
+    // Unknown action codes are kept but never authorize anything.
+    actions.push_back(a.arg());
+  }
+
+  std::optional<MoqtNamespaceMatch> ns;
+  if (len >= 2) {
+    if (!el[1].isArray()) {
+      throw InvalidClaimValueError("MOQT namespace matches must be an array");
+    }
+    const size_t n_fields = el[1].arg();
+    if (n_fields == 0 || n_fields > kMaxMoqtNamespaceFields + 1) {
+      throw InvalidClaimValueError("MOQT namespace match count out of range");
+    }
+    std::vector<MoqtBinaryMatch> fields;
+    fields.reserve(n_fields);
+    bool exact_length = false;
+    Children f(el[1]);
+    for (size_t i = 0; i < n_fields; ++i) {
+      const ItemView field = f.next();
+      if (field.isNull()) {
+        if (i + 1 != n_fields) {
+          throw InvalidClaimValueError(
+              "MOQT nil namespace match is only allowed as the last element");
+        }
+        exact_length = true;
+        continue;
+      }
+      fields.push_back(parseMoqtBinaryMatchV(field));
+    }
+    if (fields.size() > kMaxMoqtNamespaceFields) {
+      throw InvalidClaimValueError("MOQT namespace match count out of range");
+    }
+    ns.emplace(std::move(fields), exact_length);
+  }
+
+  std::optional<MoqtBinaryMatch> track;
+  if (len == 3) {
+    track = parseMoqtBinaryMatchV(el[2]);
+  }
+  return MoqtScope(std::move(actions), std::move(ns), std::move(track));
+}
+
+void decodeMoqtClaimV(ItemView value, CatToken& token, bool top_level) {
+  if (!value.isMap()) {
+    throw InvalidClaimValueError("'moqt' must be a CBOR map");
+  }
+  Children pairs(value);
+  const size_t n = pairs.count();
+  std::optional<ItemView> scopes;
+  bool unrecognized = false;
+  for (size_t i = 0; i < n; ++i) {
+    const ItemView k = pairs.next();
+    const ItemView v = pairs.next();
+    if (k.isUint() && k.arg() == MOQT_SCOPES_KEY) {
+      scopes = v;
+    } else if (k.isUint() || k.isNegint()) {
+      unrecognized = true;
+    } else {
+      throw InvalidClaimValueError("'moqt' map keys must be integers");
+    }
+  }
+  if (unrecognized && top_level) {
+    throw InvalidClaimValueError(
+        "'moqt' claim carries a key this implementation does not recognize");
+  }
+  if (!scopes) {
+    throw InvalidClaimValueError("'moqt' claim is missing scopes (key 0)");
+  }
+  if (!scopes->isArray()) {
+    throw InvalidClaimValueError("'moqt' scopes must be an array");
+  }
+  const size_t n_scopes = scopes->arg();
+  if (n_scopes == 0 || n_scopes > kMaxMoqtScopes) {
+    throw InvalidClaimValueError("'moqt' scope count out of range");
+  }
+  auto claims = MoqtClaims::create(n_scopes);
+  Children sc(*scopes);
+  for (size_t i = 0; i < n_scopes; ++i) {
+    claims.addScope(parseMoqtScopeV(sc.next()));
+  }
+  if (unrecognized) {
+    claims.markUnrecognized();
+  }
+  token.extended.setMoqtClaims(std::move(claims));
+}
+
+std::chrono::milliseconds decodeMoqtRevalV(ItemView value) {
+  if (value.isUint()) {
+    const uint64_t v = value.arg();
+    if (static_cast<double>(v) > kMaxMoqtRevalSeconds) {
+      throw InvalidClaimValueError("'moqt-reval' is out of range");
+    }
+    return std::chrono::milliseconds(static_cast<int64_t>(v) * 1000);
+  }
+  if (value.isFloat()) {
+    const double seconds = value.floatValue();
+    if (!std::isfinite(seconds) || seconds < 0 ||
+        seconds > kMaxMoqtRevalSeconds) {
+      throw InvalidClaimValueError("'moqt-reval' is out of range");
+    }
+    const auto ms = static_cast<int64_t>(std::floor(seconds * 1000.0));
+    if (ms == 0 && seconds > 0) {
+      throw InvalidClaimValueError(
+          "'moqt-reval' is shorter than any supported revalidation interval");
+    }
+    return std::chrono::milliseconds(ms);
+  }
+  throw InvalidClaimValueError(
+      "'moqt-reval' must be a non-negative number of seconds");
+}
+
+// Payload options: token input rules plus the RFC 9164 catnip tags.
+const internal::StrictCborOptions& payloadOptions() {
+  static const internal::StrictCborOptions o = [] {
+    auto opts = internal::StrictCborOptions::signedTokenInput();
+    opts.allowed_tags = {kRfc9164IPv4Tag, kRfc9164IPv6Tag};
+    return opts;
+  }();
+  return o;
+}
+
+// A sub-item as a libcbor tree, for the two rare claims whose stored form
+// is defined by libcbor (catif/catr raw re-serialization, COSE_Key parsing).
+CborItemPtr loadSubItem(ItemView v) {
+  return internal::loadStrict(v.raw(), payloadOptions());
+}
+
+CatToken decodeClaimSetV(ItemView item, size_t depth);
+
+template <CompositeOperator Op>
+std::unique_ptr<TypedCompositeClaim<Op>> decodeCompositeV(ItemView value,
+                                                          size_t depth) {
+  if (!value.isArray()) {
+    throw InvalidClaimValueError("composite claim value must be an array");
+  }
+  const size_t n = value.arg();
+  if (n == 0 || n > composite_constants::MAX_CLAIM_SETS_PER_COMPOSITE) {
+    throw InvalidClaimValueError("composite claim set count out of range");
+  }
+  if (depth + 1 > composite_constants::MAX_NESTING_DEPTH) {
+    throw InvalidClaimValueError("composite claim nesting too deep");
+  }
+  auto composite = std::make_unique<TypedCompositeClaim<Op>>();
+  composite->claims.reserve(n);
+  Children el(value);
+  for (size_t i = 0; i < n; ++i) {
+    const ItemView set = el.next();
+    if (!set.isMap()) {
+      throw InvalidClaimValueError("composite claim sets must be maps");
+    }
+    composite->claims.emplace_back(
+        std::make_unique<CatToken>(decodeClaimSetV(set, depth + 1)));
+  }
+  return composite;
+}
+
+CatToken decodeClaimSetV(ItemView item, size_t depth) {
+  if (!item.isMap()) {
+    throw InvalidTokenFormatError();
+  }
+  auto extract_string = [](ItemView v) {
+    return textOf(v, "String value", internal::kMaxClaimStringBytes);
+  };
+
+  CatToken token;
+  Children pairs(item);
+  const size_t map_size = pairs.count();
+  if (map_size == 0) {
+    return token;
+  }
+  token.present_claim_keys.reserve(map_size);  // one allocation per token
+
+  for (size_t i = 0; i < map_size; i++) {
+    const ItemView key_item = pairs.next();
+    const ItemView value_item = pairs.next();
+
+    int64_t claim_id = 0;
+    if (key_item.isUint() || key_item.isNegint()) {
+      const uint64_t raw = key_item.arg();
+      if (raw > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        throw InvalidTokenFormatError();
+      }
+      claim_id = key_item.isUint() ? static_cast<int64_t>(raw)
+                                   : -1 - static_cast<int64_t>(raw);
+    } else {
+      throw InvalidTokenFormatError();
+    }
+    if (claim_id == 0) {
+      throw InvalidTokenFormatError();
+    }
+    token.present_claim_keys.push_back(claim_id);
+
+    switch (claim_id) {
+      case CLAIM_ISS:
+        if (!value_item.isText()) {
+          throw InvalidClaimValueError("'iss' must be a text string");
+        }
+        token.core.iss = extract_string(value_item);
+        break;
+
+      case CLAIM_AUD:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'aud' must be an array");
+        }
+        {
+          const size_t array_size = value_item.arg();
+          constexpr size_t MAX_AUDIENCE_COUNT = 100;
+          if (array_size > MAX_AUDIENCE_COUNT) {
+            throw InvalidClaimValueError("Too many audience values");
+          }
+          std::vector<std::string> audiences;
+          audiences.reserve(array_size);
+          Children el(value_item);
+          for (size_t j = 0; j < array_size; j++) {
+            const ItemView a = el.next();
+            if (!a.isText()) {
+              throw InvalidClaimValueError(
+                  "'aud' array entries must be text strings");
+            }
+            audiences.emplace_back(extract_string(a));
+          }
+          token.core.aud = std::move(audiences);
+        }
+        break;
+
+      case CLAIM_EXP: {
+        int64_t exp_val;
+        if (!decodeNumericDateV(value_item, /*round_up_on_fraction=*/false,
+                                exp_val)) {
+          throw InvalidClaimValueError(
+              "'exp' must be a NumericDate (uint, negint, or non-NaN float in "
+              "int64 range)");
+        }
+        token.core.exp = exp_val;
+        break;
+      }
+
+      case CLAIM_NBF: {
+        int64_t nbf_val;
+        if (!decodeNumericDateV(value_item, /*round_up_on_fraction=*/true,
+                                nbf_val)) {
+          throw InvalidClaimValueError(
+              "'nbf' must be a NumericDate (uint, negint, or non-NaN float in "
+              "int64 range)");
+        }
+        token.core.nbf = nbf_val;
+        break;
+      }
+
+      case CLAIM_CTI:
+        if (!value_item.isBytes()) {
+          throw InvalidClaimValueError("'cti' must be a byte string");
+        }
+        token.core.cti =
+            bytesOf(value_item, "'cti'", internal::kMaxClaimStringBytes);
+        break;
+
+      case CLAIM_CATREPLAY:
+        if (depth > 0) rejectNested("catreplay");
+        if (!value_item.isUint()) {
+          throw InvalidClaimValueError(
+              "'catreplay' must be an unsigned integer mode");
+        }
+        {
+          const uint64_t mode = value_item.arg();
+          if (mode > std::numeric_limits<uint32_t>::max()) {
+            throw InvalidClaimValueError("'catreplay' mode exceeds uint32");
+          }
+          switch (mode) {
+            case 0:
+            case 1:
+            case 2:
+              token.cat.catreplay = static_cast<CatReplayMode>(mode);
+              break;
+            default:
+              throw InvalidClaimValueError("Unknown 'catreplay' mode");
+          }
+        }
+        break;
+
+      case CLAIM_CATPOR:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catpor' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          if (n < 2 || n > 3) {
+            throw InvalidClaimValueError(
+                "'catpor' array must have 2 or 3 elements");
+          }
+          const auto arr = elementsOf<3>(value_item, n);
+          CatProofOfPossession por;
+          if (!arr[0].isFloat()) {
+            throw InvalidClaimValueError(
+                "'catpor' probability must be a float");
+          }
+          por.probability = arr[0].floatValue();
+          if (!arr[1].isBytes()) {
+            throw InvalidClaimValueError(
+                "'catpor' identifier must be a byte string");
+          }
+          {
+            const auto id = arr[1].bytes();
+            por.identifier.assign(id.begin(), id.end());
+          }
+          if (n == 3) {
+            if (!arr[2].isUint()) {
+              throw InvalidClaimValueError(
+                  "'catpor' expiry must be an unsigned integer");
+            }
+            const uint64_t e = arr[2].arg();
+            if (e >
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+              throw InvalidClaimValueError("'catpor' expiry exceeds int64");
+            }
+            por.expiry = static_cast<int64_t>(e);
+          }
+          if (!por.is_valid()) {
+            throw InvalidClaimValueError(
+                "'catpor' probability out of [0,1] or empty identifier");
+          }
+          token.cat.catpor = std::move(por);
+        }
+        break;
+
+      case CLAIM_CATV:
+        if (!value_item.isUint()) {
+          throw InvalidClaimValueError("'catv' must be an unsigned integer");
+        }
+        {
+          const uint64_t v = value_item.arg();
+          if (v > std::numeric_limits<uint32_t>::max()) {
+            throw InvalidClaimValueError("'catv' exceeds uint32 range");
+          }
+          if (v != 1) {
+            throw InvalidClaimValueError(
+                "'catv' value is not a supported CAT version (only 1)");
+          }
+          token.cat.catv = static_cast<uint32_t>(v);
+        }
+        break;
+
+      case CLAIM_CATU:
+        if (!value_item.isMap()) {
+          throw InvalidClaimValueError("'catu' must be a CBOR map");
+        }
+        {
+          CatUriMatchMap catu;
+          Children u(value_item);
+          const size_t u_size = u.count();
+          if (u_size == 0) {
+            throw InvalidClaimValueError("'catu' must not be empty");
+          }
+          for (size_t k = 0; k < u_size; ++k) {
+            const ItemView lbl = u.next();
+            const ItemView entry = u.next();
+            int64_t label = 0;
+            if (lbl.isUint()) {
+              const uint64_t raw = lbl.arg();
+              if (raw >
+                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                throw InvalidClaimValueError(
+                    "'catu' component label exceeds int64 range");
+              }
+              label = static_cast<int64_t>(raw);
+            } else if (lbl.isNegint()) {
+              const uint64_t mag = lbl.arg();
+              if (mag >
+                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                throw InvalidClaimValueError(
+                    "'catu' negative label exceeds int64 range");
+              }
+              label = -static_cast<int64_t>(mag) - 1;
+            } else {
+              throw InvalidClaimValueError(
+                  "'catu' component label must be an integer");
+            }
+            if (!entry.isMap() || entry.arg() != 1) {
+              throw InvalidClaimValueError(
+                  "'catu' component must be a single-entry match map");
+            }
+            Children mp(entry);
+            const ItemView mkey = mp.next();
+            const ItemView mval = mp.next();
+            if (!mkey.isUint()) {
+              throw InvalidClaimValueError(
+                  "'catu' match type must be an unsigned integer");
+            }
+            const uint64_t type_u = mkey.arg();
+            if (type_u > 6) {
+              throw InvalidClaimValueError("'catu' unknown match type");
+            }
+            UriComponentMatch match;
+            match.type = static_cast<UriMatchType>(type_u);
+            const bool hashed = match.type == UriMatchType::SHA256 ||
+                                match.type == UriMatchType::SHA512_256;
+            if (hashed) {
+              if (!mval.isBytes()) {
+                throw InvalidClaimValueError(
+                    "'catu' hash match value must be a byte string");
+              }
+              match.value =
+                  bytesOf(mval, "'catu' value", internal::kMaxClaimStringBytes);
+            } else {
+              if (!mval.isText()) {
+                throw InvalidClaimValueError(
+                    "'catu' match value must be a text string");
+              }
+              const std::string v = extract_string(mval);
+              match.value.assign(v.begin(), v.end());
+            }
+            catu.components.emplace(label, std::move(match));
+          }
+          token.cat.catu = std::move(catu);
+        }
+        break;
+
+      case CLAIM_CATM:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catm' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_METHODS = 32;
+          if (n == 0) {
+            throw InvalidClaimValueError("'catm' must not be empty");
+          }
+          if (n > MAX_METHODS) {
+            throw InvalidClaimValueError("Too many 'catm' entries");
+          }
+          std::vector<std::string> methods;
+          methods.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView m = el.next();
+            if (!m.isText()) {
+              throw InvalidClaimValueError(
+                  "'catm' entries must be text strings");
+            }
+            methods.emplace_back(extract_string(m));
+          }
+          token.cat.catm = std::move(methods);
+        }
+        break;
+
+      case CLAIM_CATALPN:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catalpn' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_ALPN = 32;
+          if (n == 0) {
+            throw InvalidClaimValueError("'catalpn' must not be empty");
+          }
+          if (n > MAX_ALPN) {
+            throw InvalidClaimValueError("Too many 'catalpn' entries");
+          }
+          std::vector<std::vector<uint8_t>> alpn;
+          alpn.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView a = el.next();
+            if (!a.isBytes()) {
+              throw InvalidClaimValueError(
+                  "'catalpn' entries must be byte strings");
+            }
+            const auto b = a.bytes();
+            alpn.emplace_back(b.begin(), b.end());
+          }
+          token.cat.catalpn = std::move(alpn);
+        }
+        break;
+
+      case CLAIM_CATH:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'cath' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_HDRS = 32;
+          if (n == 0) {
+            throw InvalidClaimValueError("'cath' must not be empty");
+          }
+          if (n > MAX_HDRS) {
+            throw InvalidClaimValueError("Too many 'cath' entries");
+          }
+          CatHostHeaderMatchList cath;
+          cath.entries.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView e = el.next();
+            if (!e.isArray() || e.arg() != 2) {
+              throw InvalidClaimValueError(
+                  "'cath' entry must be [name, [type, value]]");
+            }
+            const auto pair = elementsOf<2>(e, 2);
+            if (!pair[0].isText()) {
+              throw InvalidClaimValueError(
+                  "'cath' header name must be a text string");
+            }
+            if (!pair[1].isArray() || pair[1].arg() != 2) {
+              throw InvalidClaimValueError(
+                  "'cath' match must be [type, value]");
+            }
+            const auto m = elementsOf<2>(pair[1], 2);
+            if (!m[0].isUint()) {
+              throw InvalidClaimValueError("'cath' match type must be uint");
+            }
+            const uint64_t type_u = m[0].arg();
+            if (type_u > 6) {
+              throw InvalidClaimValueError("'cath' unknown match type");
+            }
+            if (!m[1].isBytes()) {
+              throw InvalidClaimValueError(
+                  "'cath' match value must be a byte string");
+            }
+            CatHeaderMatch hm;
+            hm.name = extract_string(pair[0]);
+            hm.match.type = static_cast<UriMatchType>(type_u);
+            const auto mv = m[1].bytes();
+            hm.match.value.assign(mv.begin(), mv.end());
+            cath.entries.push_back(std::move(hm));
+          }
+          token.cat.cath = std::move(cath);
+        }
+        break;
+
+      case CLAIM_CATNIP:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catnip' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_NIPS = 32;
+          if (n == 0) {
+            throw InvalidClaimValueError("'catnip' must not be empty");
+          }
+          if (n > MAX_NIPS) {
+            throw InvalidClaimValueError("Too many 'catnip' entries");
+          }
+          std::vector<CatNipEntry> nips;
+          nips.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            nips.push_back(decodeCatNipEntryV(el.next()));
+          }
+          token.cat.catnip = std::move(nips);
+        }
+        break;
+
+      case CLAIM_CATGEOISO3166:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catgeoiso3166' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_ISO = 250;
+          if (n == 0) {
+            throw InvalidClaimValueError("'catgeoiso3166' must not be empty");
+          }
+          if (n > MAX_ISO) {
+            throw InvalidClaimValueError("Too many 'catgeoiso3166' entries");
+          }
+          std::vector<std::string> codes;
+          codes.reserve(n);
+          auto check_iso_shape = [](const std::string& s) {
+            const size_t len = s.size();
+            if (len == 2) {
+              for (char c : s) {
+                if (c < 'A' || c > 'Z') return false;
+              }
+              return true;
+            }
+            if (len == 3) {
+              bool all_alpha = true;
+              bool all_digit = true;
+              for (char c : s) {
+                if (c < 'A' || c > 'Z') all_alpha = false;
+                if (c < '0' || c > '9') all_digit = false;
+              }
+              return all_alpha || all_digit;
+            }
+            return false;
+          };
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView c = el.next();
+            if (!c.isText()) {
+              throw InvalidClaimValueError(
+                  "'catgeoiso3166' entries must be text strings");
+            }
+            std::string code = extract_string(c);
+            if (!check_iso_shape(code)) {
+              throw InvalidClaimValueError(
+                  "'catgeoiso3166' entry is not a well-formed ISO 3166 code "
+                  "(expected 2 uppercase, 3 uppercase, or 3 digits)");
+            }
+            codes.emplace_back(std::move(code));
+          }
+          token.cat.catgeoiso3166 = std::move(codes);
+        }
+        break;
+
+      case CLAIM_CATGEOCOORD:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catgeocoord' must be an array");
+        }
+        {
+          const size_t zones = value_item.arg();
+          constexpr size_t kMaxGeoZones = 64;
+          if (zones == 0 || zones > kMaxGeoZones) {
+            throw InvalidClaimValueError(
+                "'catgeocoord' zone count out of range");
+          }
+          auto read_number = [](ItemView it) -> double {
+            if (it.isUint()) return static_cast<double>(it.arg());
+            if (it.isNegint()) {
+              return -1.0 - static_cast<double>(it.arg());
+            }
+            if (it.isFloat()) {
+              return it.floatValue();
+            }
+            throw InvalidClaimValueError(
+                "'catgeocoord' values must be numbers");
+          };
+          std::vector<GeoCoordinate> list;
+          list.reserve(zones);
+          Children zs(value_item);
+          for (size_t z = 0; z < zones; ++z) {
+            const ItemView zone = zs.next();
+            if (!zone.isArray() || zone.arg() < 2 || zone.arg() > 3) {
+              throw InvalidClaimValueError(
+                  "'catgeocoord' zone must be [lat, lon, ?radius]");
+            }
+            const auto arr = elementsOf<3>(zone, zone.arg());
+            std::optional<double> radius;
+            if (zone.arg() == 3) radius = read_number(arr[2]);
+            auto coord = GeoCoordinate::createSafe(read_number(arr[0]),
+                                                   read_number(arr[1]), radius);
+            if (!coord.has_value()) {
+              throw InvalidClaimValueError("'catgeocoord' out of range");
+            }
+            list.push_back(*coord);
+          }
+          token.cat.catgeocoord = std::move(list);
+        }
+        break;
+
+      case CLAIM_GEOHASH:
+        if (value_item.isText()) {
+          token.cat.geohash = GeohashClaimValue(extract_string(value_item));
+        } else if (value_item.isArray()) {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_GEOHASH = 32;
+          if (n > MAX_GEOHASH) {
+            throw InvalidClaimValueError("Too many 'geohash' entries");
+          }
+          std::vector<std::string> hashes;
+          hashes.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView h = el.next();
+            if (!h.isText()) {
+              throw InvalidClaimValueError(
+                  "'geohash' array entries must be text strings");
+            }
+            hashes.emplace_back(extract_string(h));
+          }
+          token.cat.geohash = GeohashClaimValue(std::move(hashes));
+        } else {
+          throw InvalidClaimValueError(
+              "'geohash' must be a text string or array of strings");
+        }
+        break;
+
+      case CLAIM_CATGEOALT:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catgeoalt' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          if (n < 1 || n > 2) {
+            throw InvalidClaimValueError(
+                "'catgeoalt' must have 1 or 2 elements");
+          }
+          const auto arr = elementsOf<2>(value_item, n);
+          auto read_int32 = [](ItemView it) -> int32_t {
+            if (it.isUint()) {
+              const uint64_t v = it.arg();
+              if (v >
+                  static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                throw InvalidClaimValueError(
+                    "'catgeoalt' int exceeds int32 range");
+              }
+              return static_cast<int32_t>(v);
+            }
+            if (it.isNegint()) {
+              const uint64_t mag = it.arg();
+              if (mag >
+                  static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                throw InvalidClaimValueError(
+                    "'catgeoalt' negint exceeds int32 range");
+              }
+              return -static_cast<int32_t>(mag) - 1;
+            }
+            throw InvalidClaimValueError(
+                "'catgeoalt' element must be an integer");
+          };
+          GeoAltitude alt;
+          alt.altitude = read_int32(arr[0]);
+          if (n == 2) {
+            alt.deviation = read_int32(arr[1]);
+          }
+          token.cat.catgeoalt = alt;
+        }
+        break;
+
+      case CLAIM_CATTPK:
+        if (!value_item.isBytes()) {
+          throw InvalidClaimValueError("'cattpk' must be a byte string");
+        }
+        token.cat.cattpk =
+            bytesOf(value_item, "'cattpk'", internal::kMaxClaimStringBytes);
+        break;
+
+      case CLAIM_SUB:
+        if (!value_item.isText()) {
+          throw InvalidClaimValueError("'sub' must be a text string");
+        }
+        token.informational.sub = extract_string(value_item);
+        break;
+
+      case CLAIM_IAT: {
+        int64_t iat_val;
+        if (!decodeNumericDateV(value_item, /*round_up_on_fraction=*/false,
+                                iat_val)) {
+          throw InvalidClaimValueError(
+              "'iat' must be a NumericDate (uint, negint, or non-NaN float in "
+              "int64 range)");
+        }
+        token.informational.iat = iat_val;
+        break;
+      }
+
+      case CLAIM_CATIFDATA:
+        if (value_item.isText()) {
+          token.informational.catifdata = CatIfData(extract_string(value_item));
+        } else if (value_item.isArray()) {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_IFDATA = 32;
+          if (n > MAX_IFDATA) {
+            throw InvalidClaimValueError("Too many 'catifdata' entries");
+          }
+          std::vector<std::string> vals;
+          vals.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView v = el.next();
+            if (!v.isText()) {
+              throw InvalidClaimValueError(
+                  "'catifdata' array entries must be text strings");
+            }
+            vals.emplace_back(extract_string(v));
+          }
+          token.informational.catifdata = CatIfData(std::move(vals));
+        } else {
+          throw InvalidClaimValueError(
+              "'catifdata' must be a text string or array of strings");
+        }
+        break;
+
+      case CLAIM_CNF:
+        if (depth > 0) rejectNested("cnf");
+        if (!value_item.isMap()) {
+          throw InvalidClaimValueError("'cnf' must be a CBOR map");
+        }
+        {
+          CatConfirmation cnf;
+          Children cp(value_item);
+          const size_t cnf_size = cp.count();
+          if (cnf_size == 0) {
+            throw InvalidClaimValueError("'cnf' must not be empty");
+          }
+          auto thumbprint = [](ItemView v, const char* name) {
+            if (!v.isBytes() || v.arg() != 32) {
+              throw InvalidClaimValueError(std::string("'cnf' ") + name +
+                                           " must be a 32-byte SHA-256 value");
+            }
+            const auto d = v.bytes();
+            return std::vector<uint8_t>(d.begin(), d.end());
+          };
+          for (size_t k = 0; k < cnf_size; ++k) {
+            const ItemView lbl = cp.next();
+            const ItemView val = cp.next();
+            if (!lbl.isUint()) {
+              throw InvalidClaimValueError(
+                  "'cnf' carries an unsupported confirmation method");
+            }
+            switch (lbl.arg()) {
+              case cnf_labels::CKT:
+                cnf.ckt = thumbprint(val, "ckt");
+                break;
+              case cnf_labels::JKT:
+                cnf.jkt = thumbprint(val, "jkt");
+                break;
+              case cnf_labels::KID:
+                if (!val.isBytes()) {
+                  throw InvalidClaimValueError(
+                      "'cnf' kid must be a byte string");
+                }
+                cnf.kid = bytesOf(val, "'cnf' kid", 256);
+                break;
+              case cnf_labels::COSE_KEY: {
+                // Rare path: parse through libcbor exactly as the reference
+                // decoder does, then keep the canonical encoding.
+                const auto loaded = loadSubItem(val);
+                const auto key = CosePublicKey::fromItem(loaded.get());
+                cnf.cose_key = key.encode();
+                break;
+              }
+              default:
+                throw InvalidClaimValueError(
+                    "'cnf' carries an unsupported confirmation method");
+            }
+          }
+          token.dpop.cnf = std::move(cnf);
+        }
+        break;
+
+      case CLAIM_CATDPOP:
+        if (depth > 0) rejectNested("catdpop");
+        if (!value_item.isMap()) {
+          throw InvalidClaimValueError("'catdpop' must be a CBOR map");
+        }
+        {
+          constexpr int64_t kCrit = -1;
+          constexpr int64_t kWindow = 0;
+          constexpr int64_t kJti = 1;
+          CatDpopSettings settings;
+          Children dp(value_item);
+          const size_t dp_size = dp.count();
+          for (size_t k = 0; k < dp_size; ++k) {
+            const ItemView key = dp.next();
+            const ItemView val = dp.next();
+            int64_t label = 0;
+            if (!decodeAlgV(key, label)) {
+              throw InvalidClaimValueError("'catdpop' keys must be integers");
+            }
+            if (label == kWindow) {
+              if (!val.isUint() || val.arg() == 0 ||
+                  val.arg() > static_cast<uint64_t>(
+                                  std::numeric_limits<int64_t>::max())) {
+                throw InvalidClaimValueError(
+                    "'catdpop' window must be a positive integer");
+              }
+              settings.window_seconds = static_cast<int64_t>(val.arg());
+            } else if (label == kJti) {
+              if (val.isUint() && val.arg() <= 1) {
+                settings.honor_jti = val.arg() == 1;
+              } else if (val.isBool()) {
+                settings.honor_jti = val.boolValue();
+              } else {
+                throw InvalidClaimValueError("'catdpop' jti must be 0 or 1");
+              }
+            } else if (label == kCrit) {
+              if (!val.isArray() || val.arg() == 0) {
+                throw InvalidClaimValueError(
+                    "'catdpop' crit must be a non-empty array");
+              }
+              std::vector<int64_t> crit;
+              Children c(val);
+              for (size_t ci = 0; ci < c.count(); ++ci) {
+                int64_t ck = 0;
+                if (!decodeAlgV(c.next(), ck) || ck == kCrit || ck == kWindow ||
+                    ck == kJti) {
+                  throw InvalidClaimValueError(
+                      "'catdpop' crit must list extension keys only");
+                }
+                crit.push_back(ck);
+              }
+              settings.crit = std::move(crit);
+            }
+          }
+          if (settings.crit && !settings.crit->empty()) {
+            throw InvalidClaimValueError(
+                "'catdpop' marks an unsupported setting as critical");
+          }
+          token.dpop.catdpop = std::move(settings);
+        }
+        break;
+
+      case CLAIM_CATIF:
+      case CLAIM_CATR:
+        if (!value_item.isMap() && !value_item.isBytes()) {
+          throw InvalidClaimValueError(
+              "'catif'/'catr' must be a CBOR map or byte string");
+        }
+        {
+          // Rare path: store libcbor's re-serialization, exactly as the
+          // reference decoder does (it can differ from the wire bytes, e.g.
+          // for integers in wider heads than needed).
+          const auto loaded = loadSubItem(value_item);
+          unsigned char* buf = nullptr;
+          size_t buf_size = 0;
+          const size_t len =
+              cbor_serialize_alloc(loaded.get(), &buf, &buf_size);
+          if (len == 0) {
+            if (buf) free(buf);
+            throw InvalidCborError("Failed to serialize catif/catr");
+          }
+          CatRequestDirective dir;
+          dir.raw.assign(buf, buf + len);
+          free(buf);
+          if (claim_id == CLAIM_CATIF) {
+            token.request.catif = std::move(dir);
+          } else {
+            token.request.catr = std::move(dir);
+          }
+        }
+        break;
+
+      case CLAIM_MOQT:
+        decodeMoqtClaimV(value_item, token, depth == 0);
+        break;
+
+      case CLAIM_MOQT_REVAL:
+        if (depth > 0) rejectNested("moqt-reval");
+        token.extended.moqt_reval = decodeMoqtRevalV(value_item);
+        break;
+
+      case CLAIM_OR:
+        token.composite.orClaim =
+            decodeCompositeV<CompositeOperator::OR>(value_item, depth);
+        break;
+
+      case CLAIM_NOR:
+        token.composite.norClaim =
+            decodeCompositeV<CompositeOperator::NOR>(value_item, depth);
+        break;
+
+      case CLAIM_AND:
+        token.composite.andClaim =
+            decodeCompositeV<CompositeOperator::AND>(value_item, depth);
+        break;
+
+      default:
+        // Unknown / unregistered claim ids are ignored (CTA-5007-B §4.5).
+        CAT_LOG_DEBUG("Ignoring unregistered CAT claim id: {}", claim_id);
+        token.unrecognized_claim_keys.push_back(claim_id);
+        break;
+    }
+  }
+
+  if (token.dpop.catdpop && !token.dpop.cnf) {
+    throw InvalidClaimValueError("'catdpop' requires a 'cnf' claim");
+  }
+  return token;
+}
+
 }  // namespace
+
+CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
+  // One allocation-free strict pass over the payload (definite lengths, no
+  // duplicate keys, only the RFC 9164 catnip tags 52/54, no trailing bytes,
+  // size and depth caps), then the claims are read in place: nothing is
+  // copied except into the decoded token's own fields.
+  internal::validateStrict(cborData, payloadOptions());
+  return decodeClaimSetV(ItemView(cborData), 0);
+}
 
 std::vector<uint8_t> Cwt::createCoseHeader() const {
   try {
