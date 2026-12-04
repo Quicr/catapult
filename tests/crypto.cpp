@@ -1,5 +1,6 @@
 #include "catapult/crypto.hpp"
 
+#include <cbor.h>
 #include <doctest/doctest.h>
 
 #include <atomic>
@@ -343,4 +344,32 @@ TEST_CASE("A copied HMAC key outlives the original") {
   CHECK(copy->sign(msg) == sig);
   CHECK_FALSE(
       HmacSha256Algorithm(std::vector<uint8_t>(32, 5)).verify(msg, sig));
+}
+
+TEST_CASE("Enc_structure matches libcbor's encoding at every head size") {
+  // Expected bytes from libcbor, an independent encoder.
+  auto reference = [](const std::vector<uint8_t>& prot,
+                      const std::vector<uint8_t>& aad) {
+    cbor_item_t* a = cbor_new_definite_array(3);
+    REQUIRE(cbor_array_push(a, cbor_move(cbor_build_string("Encrypt0"))));
+    REQUIRE(cbor_array_push(
+        a, cbor_move(cbor_build_bytestring(prot.data(), prot.size()))));
+    REQUIRE(cbor_array_push(
+        a, cbor_move(cbor_build_bytestring(aad.data(), aad.size()))));
+    unsigned char* buf = nullptr;
+    size_t cap = 0;
+    const size_t n = cbor_serialize_alloc(a, &buf, &cap);
+    std::vector<uint8_t> out(buf, buf + n);
+    free(buf);
+    cbor_decref(&a);
+    return out;
+  };
+  for (size_t len : {0, 1, 23, 24, 255, 256, 65535, 65536}) {
+    CAPTURE(len);
+    const std::vector<uint8_t> prot(len, 0xa1);
+    for (size_t aadLen : {0, 24}) {
+      const std::vector<uint8_t> aad(aadLen, 0x5c);
+      CHECK(createCoseEncrypt0Aad(prot, aad) == reference(prot, aad));
+    }
+  }
 }

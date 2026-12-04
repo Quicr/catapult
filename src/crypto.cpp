@@ -22,6 +22,7 @@
 #include "catapult/base64.hpp"
 #include "catapult/cwt.hpp"
 #include "catapult/internal/cbor_owned.hpp"
+#include "catapult/internal/cbor_writer.hpp"
 #include "catapult/internal/ecdsa.hpp"
 #include "catapult/logging.hpp"
 
@@ -220,37 +221,6 @@ class Mac0StructureBuilder : public SigStructureBuilder {
   }
 };
 
-// COSE_Encrypt0 Enc_structure implementation (RFC 8152 §5.3):
-//   Enc_structure = [ context: "Encrypt0", protected, external_aad ]
-// The serialized Enc_structure is used as the AAD input to the AEAD; it does
-// not include the plaintext.
-class Enc0StructureBuilder : public SigStructureBuilder {
- private:
-  std::span<const uint8_t> protectedHeader_;
-  std::span<const uint8_t> externalAAD_;
-
- public:
-  Enc0StructureBuilder(std::span<const uint8_t> protectedHeader,
-                       std::span<const uint8_t> externalAAD)
-      : protectedHeader_(protectedHeader), externalAAD_(externalAAD) {}
-
-  std::vector<uint8_t> build() override {
-    try {
-      auto encStructure = createArray(3);
-      addString(encStructure, "Encrypt0");
-      addByteString(encStructure, protectedHeader_);
-      addByteString(encStructure, externalAAD_);
-      return serialize(encStructure);
-    } catch (const std::exception& e) {
-      CAT_LOG_ERROR("Failed to create COSE_Encrypt0 Enc_structure: {}",
-                    e.what());
-      throw InvalidCborError(
-          std::string("COSE_Encrypt0 Enc_structure creation failed: ") +
-          e.what());
-    }
-  }
-};
-
 // Multi-signature implementation
 class MultiSignatureStructureBuilder : public SigStructureBuilder {
  private:
@@ -323,11 +293,22 @@ std::vector<uint8_t> createCoseMac0Input(
   return builder.build();
 }
 
+// Enc_structure = ["Encrypt0", protected, external_aad] (RFC 9052 §5.3),
+// the AEAD's associated data. Written directly, in one buffer of the exact
+// size: the verify path runs it on every COSE_Encrypt0 token.
 std::vector<uint8_t> createCoseEncrypt0Aad(
     std::span<const uint8_t> protectedHeader,
     std::span<const uint8_t> externalAAD) {
-  Enc0StructureBuilder builder(protectedHeader, externalAAD);
-  return builder.build();
+  constexpr std::string_view kContext = "Encrypt0";
+  constexpr size_t kMaxHead = 9;
+  internal::CborWriter w(1 + 1 + kContext.size() + kMaxHead +
+                         protectedHeader.size() + kMaxHead +
+                         externalAAD.size());
+  w.array(3);
+  w.text(kContext);
+  w.bytes(protectedHeader);
+  w.bytes(externalAAD);
+  return w.take();
 }
 
 std::vector<uint8_t> createJwtSigningInput(
