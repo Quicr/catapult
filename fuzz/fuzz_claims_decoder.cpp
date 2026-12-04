@@ -2,7 +2,9 @@
 // agree with the libcbor reference decoder (internal::decodePayloadReference)
 // on every input: both throw the same exception class, or both succeed with
 // byte-identical re-encodings, equal claim-key lists and the same moqt
-// "unrecognized" flag.
+// "unrecognized" flag. A third decode goes through one ClaimBuffers kept
+// across every input, recycling each token, and must agree too: nothing of
+// an earlier input may show through.
 
 #include <cstdint>
 #include <cstdlib>
@@ -32,10 +34,11 @@ struct Outcome {
 };
 
 template <typename Decode>
-Outcome run(Decode decode, std::span<const uint8_t> in) {
+Outcome run(Decode decode, std::span<const uint8_t> in,
+            ClaimBuffers* recycle = nullptr) {
   Outcome o;
   try {
-    const CatToken t = decode(in);
+    CatToken t = decode(in);
     o.present = t.presentClaimKeys();
     o.unrecognized = t.unrecognizedClaimKeys();
     if (const auto* m = t.extended.getMoqtClaimsReadOnly()) {
@@ -46,6 +49,7 @@ Outcome run(Decode decode, std::span<const uint8_t> in) {
     } catch (const std::exception& e) {
       o.encode_error = typeid(e).name();
     }
+    if (recycle) recycle->recycle(std::move(t));
   } catch (const std::exception& e) {
     o.error = typeid(e).name();
   }
@@ -64,5 +68,10 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
       },
       in);
   if (!(zero_copy == reference)) std::abort();
+  static ClaimBuffers buffers;
+  const Outcome recycled = run(
+      [](std::span<const uint8_t> b) { return Cwt::decodePayload(b, buffers); },
+      in, &buffers);
+  if (!(recycled == zero_copy)) std::abort();
   return 0;
 }

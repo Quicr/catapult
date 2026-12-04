@@ -143,6 +143,21 @@ static void BM_CBOR_Decode_Simple(benchmark::State& state) {
 }
 BENCHMARK(BM_CBOR_Decode_Simple);
 
+// The same decode reusing a recycled token's buffers (ClaimBuffers).
+static void BM_CBOR_Decode_Simple_Recycled(benchmark::State& state) {
+    auto token = CreateSimpleToken();
+    Cwt cwt(ALG_HMAC256_256, token);
+    auto encoded = cwt.encodePayload();
+    ClaimBuffers buffers;
+
+    for (auto _ : state) {
+        auto decoded = Cwt::decodePayload(encoded, buffers);
+        benchmark::DoNotOptimize(decoded);
+        buffers.recycle(std::move(decoded));
+    }
+}
+BENCHMARK(BM_CBOR_Decode_Simple_Recycled);
+
 static void BM_CBOR_Decode_Medium(benchmark::State& state) {
     auto token = CreateMediumToken();
     Cwt cwt(ALG_ES256, token);
@@ -166,6 +181,20 @@ static void BM_CBOR_Decode_Complex(benchmark::State& state) {
     }
 }
 BENCHMARK(BM_CBOR_Decode_Complex);
+
+static void BM_CBOR_Decode_Complex_Recycled(benchmark::State& state) {
+    auto token = CreateComplexToken();
+    Cwt cwt(ALG_ES256, token);
+    auto encoded = cwt.encodePayload();
+    ClaimBuffers buffers;
+
+    for (auto _ : state) {
+        auto decoded = Cwt::decodePayload(encoded, buffers);
+        benchmark::DoNotOptimize(decoded);
+        buffers.recycle(std::move(decoded));
+    }
+}
+BENCHMARK(BM_CBOR_Decode_Complex_Recycled);
 
 // CBOR Roundtrip Benchmarks
 static void BM_CBOR_Roundtrip_Simple(benchmark::State& state) {

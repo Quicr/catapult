@@ -470,6 +470,7 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         tests/policy_cache.cpp
         tests/verified_token_cache.cpp
         tests/try_validate.cpp
+        tests/claim_buffers.cpp
         tests/reference_policies.cpp
         tests/replay_store.cpp
         tests/revalidation_callback.cpp

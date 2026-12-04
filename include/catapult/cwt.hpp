@@ -26,6 +26,10 @@ namespace catapult {
 
 // Forward declarations
 class KeyResolver;
+class ClaimBuffers;
+namespace internal {
+struct TokenRecycler;
+}  // namespace internal
 
 /**
  * @brief RAII wrapper for CBOR items
@@ -159,6 +163,14 @@ class Cwt {
   static CatToken decodePayload(std::span<const uint8_t> cborData);
 
   /**
+   * @brief decodePayload() that takes the decoded token's strings and
+   *        vectors from `buffers` where it can, so that a token shaped
+   *        like one recycled before decodes without allocating.
+   */
+  static CatToken decodePayload(std::span<const uint8_t> cborData,
+                                ClaimBuffers& buffers);
+
+  /**
    * @brief Create and sign/MAC/encrypt a CWT (RFC 8392)
    * @param mode Creation mode (Signed, MACed, or Encrypted)
    * @param algorithm Cryptographic algorithm implementation
@@ -283,14 +295,15 @@ class Cwt {
       std::span<const uint8_t> cwtBytes,
       const class CryptographicAlgorithm& algorithm,
       const ParseLimits& limits = ParseLimits::defaults(),
-      Rejection* why = nullptr);
+      Rejection* why = nullptr, ClaimBuffers* buffers = nullptr);
 
   /// tryValidateCwt() with a KeyResolver, which it queries with
-  /// KeyResolver::find().
+  /// KeyResolver::find(). `buffers`, when given, is used as by
+  /// decodePayload(bytes, buffers).
   static std::optional<Cwt> tryValidateCwt(
       std::span<const uint8_t> cwtBytes, const class KeyResolver& resolver,
       const ParseLimits& limits = ParseLimits::defaults(),
-      Rejection* why = nullptr);
+      Rejection* why = nullptr, ClaimBuffers* buffers = nullptr);
 
   /**
    * @brief Which configured signers a multi-signed CWT must carry.
@@ -376,6 +389,46 @@ class Cwt {
    * @return CBOR-encoded COSE header bytes
    */
   std::vector<uint8_t> createCoseHeader() const;
+};
+
+/**
+ * @brief Buffers kept between decodes, so that decoding tokens shaped like
+ *        ones seen before allocates nothing.
+ *
+ * A relay that validates every request hands each token back when it is
+ * done with it; the next decode reuses that token's strings and vectors
+ * (claim keys, `iss`, `sub`, `aud`, `cti`, the `moqt` scopes) instead of
+ * allocating new ones. A decoded token never holds anything of a recycled
+ * one: the decode builds a new token as always, and every buffer it takes
+ * is emptied or overwritten first.
+ *
+ * Bounded: only a few dozen buffers are kept, none larger than 4 KiB. Not
+ * thread-safe; keep one per thread.
+ *
+ * @code
+ *   thread_local ClaimBuffers buffers;
+ *   auto cwt = Cwt::tryValidateCwt(bytes, resolver, limits, &why, &buffers);
+ *   if (cwt) { ...authorize with cwt->payload...;
+ * buffers.recycle(*std::move(cwt)); }
+ * @endcode
+ */
+class ClaimBuffers {
+ public:
+  ClaimBuffers();
+  ~ClaimBuffers();
+  ClaimBuffers(ClaimBuffers&&) noexcept;
+  ClaimBuffers& operator=(ClaimBuffers&&) noexcept;
+  ClaimBuffers(const ClaimBuffers&) = delete;
+  ClaimBuffers& operator=(const ClaimBuffers&) = delete;
+
+  /// Keep the buffers of a token the caller has finished with. Like any
+  /// moved-from object, `done` is left valid but unspecified.
+  void recycle(CatToken&& done);
+  void recycle(Cwt&& done) { recycle(std::move(done.payload)); }
+
+ private:
+  friend struct internal::TokenRecycler;
+  std::unique_ptr<internal::TokenRecycler> pools_;
 };
 
 }  // namespace catapult

@@ -8,6 +8,7 @@
 #include <new>
 #include <optional>
 #include <typeinfo>
+#include <utility>
 
 #include "catapult/base64.hpp"
 #include "catapult/cose_key.hpp"
@@ -1706,6 +1707,115 @@ CatToken internal::decodePayloadReference(std::span<const uint8_t> cborData) {
 }
 #endif  // CATAPULT_REFERENCE_DECODERS
 
+// The pools behind ClaimBuffers. Every buffer handed out is emptied first
+// (pop() clears it), and the decoder then fills it from the token being
+// read, so nothing of a recycled token reaches a new one.
+struct internal::TokenRecycler {
+  static constexpr size_t kMaxSpare = 32;         // buffers kept per pool
+  static constexpr size_t kMaxSpareBytes = 4096;  // larger ones are freed
+
+  std::vector<int64_t> keys;
+  std::vector<std::string> strings;
+  std::vector<std::vector<std::string>> lists;
+  std::vector<std::vector<uint8_t>> bytes;
+  std::vector<std::vector<uint64_t>> actions;
+  std::vector<std::vector<MoqtBinaryMatch>> fields;
+  std::vector<std::vector<MoqtScope>> scopes;
+
+  // Pools never grow past kMaxSpare, so recycling never allocates.
+  TokenRecycler() {
+    strings.reserve(kMaxSpare);
+    lists.reserve(kMaxSpare);
+    bytes.reserve(kMaxSpare);
+    actions.reserve(kMaxSpare);
+    fields.reserve(kMaxSpare);
+    scopes.reserve(kMaxSpare);
+  }
+
+  static TokenRecycler* of(ClaimBuffers& b) { return b.pools_.get(); }
+
+  template <typename T>
+  static T pop(std::vector<T>& pool) {
+    if (pool.empty()) return T{};
+    T x = std::move(pool.back());
+    pool.pop_back();
+    x.clear();
+    return x;
+  }
+
+  template <typename T>
+  static void give(std::vector<T>& pool, T&& x) {
+    if (pool.size() >= kMaxSpare ||
+        x.capacity() * sizeof(typename T::value_type) > kMaxSpareBytes) {
+      return;
+    }
+    x.clear();
+    pool.push_back(std::move(x));
+  }
+
+  std::string text(std::string_view v) {
+    std::string s = pop(strings);
+    s.assign(v);
+    return s;
+  }
+
+  std::vector<uint8_t> byteString(std::span<const uint8_t> b) {
+    std::vector<uint8_t> v = pop(bytes);
+    v.assign(b.begin(), b.end());
+    return v;
+  }
+
+  MoqtBinaryMatch match(BinaryMatchType t, MoqtBytes b) {
+    return MoqtBinaryMatch(t, b, pop(bytes));
+  }
+
+  MoqtClaims moqtClaims(size_t n_scopes) {
+    MoqtClaims c;
+    c.scopes_ = pop(scopes);
+    c.scopes_.reserve(n_scopes);
+    return c;
+  }
+
+  void take(CatToken& t) {
+    if (t.present_claim_keys.capacity() > keys.capacity() &&
+        t.present_claim_keys.capacity() * sizeof(int64_t) <= kMaxSpareBytes) {
+      keys = std::move(t.present_claim_keys);
+      keys.clear();
+    }
+    if (t.core.iss) give(strings, std::move(*t.core.iss));
+    if (t.informational.sub) give(strings, std::move(*t.informational.sub));
+    if (t.core.aud) {
+      for (auto& a : *t.core.aud) give(strings, std::move(a));
+      give(lists, std::move(*t.core.aud));
+    }
+    if (t.core.cti) give(bytes, std::move(*t.core.cti));
+    if (t.extended.moqt) {
+      for (auto& sc : t.extended.moqt->scopes_) {
+        give(actions, std::move(sc.actions_));
+        if (sc.namespace_) {
+          for (auto& f : sc.namespace_->fields_) {
+            give(bytes, std::move(f.pattern_));
+          }
+          give(fields, std::move(sc.namespace_->fields_));
+        }
+        if (sc.track_) give(bytes, std::move(sc.track_->pattern_));
+      }
+      give(scopes, std::move(t.extended.moqt->scopes_));
+    }
+  }
+};
+
+ClaimBuffers::ClaimBuffers()
+    : pools_(std::make_unique<internal::TokenRecycler>()) {}
+ClaimBuffers::~ClaimBuffers() = default;
+ClaimBuffers::ClaimBuffers(ClaimBuffers&&) noexcept = default;
+ClaimBuffers& ClaimBuffers::operator=(ClaimBuffers&&) noexcept = default;
+
+void ClaimBuffers::recycle(CatToken&& done) {
+  if (!pools_) pools_ = std::make_unique<internal::TokenRecycler>();
+  pools_->take(done);
+}
+
 namespace {
 
 #ifdef CATAPULT_REFERENCE_DECODERS
@@ -2739,22 +2849,33 @@ std::array<ItemView, N> elementsOf(ItemView array, size_t n) {
   return out;
 }
 
-std::string textOf(ItemView v, std::string_view field, size_t max_bytes) {
+std::string_view textViewOf(ItemView v, std::string_view field,
+                            size_t max_bytes) {
   const auto t = v.text();
   if (t.size() > max_bytes) {
     throw InvalidClaimValueError(std::string(field) +
                                  " exceeds maximum length");
   }
-  return std::string(t);
+  return t;
 }
 
-std::vector<uint8_t> bytesOf(ItemView v, std::string_view field,
-                             size_t max_bytes) {
+std::string textOf(ItemView v, std::string_view field, size_t max_bytes) {
+  return std::string(textViewOf(v, field, max_bytes));
+}
+
+std::span<const uint8_t> bytesViewOf(ItemView v, std::string_view field,
+                                     size_t max_bytes) {
   const auto b = v.bytes();
   if (b.size() > max_bytes) {
     throw InvalidClaimValueError(std::string(field) +
                                  " exceeds maximum length");
   }
+  return b;
+}
+
+std::vector<uint8_t> bytesOf(ItemView v, std::string_view field,
+                             size_t max_bytes) {
+  const auto b = bytesViewOf(v, field, max_bytes);
   return std::vector<uint8_t>(b.begin(), b.end());
 }
 
@@ -2876,9 +2997,21 @@ MoqtBytes bstrViewV(ItemView item) {
   return b;
 }
 
-MoqtBinaryMatch parseMoqtBinaryMatchV(ItemView item) {
+MoqtBinaryMatch parseMoqtBinaryMatchV(ItemView item,
+                                      internal::TokenRecycler* rc) {
+  auto make = [rc](BinaryMatchType t, MoqtBytes b) {
+    if (rc) return rc->match(t, b);
+    switch (t) {
+      case BinaryMatchType::PREFIX:
+        return MoqtBinaryMatch::prefix(b);
+      case BinaryMatchType::SUFFIX:
+        return MoqtBinaryMatch::suffix(b);
+      default:
+        return MoqtBinaryMatch::exact(b);
+    }
+  };
   if (item.isBytes()) {
-    return MoqtBinaryMatch::exact(bstrViewV(item));
+    return make(BinaryMatchType::EXACT, bstrViewV(item));
   }
   if (item.isArray() && item.arg() == 2) {
     const auto el = elementsOf<2>(item, 2);
@@ -2887,9 +3020,9 @@ MoqtBinaryMatch parseMoqtBinaryMatchV(ItemView item) {
     }
     switch (el[0].arg()) {
       case 1:
-        return MoqtBinaryMatch::prefix(bstrViewV(el[1]));
+        return make(BinaryMatchType::PREFIX, bstrViewV(el[1]));
       case 2:
-        return MoqtBinaryMatch::suffix(bstrViewV(el[1]));
+        return make(BinaryMatchType::SUFFIX, bstrViewV(el[1]));
       default:
         throw InvalidClaimValueError("MOQT match tuple has unknown type");
     }
@@ -2898,7 +3031,7 @@ MoqtBinaryMatch parseMoqtBinaryMatchV(ItemView item) {
       "MOQT match must be a byte string or [type, byte string]");
 }
 
-MoqtScope parseMoqtScopeV(ItemView scope) {
+MoqtScope parseMoqtScopeV(ItemView scope, internal::TokenRecycler* rc) {
   if (!scope.isArray()) {
     throw InvalidClaimValueError("MOQT scope must be an array");
   }
@@ -2915,7 +3048,8 @@ MoqtScope parseMoqtScopeV(ItemView scope) {
   if (n_actions == 0 || n_actions > kMaxMoqtActionsPerScope) {
     throw InvalidClaimValueError("MOQT scope action count out of range");
   }
-  std::vector<uint64_t> actions;
+  std::vector<uint64_t> actions =
+      rc ? rc->pop(rc->actions) : std::vector<uint64_t>{};
   actions.reserve(n_actions);
   Children acts(el[0]);
   for (size_t i = 0; i < n_actions; ++i) {
@@ -2936,7 +3070,8 @@ MoqtScope parseMoqtScopeV(ItemView scope) {
     if (n_fields == 0 || n_fields > kMaxMoqtNamespaceFields + 1) {
       throw InvalidClaimValueError("MOQT namespace match count out of range");
     }
-    std::vector<MoqtBinaryMatch> fields;
+    std::vector<MoqtBinaryMatch> fields =
+        rc ? rc->pop(rc->fields) : std::vector<MoqtBinaryMatch>{};
     fields.reserve(n_fields);
     bool exact_length = false;
     Children f(el[1]);
@@ -2950,7 +3085,7 @@ MoqtScope parseMoqtScopeV(ItemView scope) {
         exact_length = true;
         continue;
       }
-      fields.push_back(parseMoqtBinaryMatchV(field));
+      fields.push_back(parseMoqtBinaryMatchV(field, rc));
     }
     if (fields.size() > kMaxMoqtNamespaceFields) {
       throw InvalidClaimValueError("MOQT namespace match count out of range");
@@ -2960,12 +3095,13 @@ MoqtScope parseMoqtScopeV(ItemView scope) {
 
   std::optional<MoqtBinaryMatch> track;
   if (len == 3) {
-    track = parseMoqtBinaryMatchV(el[2]);
+    track = parseMoqtBinaryMatchV(el[2], rc);
   }
   return MoqtScope(std::move(actions), std::move(ns), std::move(track));
 }
 
-void decodeMoqtClaimV(ItemView value, CatToken& token, bool top_level) {
+void decodeMoqtClaimV(ItemView value, CatToken& token, bool top_level,
+                      internal::TokenRecycler* rc) {
   if (!value.isMap()) {
     throw InvalidClaimValueError("'moqt' must be a CBOR map");
   }
@@ -2998,10 +3134,10 @@ void decodeMoqtClaimV(ItemView value, CatToken& token, bool top_level) {
   if (n_scopes == 0 || n_scopes > kMaxMoqtScopes) {
     throw InvalidClaimValueError("'moqt' scope count out of range");
   }
-  auto claims = MoqtClaims::create(n_scopes);
+  auto claims = rc ? rc->moqtClaims(n_scopes) : MoqtClaims::create(n_scopes);
   Children sc(*scopes);
   for (size_t i = 0; i < n_scopes; ++i) {
-    claims.addScope(parseMoqtScopeV(sc.next()));
+    claims.addScope(parseMoqtScopeV(sc.next(), rc));
   }
   if (unrecognized) {
     claims.markUnrecognized();
@@ -3050,7 +3186,8 @@ CborItemPtr loadSubItem(ItemView v) {
   return internal::loadStrict(v.raw(), payloadOptions());
 }
 
-CatToken decodeClaimSetV(ItemView item, size_t depth);
+CatToken decodeClaimSetV(ItemView item, size_t depth,
+                         internal::TokenRecycler* rc = nullptr);
 
 template <CompositeOperator Op>
 std::unique_ptr<TypedCompositeClaim<Op>> decodeCompositeV(ItemView value,
@@ -3079,12 +3216,20 @@ std::unique_ptr<TypedCompositeClaim<Op>> decodeCompositeV(ItemView value,
   return composite;
 }
 
-CatToken decodeClaimSetV(ItemView item, size_t depth) {
+CatToken decodeClaimSetV(ItemView item, size_t depth,
+                         internal::TokenRecycler* rc) {
   if (!item.isMap()) {
     throw InvalidTokenFormatError();
   }
   auto extract_string = [](ItemView v) {
     return textOf(v, "String value", internal::kMaxClaimStringBytes);
+  };
+
+  // A recycled string when buffers were supplied, else a new one.
+  auto owned_string = [rc](ItemView v) {
+    const auto t =
+        textViewOf(v, "String value", internal::kMaxClaimStringBytes);
+    return rc ? rc->text(t) : std::string(t);
   };
 
   CatToken token;
@@ -3093,6 +3238,7 @@ CatToken decodeClaimSetV(ItemView item, size_t depth) {
   if (map_size == 0) {
     return token;
   }
+  if (rc) token.present_claim_keys = std::exchange(rc->keys, {});
   token.present_claim_keys.reserve(map_size);  // one allocation per token
 
   for (size_t i = 0; i < map_size; i++) {
@@ -3120,7 +3266,7 @@ CatToken decodeClaimSetV(ItemView item, size_t depth) {
         if (!value_item.isText()) {
           throw InvalidClaimValueError("'iss' must be a text string");
         }
-        token.core.iss = extract_string(value_item);
+        token.core.iss = owned_string(value_item);
         break;
 
       case CLAIM_AUD:
@@ -3133,7 +3279,8 @@ CatToken decodeClaimSetV(ItemView item, size_t depth) {
           if (array_size > MAX_AUDIENCE_COUNT) {
             throw InvalidClaimValueError("Too many audience values");
           }
-          std::vector<std::string> audiences;
+          std::vector<std::string> audiences =
+              rc ? rc->pop(rc->lists) : std::vector<std::string>{};
           audiences.reserve(array_size);
           Children el(value_item);
           for (size_t j = 0; j < array_size; j++) {
@@ -3142,7 +3289,7 @@ CatToken decodeClaimSetV(ItemView item, size_t depth) {
               throw InvalidClaimValueError(
                   "'aud' array entries must be text strings");
             }
-            audiences.emplace_back(extract_string(a));
+            audiences.emplace_back(owned_string(a));
           }
           token.core.aud = std::move(audiences);
         }
@@ -3176,8 +3323,13 @@ CatToken decodeClaimSetV(ItemView item, size_t depth) {
         if (!value_item.isBytes()) {
           throw InvalidClaimValueError("'cti' must be a byte string");
         }
-        token.core.cti =
-            bytesOf(value_item, "'cti'", internal::kMaxClaimStringBytes);
+        if (rc) {
+          token.core.cti = rc->byteString(
+              bytesViewOf(value_item, "'cti'", internal::kMaxClaimStringBytes));
+        } else {
+          token.core.cti =
+              bytesOf(value_item, "'cti'", internal::kMaxClaimStringBytes);
+        }
         break;
 
       case CLAIM_CATREPLAY:
@@ -3653,7 +3805,7 @@ CatToken decodeClaimSetV(ItemView item, size_t depth) {
         if (!value_item.isText()) {
           throw InvalidClaimValueError("'sub' must be a text string");
         }
-        token.informational.sub = extract_string(value_item);
+        token.informational.sub = owned_string(value_item);
         break;
 
       case CLAIM_IAT: {
@@ -3846,7 +3998,7 @@ CatToken decodeClaimSetV(ItemView item, size_t depth) {
         break;
 
       case CLAIM_MOQT:
-        decodeMoqtClaimV(value_item, token, depth == 0);
+        decodeMoqtClaimV(value_item, token, depth == 0, rc);
         break;
 
       case CLAIM_MOQT_REVAL:
@@ -3892,6 +4044,13 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
   // copied except into the decoded token's own fields.
   internal::validateStrict(cborData, payloadOptions());
   return decodeClaimSetV(ItemView(cborData), 0);
+}
+
+CatToken Cwt::decodePayload(std::span<const uint8_t> cborData,
+                            ClaimBuffers& buffers) {
+  internal::validateStrict(cborData, payloadOptions());
+  return decodeClaimSetV(ItemView(cborData), 0,
+                         internal::TokenRecycler::of(buffers));
 }
 
 std::vector<uint8_t> Cwt::createCoseHeader() const {
@@ -4704,9 +4863,13 @@ std::optional<Cwt> rejected(const Reject& r, Cwt::Rejection* why) {
 }
 
 std::optional<Cwt> decodeVerified(int64_t alg, std::span<const uint8_t> payload,
-                                  Cwt::Rejection* why) {
-  return reportThrown([&] { return Cwt(alg, Cwt::decodePayload(payload)); },
-                      why, Cwt::Rejection::BadClaims);
+                                  Cwt::Rejection* why, ClaimBuffers* buffers) {
+  return reportThrown(
+      [&] {
+        return Cwt(alg, buffers ? Cwt::decodePayload(payload, *buffers)
+                                : Cwt::decodePayload(payload));
+      },
+      why, Cwt::Rejection::BadClaims);
 }
 
 }  // namespace
@@ -4714,7 +4877,7 @@ std::optional<Cwt> decodeVerified(int64_t alg, std::span<const uint8_t> payload,
 std::optional<Cwt> Cwt::tryValidateCwt(std::span<const uint8_t> cwtBytes,
                                        const CryptographicAlgorithm& algorithm,
                                        const ParseLimits& limits,
-                                       Rejection* why) {
+                                       Rejection* why, ClaimBuffers* buffers) {
   const EnvelopeOptions envelope(limits);
   CoseView v;
   bool encrypt0 = false;
@@ -4726,13 +4889,13 @@ std::optional<Cwt> Cwt::tryValidateCwt(std::span<const uint8_t> cwtBytes,
         [&] { return validateCwt(cwtBytes, algorithm, limits); }, why);
   }
   if (const auto r = verifyCoseView(v, algorithm)) return rejected(r, why);
-  return decodeVerified(algorithm.algorithmId(), v.payload, why);
+  return decodeVerified(algorithm.algorithmId(), v.payload, why, buffers);
 }
 
 std::optional<Cwt> Cwt::tryValidateCwt(std::span<const uint8_t> cwtBytes,
                                        const KeyResolver& resolver,
                                        const ParseLimits& limits,
-                                       Rejection* why) {
+                                       Rejection* why, ClaimBuffers* buffers) {
   const EnvelopeOptions envelope(limits);
   CoseView v;
   bool encrypt0 = false;
@@ -4753,7 +4916,7 @@ std::optional<Cwt> Cwt::tryValidateCwt(std::span<const uint8_t> cwtBytes,
     return rejected(reject(Rejection::UnknownKey, "no key for the token"), why);
   }
   if (const auto r = verifyCoseView(v, *algorithm)) return rejected(r, why);
-  auto cwt = decodeVerified(algorithm->algorithmId(), v.payload, why);
+  auto cwt = decodeVerified(algorithm->algorithmId(), v.payload, why, buffers);
   if (!cwt) return cwt;
   std::optional<std::string_view> iss;
   if (cwt->payload.core.iss) iss = *cwt->payload.core.iss;
