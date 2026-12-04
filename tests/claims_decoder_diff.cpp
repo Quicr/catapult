@@ -221,7 +221,7 @@ std::vector<Bytes> fuzzCorpus() {
   std::vector<Bytes> out;
   const std::filesystem::path dir = std::filesystem::path(TEST_DATA_DIR) /
                                     ".." / ".." / "fuzz" / "corpus" /
-                                    "fuzz_cwt_decode_payload";
+                                    "fuzz_claims_decoder";
   if (!std::filesystem::exists(dir)) return out;
   for (const auto& e : std::filesystem::directory_iterator(dir)) {
     std::ifstream f(e.path(), std::ios::binary);
@@ -286,9 +286,10 @@ TEST_SUITE("Zero-copy claim decoder") {
     CHECK(Cwt::decodePayload(unsorted).dpop.cnf->cose_key == key.encode());
   }
 
-  TEST_CASE("Agrees on the payload fuzz corpus") {
+  TEST_CASE("Agrees on the fuzz_claims_decoder seed corpus") {
     const auto corpus = fuzzCorpus();
-    CHECK(corpus.size() >= 100);
+    // The tracked, named seeds (hash-named libFuzzer output is git-ignored).
+    CHECK(corpus.size() >= 20);
     for (const auto& p : corpus) agree(p);
   }
 
