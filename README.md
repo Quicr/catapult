@@ -159,13 +159,16 @@ without writing any code:
 ### Build only the tools
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCATAPULT_INSTALL=OFF
 cmake --build build --target c4m_validate     # just the validator
 cmake --build build --target c4m_generate     # just the generator
 ```
 
 Each target builds only libcatapult and that one binary, not the tests or
 examples. Both need `CATAPULT_ENABLE_JSON=ON` (the default).
+`CATAPULT_INSTALL=OFF` lets the build use the bundled `nlohmann_json`
+submodule; without it, configuring fails unless a system `nlohmann_json` is
+installed.
 
 ### Quick start
 

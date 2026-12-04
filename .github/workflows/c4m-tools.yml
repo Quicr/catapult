@@ -28,7 +28,7 @@ jobs:
     - name: Build c4m_generate and c4m_validate
       run: |
         cmake -S . -B build-tools -DCMAKE_BUILD_TYPE=Release \
-          -DCATAPULT_ENABLE_WERROR=ON
+          -DCATAPULT_ENABLE_WERROR=ON -DCATAPULT_INSTALL=OFF
         cmake --build build-tools --target c4m_generate c4m_validate -j$(nproc)
 
     - name: Generate and validate round trip
