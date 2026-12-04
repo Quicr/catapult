@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <set>
 #include <string>
 #include <utility>
@@ -98,6 +99,11 @@ void walk(cbor_item_t* item, const StrictCborOptions& opts, std::size_t depth) {
       if (opts.require_shortest_integer) {
         checkShortestIntegerEncoding(item);
       }
+      if (opts.require_int64_range && cbor_isa_negint(item) &&
+          cbor_get_int(item) >
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        throw InvalidCborError("Negative integer below -2^63");
+      }
       return;
 
     case CBOR_TYPE_BYTESTRING:
@@ -109,6 +115,10 @@ void walk(cbor_item_t* item, const StrictCborOptions& opts, std::size_t depth) {
     case CBOR_TYPE_STRING:
       if (opts.require_definite_length && cbor_string_is_indefinite(item)) {
         throw InvalidCborError("Indefinite-length string is not canonical");
+      }
+      if (opts.require_valid_utf8 && cbor_string_is_definite(item) &&
+          !isValidUtf8({cbor_string_handle(item), cbor_string_length(item)})) {
+        throw InvalidCborError("Text string is not valid UTF-8");
       }
       return;
 
@@ -151,6 +161,14 @@ void walk(cbor_item_t* item, const StrictCborOptions& opts, std::size_t depth) {
       };
 
       for (std::size_t i = 0; i < n; ++i) {
+        if (opts.strict_map_keys) {
+          const auto kt = cbor_typeof(pairs[i].key);
+          if (kt != CBOR_TYPE_UINT && kt != CBOR_TYPE_NEGINT &&
+              kt != CBOR_TYPE_BYTESTRING && kt != CBOR_TYPE_STRING) {
+            throw InvalidCborError(
+                "CBOR map key must be an integer, text or byte string");
+          }
+        }
         walk(pairs[i].key, opts, depth + 1);
         walk(pairs[i].value, opts, depth + 1);
 
@@ -547,6 +565,44 @@ void preScanStrict(std::span<const uint8_t> data,
 }
 
 }  // namespace
+
+bool isValidUtf8(std::span<const uint8_t> s) noexcept {
+  std::size_t i = 0;
+  const std::size_t n = s.size();
+  while (i < n) {
+    const uint8_t c = s[i];
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
+    std::size_t len;
+    uint32_t cp;
+    if (c >= 0xC2 && c <= 0xDF) {
+      len = 2;
+      cp = c & 0x1Fu;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      len = 3;
+      cp = c & 0x0Fu;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      len = 4;
+      cp = c & 0x07u;
+    } else {
+      return false;  // continuation byte, overlong lead (C0/C1) or > F4
+    }
+    if (n - i < len) return false;
+    for (std::size_t k = 1; k < len; ++k) {
+      const uint8_t b = s[i + k];
+      if ((b & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (b & 0x3Fu);
+    }
+    if (len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) {
+      return false;  // overlong or a UTF-16 surrogate
+    }
+    if (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
+    i += len;
+  }
+  return true;
+}
 
 bool fitsHalfFloat(float f) noexcept {
   if (f == 0.0f || std::isinf(f)) return true;

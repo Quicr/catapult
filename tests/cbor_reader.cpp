@@ -118,6 +118,42 @@ TEST_SUITE("CBOR reader") {
     }
   }
 
+  TEST_CASE("UTF-8, map key types and integer range") {
+    struct Case {
+      Bytes in;
+      bool ok;
+    };
+    const std::vector<Case> cases = {
+        {{0x63, 'a', 'b', 'c'}, true},            // ASCII
+        {{0x62, 0xc3, 0xa9}, true},               // U+00E9
+        {{0x63, 0xe2, 0x82, 0xac}, true},         // U+20AC
+        {{0x64, 0xf0, 0x9f, 0x98, 0x80}, true},   // U+1F600
+        {{0x61, 0xff}, false},                    // invalid byte
+        {{0x62, 0xc0, 0x80}, false},              // overlong NUL
+        {{0x63, 0xe0, 0x80, 0x80}, false},        // overlong 3-byte
+        {{0x63, 0xed, 0xa0, 0x80}, false},        // surrogate U+D800
+        {{0x64, 0xf4, 0x90, 0x80, 0x80}, false},  // above U+10FFFF
+        {{0x62, 0xe2, 0x82}, false},              // truncated sequence
+        {{0x61, 0x80}, false},                    // lone continuation
+        {{0xa1, 0x61, 0xff, 0x00}, false},        // invalid text key
+        {{0xa1, 0x81, 0x01, 0x00}, false},        // array as key
+        {{0xa1, 0xa0, 0x00}, false},              // map as key
+        {{0xa1, 0xf9, 0x3c, 0x00, 0x00}, false},  // float as key
+        {{0xa1, 0xf4, 0x00}, false},              // false as key
+        {{0xa1, 0x41, 0x01, 0x00}, true},         // byte string key
+        {{0xa1, 0x20, 0x00}, true},               // -1 as key
+        {{0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, true},
+        {{0x3b, 0x80, 0, 0, 0, 0, 0, 0, 0}, false},  // -2^63 - 1
+        {{0x3b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, false},
+    };
+    const auto token = StrictCborOptions::signedTokenInput();
+    for (const auto& c : cases) {
+      checkAgree(c.in);
+      CAPTURE(c.in.size());
+      CHECK(newAccepts(c.in, token) == c.ok);
+    }
+  }
+
   TEST_CASE("Agrees with loadStrict on mutated tokens") {
     // A COSE_Mac0 with a realistic claim set, then random byte flips,
     // insertions and truncations of it.

@@ -90,6 +90,19 @@ struct Validator {
     return static_cast<std::size_t>(end - p);
   }
 
+  void checkNegint(uint64_t magnitude) const {
+    if (opts.require_int64_range &&
+        magnitude > static_cast<uint64_t>(INT64_MAX)) {
+      throw InvalidCborError("Negative integer below -2^63");
+    }
+  }
+
+  void checkText(const uint8_t* data, std::size_t size) const {
+    if (opts.require_valid_utf8 && !isValidUtf8({data, size})) {
+      throw InvalidCborError("Text string is not valid UTF-8");
+    }
+  }
+
   // Reads a head; returns major type, additional info and argument.
   void head(uint8_t& major, uint8_t& info, uint64_t& arg) {
     if (p >= end) throw InvalidCborError("Truncated CBOR head");
@@ -162,7 +175,9 @@ struct Validator {
     head(major, info, arg);
     switch (major) {
       case 0:
+        return;
       case 1:
+        checkNegint(arg);
         return;
       case 2:
       case 3:
@@ -170,6 +185,7 @@ struct Validator {
           throw InvalidCborError(
               "CBOR bytestring/textstring length exceeds remaining input");
         }
+        if (major == 3) checkText(p, static_cast<std::size_t>(arg));
         p += arg;
         return;
       case 4:
@@ -242,6 +258,7 @@ struct Validator {
         }
         head(m, info, arg);
         if (m <= 1) {
+          if (m == 1) checkNegint(arg);
           k.kind = m == 0 ? 'u' : 'n';
           k.value = arg;
         } else {
@@ -249,6 +266,7 @@ struct Validator {
             throw InvalidCborError(
                 "CBOR bytestring/textstring length exceeds remaining input");
           }
+          if (m == 3) checkText(p, static_cast<std::size_t>(arg));
           k.kind = m == 2 ? 'b' : 't';
           k.data = p;
           k.size = static_cast<std::size_t>(arg);
@@ -258,6 +276,10 @@ struct Validator {
         k.raw_size = static_cast<std::size_t>(p - start);
         return k;
       }
+    }
+    if (opts.strict_map_keys) {
+      throw InvalidCborError(
+          "CBOR map key must be an integer, text or byte string");
     }
     item(depth);
     k.kind = 'x';
