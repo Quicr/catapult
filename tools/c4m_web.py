@@ -129,7 +129,20 @@ class Tools:
         return self.run(cmd, ok_codes=(0, 1))
 
 
-def make_handler(tools):
+LOOPBACK_NAMES = {"127.0.0.1", "localhost", "::1"}
+WILDCARD_HOSTS = {"0.0.0.0", "::", ""}
+
+
+def host_name(header):
+    """Host header without its port: "[::1]:8080" -> "::1"."""
+    header = (header or "").strip().lower()
+    if header.startswith("["):
+        return header[1:header.find("]")] if "]" in header else ""
+    return header.rsplit(":", 1)[0] if ":" in header else header
+
+
+def make_handler(tools, allowed_hosts):
+    """`allowed_hosts`: Host names to serve, or None to serve any."""
     routes = {
         "/api/keygen": lambda req, tmp: tools.keygen(req),
         "/api/token": tools.token,
@@ -151,7 +164,17 @@ def make_handler(tools):
             self.end_headers()
             self.wfile.write(data)
 
+        def host_ok(self):
+            # A page on another site can point its own hostname at this
+            # server (DNS rebinding); its requests then carry that hostname.
+            if allowed_hosts is None or host_name(self.headers.get("Host")) in allowed_hosts:
+                return True
+            self.send(403, "unexpected Host header", "text/plain")
+            return False
+
         def do_GET(self):
+            if not self.host_ok():
+                return
             if self.path in ("/", "/index.html"):
                 # Read per request so edits to the page show up on reload.
                 self.send(200, PAGE_FILE.read_text(), "text/html; charset=utf-8")
@@ -159,10 +182,24 @@ def make_handler(tools):
                 self.send(404, "not found", "text/plain")
 
         def do_POST(self):
+            if not self.host_ok():
+                return
             route = routes.get(self.path)
             if route is None:
                 return self.send(404, "not found", "text/plain")
-            length = int(self.headers.get("Content-Length") or 0)
+            # JSON only: another site's form or fetch cannot send this
+            # content type without a CORS preflight, which is refused.
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip()
+            if ctype.lower() != "application/json":
+                return self.send(415, json.dumps({"error": "expected application/json"}),
+                                 "application/json")
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0:
+                return self.send(400, json.dumps({"error": "bad Content-Length"}),
+                                 "application/json")
             if length > MAX_BODY:
                 return self.send(413, json.dumps({"error": "request too large"}),
                                  "application/json")
@@ -195,13 +232,29 @@ def main():
                         help="directory holding c4m_generate and c4m_validate")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--allow-host", action="append", default=[],
+                        metavar="NAME",
+                        help="also accept requests addressed to NAME (the "
+                             "machine's name or address when serving beyond "
+                             "localhost); repeatable")
     args = parser.parse_args()
 
+    allowed = LOOPBACK_NAMES | {h.lower() for h in args.allow_host}
+    if args.host.lower() not in WILDCARD_HOSTS:
+        allowed.add(args.host.lower())
+    elif not args.allow_host:
+        # Listening on every interface with no names given: callers may use
+        # any address, so the Host check cannot be applied.
+        allowed = None
+
     tools = Tools(args.build_dir)
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(tools))
-    if args.host not in ("127.0.0.1", "localhost", "::1"):
+    server = ThreadingHTTPServer((args.host, args.port), make_handler(tools, allowed))
+    if args.host not in LOOPBACK_NAMES:
         print("warning: listening beyond localhost; anyone who can reach this "
               "port can use your keys and tokens", file=sys.stderr)
+    if allowed is None:
+        print("warning: no --allow-host given, so the Host check that blocks "
+              "DNS rebinding is off", file=sys.stderr)
     print(f"C4M token tool on http://{args.host}:{args.port}/ (Ctrl-C to stop)")
     try:
         server.serve_forever()

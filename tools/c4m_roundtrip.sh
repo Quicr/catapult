@@ -119,6 +119,9 @@ expect invalid "scope denies, proof matches" --token bound.b64 --key issuer.pub 
 expect invalid "proof from another key" --token bound384.b64 --key issuer.pub \
   --action subscribe --namespace live --track x --proof proof_ed.b64
 expect invalid "--alg disagrees with header" --token plain.b64 --key issuer.pub --alg PS256
+# The header says HS256; the key says ES256. The key decides, so the token
+# is refused rather than checked as an HMAC keyed with the public key.
+expect invalid "HS256 header, ES256 key" --token mac.b64 --key issuer.pub
 
 echo "decode:"
 if "$VAL" --token bound.b64 --decode-only --json | grep -q '"DECODED (UNVERIFIED)"'; then

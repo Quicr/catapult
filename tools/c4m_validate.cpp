@@ -37,8 +37,10 @@ void printUsage(const char* prog) {
          "also\n"
       << "                       works) or HS256 shared secret\n"
       << "  --alg ALG            ES256, PS256 or HS256 (default: from the "
+         "key;\n"
+      << "                       a non-PEM/DER key is an HS256 secret). The "
          "token\n"
-      << "                       header; when given, the header must match)\n"
+      << "                       header must match it.\n"
       << "  --secret-format F    HS256 secret encoding: auto (default), hex,\n"
       << "                       base64, raw\n"
       << "  --decode-only        Skip all checks and print the claims\n"
@@ -442,11 +444,37 @@ int main(int argc, char* argv[]) {
   try {
     // 1. Signature / MAC.
     report.stage = "signature";
-    int64_t use_alg = alg.value_or(*header_alg);
+    // The algorithm comes from --alg or the key, never from the token: its
+    // header is unauthenticated, so it must agree, not decide. A key file
+    // that is not an asymmetric key is an HS256 secret; a PEM file that
+    // does not parse is a bad key, not a secret.
+    int64_t use_alg = ALG_HMAC256_256;
+    if (alg) {
+      use_alg = *alg;
+    } else {
+      try {
+        const Bytes key_bytes = readInput(key_path);
+        const std::string_view key_text(
+            reinterpret_cast<const char*>(key_bytes.data()), key_bytes.size());
+        if (key_text.find("-----BEGIN") != std::string_view::npos) {
+          use_alg = loadAsymmetricKey(key_bytes).alg;
+        } else {
+          try {
+            use_alg = loadAsymmetricKey(key_bytes).alg;
+          } catch (const UsageError&) {
+            use_alg = ALG_HMAC256_256;
+          }
+        }
+      } catch (const UsageError& e) {
+        std::cerr << "error: " << e.what() << "\n";
+        return 2;
+      }
+    }
     if (use_alg != *header_alg) {
-      throw InvalidClaimValueError("token header alg is " +
-                                   algName(*header_alg) + " but --alg is " +
-                                   algName(use_alg));
+      throw InvalidClaimValueError(
+          "token header alg is " + algName(*header_alg) + " but " +
+          (alg ? std::string("--alg") : std::string("the key")) + " is " +
+          algName(use_alg));
     }
     std::unique_ptr<CryptographicAlgorithm> verifier;
     try {

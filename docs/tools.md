@@ -111,7 +111,7 @@ Output: `--format base64` (default, base64url), `hex` or `raw` (CBOR bytes),
 | `--token FILE` | Token to check; `-` reads stdin |
 | `--token-format auto\|raw\|hex\|base64` | Input encoding; `auto` (default) tells hex, base64/base64url and raw CBOR apart |
 | `--key FILE` | Issuer public key (PEM or DER; a private key also works) or HS256 secret (hex, base64 or raw) |
-| `--alg ALG` | Expected algorithm. By default it comes from the token header; if given, the header must match |
+| `--alg ALG` | Expected algorithm. By default it comes from the key: an asymmetric key gives its own algorithm, anything else is an HS256 secret. The token's header, which is unauthenticated, must match; it never chooses the algorithm |
 | `--iss` / `--aud` | Accepted issuers / audiences (repeatable). Skipped with a warning when absent |
 | `--skew SECONDS`, `--now UNIX` | Clock skew tolerance, and the time to validate at (for fixed test vectors) |
 | `--action`, `--namespace`, `--track` | The MOQT request to check against the token's scopes. Without `--action` the scope check is skipped with a warning |
@@ -167,6 +167,17 @@ shell), and keeps keys and tokens in a temporary directory for a single
 request only. It listens on localhost by default. Keys pasted into the page
 are sent to the server, so use `--host 0.0.0.0` only on a trusted network and
 never with production keys.
+
+It answers only requests addressed to localhost, which stops another web
+page from reaching it by pointing its own hostname at your machine (DNS
+rebinding), and it accepts only JSON bodies, which other sites cannot send
+without the browser asking first. When serving beyond localhost, name the
+addresses people will use:
+
+```bash
+python3 tools/c4m_web.py --build-dir build --host 0.0.0.0 \
+    --allow-host mybox.local --allow-host 192.168.1.20
+```
 
 ## Testing: round trip and cat-token vectors
 
