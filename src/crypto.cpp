@@ -359,36 +359,51 @@ SecureVector<uint8_t> HmacSha256Algorithm::generateSecureKey() {
   return key;
 }
 
-std::vector<uint8_t> HmacSha256Algorithm::signImpl(
-    std::span<const uint8_t> data) const {
-  // Use secure memory for intermediate computation to protect against memory
-  // analysis
-  SecureVector<uint8_t> secure_result(EVP_MAX_MD_SIZE);
-  unsigned int len;
+namespace {
 
+// HMAC-SHA256 of `data` into a stack buffer. The output is not secret (it
+// is the tag sent on the wire), so it needs no locked memory; locking a
+// buffer per call cost an mlock/munlock pair on every verify. Callers wipe
+// the buffer when done.
+unsigned int hmacSha256Into(std::span<const uint8_t> key,
+                            std::span<const uint8_t> data,
+                            std::array<uint8_t, EVP_MAX_MD_SIZE>& out) {
+  unsigned int len = 0;
   // HMAC(3) takes `int` for key_len but `size_t` for the data length `n`,
   // so only the key size is narrowed here — the data span passes through
   // unmodified.
-  if (!HMAC(EVP_sha256(), key_.data(), toOpenSslInt(key_.size(), "HMAC key"),
-            data.data(), data.size(), secure_result.data(), &len)) {
+  if (!HMAC(EVP_sha256(), key.data(), toOpenSslInt(key.size(), "HMAC key"),
+            data.data(), data.size(), out.data(), &len)) {
     throw CryptoError("HMAC signing failed");
   }
+  return len;
+}
 
-  // Return regular vector for API compatibility (signature is not secret)
-  return std::vector<uint8_t>(secure_result.begin(),
-                              secure_result.begin() + len);
+}  // namespace
+
+std::vector<uint8_t> HmacSha256Algorithm::signImpl(
+    std::span<const uint8_t> data) const {
+  std::array<uint8_t, EVP_MAX_MD_SIZE> mac;
+  const unsigned int len = hmacSha256Into(key_, data, mac);
+  std::vector<uint8_t> result(mac.begin(), mac.begin() + len);
+  OPENSSL_cleanse(mac.data(), mac.size());
+  return result;
 }
 
 bool HmacSha256Algorithm::verifyImpl(std::span<const uint8_t> data,
                                      std::span<const uint8_t> signature) const {
+  std::array<uint8_t, EVP_MAX_MD_SIZE> mac;
+  bool ok = false;
   try {
-    auto computedSignature = signImpl(data);
+    const unsigned int len = hmacSha256Into(key_, data, mac);
     // Use constant-time comparison to prevent timing attacks
-    return secure_utils::constantTimeEqual(
-        std::span<const uint8_t>(computedSignature), signature);
+    ok = secure_utils::constantTimeEqual(
+        std::span<const uint8_t>(mac.data(), len), signature);
   } catch (const CryptoError&) {
-    return false;
+    ok = false;
   }
+  OPENSSL_cleanse(mac.data(), mac.size());
+  return ok;
 }
 
 int64_t HmacSha256Algorithm::algorithmId() const { return ALG_HMAC256_256; }
