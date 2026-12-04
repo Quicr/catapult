@@ -229,6 +229,57 @@ static void BM_VerifiedTokenCache_Hit_ES256(benchmark::State& state) {
 }
 BENCHMARK(BM_VerifiedTokenCache_Hit_ES256)->Unit(benchmark::kMicrosecond);
 
+// Rejections under a flood: each bad token through the throwing API and
+// through tryValidateCwt. Arg 0: garbage bytes; 1: unknown kid;
+// 2: forged MAC.
+namespace {
+
+struct RejectFixture {
+  HmacSha256Algorithm key{std::vector<uint8_t>(32, 0x5c)};
+  StaticKeyResolver resolver;
+  std::vector<uint8_t> bad;
+
+  explicit RejectFixture(int64_t kind) {
+    resolver.add(
+        "k1", ALG_HMAC256_256,
+        std::make_shared<HmacSha256Algorithm>(std::vector<uint8_t>(32, 0x5c)));
+    CatToken token;
+    token.core.iss = "bench-issuer";
+    Cwt cwt(ALG_HMAC256_256, token);
+    cwt.withKeyId(kind == 1 ? "unknown" : "k1");
+    bad = cwt.createCwt(CwtMode::MACed, key);
+    if (kind == 0) bad = {0xa1, 0x01, 0xff};
+    if (kind == 2) bad.back() ^= 0x01;
+  }
+};
+
+}  // namespace
+
+static void BM_Reject_Throw(benchmark::State& state) {
+  RejectFixture f(state.range(0));
+  for (auto _ : state) {
+    try {
+      benchmark::DoNotOptimize(Cwt::validateCwt(f.bad, f.resolver));
+    } catch (const std::exception&) {
+    }
+  }
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_Reject_Throw)
+    ->Arg(0)
+    ->Arg(1)
+    ->Arg(2)
+    ->Unit(benchmark::kMicrosecond);
+
+static void BM_Reject_Try(benchmark::State& state) {
+  RejectFixture f(state.range(0));
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(Cwt::tryValidateCwt(f.bad, f.resolver));
+  }
+  state.SetItemsProcessed(state.iterations());
+}
+BENCHMARK(BM_Reject_Try)->Arg(0)->Arg(1)->Arg(2)->Unit(benchmark::kMicrosecond);
+
 // Benchmark decodeHeader alone (the overhead of the optimization)
 static void BM_DecodeHeader_Only(benchmark::State& state) {
   auto keys = generateKeySet(10);

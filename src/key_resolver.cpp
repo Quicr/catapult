@@ -42,6 +42,12 @@ const CryptographicAlgorithm& StaticKeyResolver::resolve(std::string_view kid,
   return *it->second.algorithm;
 }
 
+const CryptographicAlgorithm* StaticKeyResolver::find(std::string_view kid,
+                                                      int64_t alg) const {
+  auto it = entries_.find(Key{std::string(kid), alg});
+  return it == entries_.end() ? nullptr : it->second.algorithm.get();
+}
+
 std::size_t StaticKeyResolver::size() const noexcept { return entries_.size(); }
 
 }  // namespace catapult

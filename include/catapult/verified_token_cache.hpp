@@ -99,6 +99,17 @@ class VerifiedTokenCache {
       std::chrono::system_clock::time_point now =
           std::chrono::system_clock::now());
 
+  /**
+   * @brief validate() that reports a rejection instead of throwing it,
+   *        through `Cwt::tryValidateCwt`.
+   * @return the verified token, or nullptr with `*why` set
+   */
+  std::shared_ptr<const Cwt> tryValidate(
+      std::span<const uint8_t> cwtBytes,
+      std::chrono::system_clock::time_point now =
+          std::chrono::system_clock::now(),
+      Cwt::Rejection* why = nullptr);
+
   /// Drop every entry. Call after removing or rotating a key.
   void clear();
 
@@ -110,6 +121,13 @@ class VerifiedTokenCache {
   using Digest = std::array<uint8_t, 32>;
 
   Shard& shardFor(const Digest& digest) const;
+  /// False when the token is not worth hashing (caching off, or too big
+  /// for the limits, which verification rejects at once).
+  bool cacheable(std::span<const uint8_t> cwtBytes) const noexcept;
+  std::shared_ptr<const Cwt> lookup(const Digest& digest,
+                                    std::chrono::system_clock::time_point now);
+  void store(const Digest& digest, const std::shared_ptr<const Cwt>& cwt,
+             std::chrono::system_clock::time_point now);
 
   std::shared_ptr<const KeyResolver> resolver_;
   Options options_;

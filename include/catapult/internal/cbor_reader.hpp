@@ -32,7 +32,12 @@ namespace catapult::internal {
 inline constexpr std::size_t kMaxLiveMapKeys = 256;
 
 /// Check that `data` is exactly one CBOR item satisfying `opts`, without
-/// allocating. Throws `InvalidCborError` on the first violation.
+/// allocating or throwing. Returns nullptr if it does, otherwise the first
+/// violation (a static string).
+const char* checkStrict(std::span<const uint8_t> data,
+                        const StrictCborOptions& opts) noexcept;
+
+/// checkStrict() that throws `InvalidCborError` on the first violation.
 void validateStrict(std::span<const uint8_t> data,
                     const StrictCborOptions& opts);
 

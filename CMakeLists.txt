@@ -451,6 +451,7 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         tests/parse_limits.cpp
         tests/policy_cache.cpp
         tests/verified_token_cache.cpp
+        tests/try_validate.cpp
         tests/reference_policies.cpp
         tests/replay_store.cpp
         tests/revalidation_callback.cpp

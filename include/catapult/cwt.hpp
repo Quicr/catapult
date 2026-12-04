@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -241,6 +242,55 @@ class Cwt {
   static Cwt validateCwt(std::span<const uint8_t> cwtBytes,
                          const class KeyResolver& resolver,
                          const ParseLimits& limits);
+
+  /**
+   * @brief Why tryValidateCwt() rejected a token.
+   *
+   * Each kind matches the exception class validateCwt() throws for the
+   * same input, noted per value.
+   */
+  enum class Rejection : uint8_t {
+    None,
+    MalformedCbor,         ///< InvalidCborError: not strict CBOR, or too big
+    BadStructure,          ///< InvalidTokenFormatError: not a COSE message
+    BadHeader,             ///< InvalidClaimValueError: COSE header rules
+    MissingAlgorithm,      ///< CryptoError: no protected `alg`
+    AlgorithmMismatch,     ///< CryptoError: `alg` is not the key's
+    UnsupportedAlgorithm,  ///< CryptoError: `alg` is not one catapult signs
+    UnknownKey,            ///< MissingKeyError: the resolver has no key
+    BadSignature,          ///< SignatureVerificationError
+    IssuerNotAllowed,      ///< InvalidIssuerError: key may not sign for `iss`
+    BadClaims,             ///< any error decoding the signed claims
+  };
+
+  /**
+   * @brief validateCwt() that reports a rejection instead of throwing it.
+   *
+   * Accepts exactly the tokens validateCwt() accepts. For COSE_Sign1 and
+   * COSE_Mac0, every rejection an attacker without the key can cause
+   * (malformed input, header rules, unknown keys, bad signatures) is
+   * reported without an exception, which matters under a flood of bad
+   * tokens. Claims are decoded only after the signature verifies; an
+   * error there, and any COSE_Encrypt0 rejection, is caught and reported
+   * as `BadClaims` or its kind.
+   *
+   * @param why set to the reason when the result is empty; may be null
+   * @return the verified token, or nullopt
+   * @throws InvalidParseLimitsError if `limits` exceed the ceilings
+   * @throws std::bad_alloc
+   */
+  static std::optional<Cwt> tryValidateCwt(
+      std::span<const uint8_t> cwtBytes,
+      const class CryptographicAlgorithm& algorithm,
+      const ParseLimits& limits = ParseLimits::defaults(),
+      Rejection* why = nullptr);
+
+  /// tryValidateCwt() with a KeyResolver, which it queries with
+  /// KeyResolver::find().
+  static std::optional<Cwt> tryValidateCwt(
+      std::span<const uint8_t> cwtBytes, const class KeyResolver& resolver,
+      const ParseLimits& limits = ParseLimits::defaults(),
+      Rejection* why = nullptr);
 
   /**
    * @brief Which configured signers a multi-signed CWT must carry.

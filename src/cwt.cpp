@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <new>
 #include <optional>
 #include <typeinfo>
 
@@ -237,6 +238,40 @@ void checkCoseHeaderBuckets(std::span<const uint8_t> protected_bytes,
 // Zero-copy COSE_Sign1 / COSE_Mac0 verification
 // ---------------------------------------------------------------------------
 
+// A rejection on the zero-copy path, before it becomes an exception or a
+// Cwt::Rejection. Messages are static strings, so rejecting allocates
+// nothing.
+struct Reject {
+  Cwt::Rejection kind = Cwt::Rejection::None;
+  const char* message = "";
+  explicit operator bool() const noexcept {
+    return kind != Cwt::Rejection::None;
+  }
+};
+
+Reject reject(Cwt::Rejection kind, const char* message = "") {
+  return {kind, message};
+}
+
+// The exception validateCwt() has always thrown for each kind.
+[[noreturn]] void throwRejection(const Reject& r) {
+  using R = Cwt::Rejection;
+  switch (r.kind) {
+    case R::MalformedCbor:
+      throw InvalidCborError(r.message);
+    case R::BadHeader:
+      throw InvalidClaimValueError(r.message);
+    case R::MissingAlgorithm:
+    case R::AlgorithmMismatch:
+    case R::UnsupportedAlgorithm:
+      throw CryptoError(r.message);
+    case R::BadSignature:
+      throw SignatureVerificationError(r.message);
+    default:
+      throw InvalidTokenFormatError();
+  }
+}
+
 // A COSE header label: an integer in the COSE range or a text string.
 struct HeaderLabel {
   bool is_int;
@@ -247,72 +282,81 @@ struct HeaderLabel {
   }
 };
 
-// Same range rule as decodeAlgCborValue().
+// Same range rule as decodeAlgCborValue(). False for an integer outside
+// the COSE range (consumed) or an item that is not an integer.
 bool readCoseInt(internal::CborReader& r, int64_t& out) {
-  const auto t = r.peekType();
-  if (t != internal::CborType::Uint && t != internal::CborType::Negint) {
-    return false;
-  }
   int64_t v = 0;
-  try {
-    v = r.readInt();
-  } catch (const InvalidCborError&) {
-    return false;  // beyond int64
+  switch (r.peekType()) {
+    case internal::CborType::Uint: {
+      const uint64_t u = r.readUint();
+      if (u > static_cast<uint64_t>(kMaxCoseAlgId)) return false;
+      v = static_cast<int64_t>(u);
+      break;
+    }
+    case internal::CborType::Negint:
+      v = r.readInt();  // strict input keeps negative integers in int64
+      break;
+    default:
+      return false;
   }
   if (v < kMinCoseAlgId || v > kMaxCoseAlgId) return false;
   out = v;
   return true;
 }
 
-HeaderLabel readHeaderLabel(internal::CborReader& r) {
-  HeaderLabel l{};
-  if (readCoseInt(r, l.number)) {
+// An integer label outside the COSE range is an error, as in the reference
+// decoder; it must not fall through and take the next item as a label.
+bool readHeaderLabel(internal::CborReader& r, HeaderLabel& l) {
+  l = HeaderLabel{};
+  const auto t = r.peekType();
+  if (t == internal::CborType::Uint || t == internal::CborType::Negint) {
     l.is_int = true;
-    return l;
+    return readCoseInt(r, l.number);
   }
-  if (r.peekType() == internal::CborType::Text) {
+  if (t == internal::CborType::Text) {
     l.text = r.readText();
-    return l;
+    return true;
   }
-  throw InvalidTokenFormatError();
+  return false;
 }
 
+// Called after checkHeadersZeroCopy() has read every protected label.
 bool protectedHas(std::span<const uint8_t> prot, const HeaderLabel& label) {
   if (prot.empty()) return false;
   internal::CborReader r(prot);
   const size_t n = r.readMapHeader();
   for (size_t i = 0; i < n; ++i) {
-    if (readHeaderLabel(r) == label) return true;
+    HeaderLabel l;
+    if (readHeaderLabel(r, l) && l == label) return true;
     r.skip();
   }
   return false;
 }
 
 // RFC 9052 §3 header rules (see checkCoseHeaderBuckets) on views, plus the
-// protected `alg`. Returns the alg, 0 when absent.
-int64_t checkHeadersZeroCopy(std::span<const uint8_t> prot,
-                             std::span<const uint8_t> unprot) {
-  int64_t alg = 0;
+// protected `alg` (0 when absent).
+Reject checkHeadersZeroCopy(std::span<const uint8_t> prot,
+                            std::span<const uint8_t> unprot, int64_t& alg) {
+  using R = Cwt::Rejection;
+  constexpr const char* kCrit =
+      "COSE 'crit' header parameter names an unsupported extension";
+  alg = 0;
+  HeaderLabel l;
   if (!prot.empty()) {
-    try {
-      internal::validateStrict(prot,
-                               internal::StrictCborOptions::signedTokenInput());
-    } catch (const InvalidCborError&) {
-      throw InvalidTokenFormatError();
+    if (internal::checkStrict(
+            prot, internal::StrictCborOptions::signedTokenInput())) {
+      return reject(R::BadStructure);
     }
     internal::CborReader r(prot);
     if (r.peekType() != internal::CborType::Map) {
-      throw InvalidTokenFormatError();
+      return reject(R::BadStructure);
     }
     const size_t n = r.readMapHeader();
     for (size_t i = 0; i < n; ++i) {
-      const HeaderLabel l = readHeaderLabel(r);
-      if (l.is_int && l.number == 2) {
-        throw InvalidClaimValueError(
-            "COSE 'crit' header parameter names an unsupported extension");
-      }
+      if (!readHeaderLabel(r, l)) return reject(R::BadStructure);
+      if (l.is_int && l.number == 2) return reject(R::BadHeader, kCrit);
       if (l.is_int && l.number == 1) {
-        if (!readCoseInt(r, alg)) throw InvalidTokenFormatError();
+        if (!readCoseInt(r, alg)) return reject(R::BadStructure);
         continue;
       }
       r.skip();
@@ -321,22 +365,53 @@ int64_t checkHeadersZeroCopy(std::span<const uint8_t> prot,
   internal::CborReader u(unprot);
   const size_t n = u.readMapHeader();
   for (size_t i = 0; i < n; ++i) {
-    const HeaderLabel l = readHeaderLabel(u);
-    if (l.is_int && l.number == 2) {
-      throw InvalidClaimValueError(
-          "COSE 'crit' header parameter names an unsupported extension");
-    }
+    if (!readHeaderLabel(u, l)) return reject(R::BadStructure);
+    if (l.is_int && l.number == 2) return reject(R::BadHeader, kCrit);
     if (l.is_int && l.number == 1) {
-      throw InvalidClaimValueError(
-          "COSE 'alg' must be in the protected header");
+      return reject(R::BadHeader, "COSE 'alg' must be in the protected header");
     }
     if (protectedHas(prot, l)) {
-      throw InvalidClaimValueError(
-          "COSE header parameter appears in both header buckets");
+      return reject(R::BadHeader,
+                    "COSE header parameter appears in both header buckets");
     }
     u.skip();
   }
-  return alg;
+  return {};
+}
+
+// The protected `kid` (label 4: a bstr in COSE, text accepted too) and
+// `typ` (16, text), as views into the header.
+Reject readKidAndTyp(std::span<const uint8_t> prot,
+                     std::optional<std::string_view>& kid,
+                     std::optional<std::string_view>& typ) {
+  if (prot.empty()) return {};
+  internal::CborReader h(prot);
+  const size_t n = h.readMapHeader();
+  for (size_t i = 0; i < n; ++i) {
+    if (h.peekType() != internal::CborType::Uint) {
+      h.skip();  // label
+      h.skip();  // value
+      continue;
+    }
+    const uint64_t label = h.readUint();
+    const auto type = h.peekType();
+    if (label == 4) {
+      if (type == internal::CborType::Text) {
+        kid = h.readText();
+      } else if (type == internal::CborType::Bytes) {
+        const auto b = h.readBytes();
+        kid =
+            std::string_view(reinterpret_cast<const char*>(b.data()), b.size());
+      } else {
+        return reject(Cwt::Rejection::BadStructure);
+      }
+    } else if (label == 16 && type == internal::CborType::Text) {
+      typ = h.readText();
+    } else {
+      h.skip();
+    }
+  }
+  return {};
 }
 
 void putCborHead(uint8_t major, uint64_t v, uint8_t* out, size_t& at) {
@@ -377,64 +452,95 @@ struct CoseToBeSigned {
   }
 };
 
-// Verifies a COSE_Sign1 or COSE_Mac0 token on views into `cwtBytes`
-// without allocating, checking header and algorithm before any crypto, and
-// returns its payload. Returns nullopt for a three-element body
-// (COSE_Encrypt0), which the general path handles.
+// A COSE_Sign1 or COSE_Mac0, as views into the token.
+struct CoseView {
+  std::optional<uint64_t> tag;
+  std::span<const uint8_t> prot, unprot, payload, signature;
+  int64_t alg = 0;
+};
+
+// Envelope, structure and header rules for a single-recipient message,
+// on views and without throwing. A three-element body (COSE_Encrypt0)
+// sets `encrypt0` and is left for the general path.
+Reject parseSingleCose(std::span<const uint8_t> cwtBytes,
+                       const internal::StrictCborOptions& envelope, CoseView& v,
+                       bool& encrypt0) {
+  using R = Cwt::Rejection;
+  encrypt0 = false;
+  if (const char* why = internal::checkStrict(cwtBytes, envelope)) {
+    return reject(R::MalformedCbor, why);
+  }
+  internal::CborReader r(cwtBytes);
+  if (r.peekType() == internal::CborType::Tag) v.tag = r.readTag();
+  if (r.peekType() != internal::CborType::Array) {
+    return reject(R::BadStructure);
+  }
+  const size_t elements = r.readArrayHeader();
+  if (elements == 3) {
+    encrypt0 = true;
+    return {};
+  }
+  if (elements != 4 || r.peekType() != internal::CborType::Bytes) {
+    return reject(R::BadStructure);
+  }
+  v.prot = r.readBytes();
+  if (r.peekType() != internal::CborType::Map) return reject(R::BadStructure);
+  v.unprot = r.readRawItem();
+  if (r.peekType() != internal::CborType::Bytes) {
+    return reject(R::BadStructure);
+  }
+  v.payload = r.readBytes();
+  if (r.peekType() != internal::CborType::Bytes) {
+    return reject(R::BadStructure);  // COSE_Sign is not handled here
+  }
+  v.signature = r.readBytes();
+  return checkHeadersZeroCopy(v.prot, v.unprot, v.alg);
+}
+
+// Algorithm checks come before any crypto, so a token naming another
+// algorithm costs no verification work.
+Reject verifyCoseView(const CoseView& v,
+                      const CryptographicAlgorithm& algorithm) {
+  using R = Cwt::Rejection;
+  if (v.alg == 0) {
+    return reject(R::MissingAlgorithm,
+                  "Token missing required algorithm header");
+  }
+  if (v.alg != algorithm.algorithmId()) {
+    return reject(
+        R::AlgorithmMismatch,
+        "Token algorithm does not match provided verification algorithm");
+  }
+  const bool isMac = v.alg == ALG_HMAC256_256;
+  if (!isMac && v.alg != ALG_ES256 && v.alg != ALG_PS256) {
+    return reject(R::UnsupportedAlgorithm,
+                  "Unknown algorithm ID in token header");
+  }
+  if (v.tag.has_value() && *v.tag != (isMac ? 17u : 18u)) {
+    return reject(R::BadStructure);
+  }
+  const CoseToBeSigned tbs(isMac ? "MAC0" : "Signature1", v.prot, v.payload);
+  if (!algorithm.verifyParts(tbs.parts, v.signature)) {
+    return reject(R::BadSignature,
+                  isMac ? "COSE_Mac0 tag verification failed"
+                        : "COSE_Sign1 signature verification failed");
+  }
+  return {};
+}
+
+// COSE_Sign1 / COSE_Mac0 verified in place; returns the payload, or nullopt
+// for a COSE_Encrypt0, which the general path handles.
 std::optional<std::span<const uint8_t>> verifySingleCose(
     std::span<const uint8_t> cwtBytes, const CryptographicAlgorithm& algorithm,
     const internal::StrictCborOptions& envelope) {
-  internal::validateStrict(cwtBytes, envelope);
-  internal::CborReader r(cwtBytes);
-  std::optional<uint64_t> tag;
-  if (r.peekType() == internal::CborType::Tag) tag = r.readTag();
-  if (r.peekType() != internal::CborType::Array) {
-    throw InvalidTokenFormatError();
+  CoseView v;
+  bool encrypt0 = false;
+  if (const auto r = parseSingleCose(cwtBytes, envelope, v, encrypt0)) {
+    throwRejection(r);
   }
-  const size_t elements = r.readArrayHeader();
-  if (elements == 3) return std::nullopt;
-  if (elements != 4) throw InvalidTokenFormatError();
-  if (r.peekType() != internal::CborType::Bytes) {
-    throw InvalidTokenFormatError();
-  }
-  const auto prot = r.readBytes();
-  if (r.peekType() != internal::CborType::Map) {
-    throw InvalidTokenFormatError();
-  }
-  const auto unprot = r.readRawItem();
-  if (r.peekType() != internal::CborType::Bytes) {
-    throw InvalidTokenFormatError();
-  }
-  const auto payload = r.readBytes();
-  if (r.peekType() != internal::CborType::Bytes) {
-    throw InvalidTokenFormatError();  // COSE_Sign is not handled here
-  }
-  const auto signature = r.readBytes();
-
-  const int64_t headerAlg = checkHeadersZeroCopy(prot, unprot);
-  // Algorithm checks come before any crypto, so a token naming another
-  // algorithm costs no verification work.
-  if (headerAlg == 0) {
-    throw CryptoError("Token missing required algorithm header");
-  }
-  if (headerAlg != algorithm.algorithmId()) {
-    throw CryptoError(
-        "Token algorithm does not match provided verification algorithm");
-  }
-  const bool isMac = headerAlg == ALG_HMAC256_256;
-  if (!isMac && headerAlg != ALG_ES256 && headerAlg != ALG_PS256) {
-    throw CryptoError("Unknown algorithm ID in token header");
-  }
-  if (tag.has_value() && *tag != (isMac ? 17u : 18u)) {
-    throw InvalidTokenFormatError();
-  }
-  const CoseToBeSigned tbs(isMac ? "MAC0" : "Signature1", prot, payload);
-  if (!algorithm.verifyParts(tbs.parts, signature)) {
-    throw SignatureVerificationError(
-        isMac ? "COSE_Mac0 tag verification failed"
-              : "COSE_Sign1 signature verification failed");
-  }
-  return payload;
+  if (encrypt0) return std::nullopt;
+  if (const auto r = verifyCoseView(v, algorithm)) throwRejection(r);
+  return v.payload;
 }
 
 // CTA-5007-B `catnip` entry: RFC 9164 tagged address (52/54 bstr) or
@@ -4118,39 +4224,19 @@ CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes,
   }
   const auto unprot = r.readRawItem();
   if (prot.empty()) throw InvalidTokenFormatError();
-  const int64_t algId = checkHeadersZeroCopy(prot, unprot);
-
-  std::optional<std::string> kid;
-  std::optional<std::string> typ;
-  internal::CborReader h(prot);
-  const size_t n = h.readMapHeader();
-  for (size_t i = 0; i < n; ++i) {
-    if (h.peekType() != internal::CborType::Uint) {
-      h.skip();  // label
-      h.skip();  // value
-      continue;
-    }
-    const uint64_t label = h.readUint();
-    const auto type = h.peekType();
-    if (label == 4) {  // kid: a bstr in COSE; text accepted too
-      if (type == internal::CborType::Text) {
-        kid = std::string(h.readText());
-      } else if (type == internal::CborType::Bytes) {
-        const auto b = h.readBytes();
-        kid = std::string(reinterpret_cast<const char*>(b.data()), b.size());
-      } else {
-        throw InvalidTokenFormatError();
-      }
-    } else if (label == 16 && type == internal::CborType::Text) {
-      typ = std::string(h.readText());
-    } else {
-      h.skip();
-    }
+  int64_t algId = 0;
+  if (const auto bad = checkHeadersZeroCopy(prot, unprot, algId)) {
+    throwRejection(bad);
   }
+  std::optional<std::string_view> kid;
+  std::optional<std::string_view> typ;
+  if (const auto bad = readKidAndTyp(prot, kid, typ)) throwRejection(bad);
 
   CwtHeader header(algId);
-  header.kid = std::move(kid);
-  header.typ = std::move(typ);
+  // Both always assigned: the constructor defaults typ to "CAT", which
+  // must not show through for a token that carries none.
+  header.kid = kid ? std::optional<std::string>(*kid) : std::nullopt;
+  header.typ = typ ? std::optional<std::string>(*typ) : std::nullopt;
   return header;
 }
 
@@ -4558,6 +4644,108 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
   if (cwt.payload.core.iss) iss = *cwt.payload.core.iss;
   if (!resolver.allowsIssuer(kid, header.alg, iss)) {
     throw InvalidIssuerError();
+  }
+  return cwt;
+}
+
+namespace {
+
+// The kind for an exception the throwing path raised.
+Cwt::Rejection classify(const std::exception& e) {
+  using R = Cwt::Rejection;
+  if (dynamic_cast<const MissingKeyError*>(&e)) return R::UnknownKey;
+  if (dynamic_cast<const InvalidIssuerError*>(&e)) return R::IssuerNotAllowed;
+  if (dynamic_cast<const CryptoError*>(&e)) return R::BadSignature;
+  if (dynamic_cast<const InvalidCborError*>(&e)) return R::MalformedCbor;
+  if (dynamic_cast<const InvalidTokenFormatError*>(&e)) return R::BadStructure;
+  return R::BadClaims;
+}
+
+// Runs a throwing step and reports its exception instead. For the rare
+// paths only: COSE_Encrypt0, and claims that fail after a valid signature.
+template <typename F>
+std::optional<Cwt> reportThrown(F&& step, Cwt::Rejection* why,
+                                std::optional<Cwt::Rejection> as = {}) {
+  try {
+    return step();
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& e) {
+    if (why) *why = as ? *as : classify(e);
+  }
+  return std::nullopt;
+}
+
+std::optional<Cwt> rejected(const Reject& r, Cwt::Rejection* why) {
+  if (r.kind == Cwt::Rejection::BadSignature) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectSignature);
+  } else {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
+  }
+  // Debug, not warning: under a flood of forged tokens, logging each one
+  // would cost more than rejecting it.
+  CAT_LOG_DEBUG("CWT rejected: {}", r.message);
+  if (why) *why = r.kind;
+  return std::nullopt;
+}
+
+std::optional<Cwt> decodeVerified(int64_t alg, std::span<const uint8_t> payload,
+                                  Cwt::Rejection* why) {
+  return reportThrown([&] { return Cwt(alg, Cwt::decodePayload(payload)); },
+                      why, Cwt::Rejection::BadClaims);
+}
+
+}  // namespace
+
+std::optional<Cwt> Cwt::tryValidateCwt(std::span<const uint8_t> cwtBytes,
+                                       const CryptographicAlgorithm& algorithm,
+                                       const ParseLimits& limits,
+                                       Rejection* why) {
+  const EnvelopeOptions envelope(limits);
+  CoseView v;
+  bool encrypt0 = false;
+  if (const auto r = parseSingleCose(cwtBytes, envelope.get(), v, encrypt0)) {
+    return rejected(r, why);
+  }
+  if (encrypt0) {
+    return reportThrown(
+        [&] { return validateCwt(cwtBytes, algorithm, limits); }, why);
+  }
+  if (const auto r = verifyCoseView(v, algorithm)) return rejected(r, why);
+  return decodeVerified(algorithm.algorithmId(), v.payload, why);
+}
+
+std::optional<Cwt> Cwt::tryValidateCwt(std::span<const uint8_t> cwtBytes,
+                                       const KeyResolver& resolver,
+                                       const ParseLimits& limits,
+                                       Rejection* why) {
+  const EnvelopeOptions envelope(limits);
+  CoseView v;
+  bool encrypt0 = false;
+  if (const auto r = parseSingleCose(cwtBytes, envelope.get(), v, encrypt0)) {
+    return rejected(r, why);
+  }
+  if (encrypt0) {
+    return reportThrown([&] { return validateCwt(cwtBytes, resolver, limits); },
+                        why);
+  }
+  // As decodeHeader(): routing needs a protected header.
+  if (v.prot.empty()) return rejected(reject(Rejection::BadStructure), why);
+  std::optional<std::string_view> kid, typ;
+  if (const auto r = readKidAndTyp(v.prot, kid, typ)) return rejected(r, why);
+  const std::string_view k = kid.value_or(std::string_view{});
+  const CryptographicAlgorithm* algorithm = resolver.find(k, v.alg);
+  if (!algorithm) {
+    return rejected(reject(Rejection::UnknownKey, "no key for the token"), why);
+  }
+  if (const auto r = verifyCoseView(v, *algorithm)) return rejected(r, why);
+  auto cwt = decodeVerified(algorithm->algorithmId(), v.payload, why);
+  if (!cwt) return cwt;
+  std::optional<std::string_view> iss;
+  if (cwt->payload.core.iss) iss = *cwt->payload.core.iss;
+  if (!resolver.allowsIssuer(k, v.alg, iss)) {
+    return rejected(reject(Rejection::IssuerNotAllowed, "issuer not allowed"),
+                    why);
   }
   return cwt;
 }

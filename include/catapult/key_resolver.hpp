@@ -103,6 +103,22 @@ class KeyResolver {
                                                 int64_t alg) const = 0;
 
   /**
+   * @brief resolve() without throwing: nullptr when no key matches.
+   *
+   * Used by `Cwt::tryValidateCwt`, so that a token naming an unknown key
+   * is rejected without an exception. The default calls resolve() and
+   * catches; resolvers that see many unknown kids should override it.
+   */
+  virtual const CryptographicAlgorithm* find(std::string_view kid,
+                                             int64_t alg) const {
+    try {
+      return &resolve(kid, alg);
+    } catch (const CatError&) {
+      return nullptr;
+    }
+  }
+
+  /**
    * @brief May the key registered for (kid, alg) sign tokens for `iss`?
    *
    * Called by `Cwt::validateCwt(bytes, resolver)` after the signature has
@@ -168,6 +184,8 @@ class StaticKeyResolver final : public KeyResolver {
 
   const CryptographicAlgorithm& resolve(std::string_view kid,
                                         int64_t alg) const override;
+  const CryptographicAlgorithm* find(std::string_view kid,
+                                     int64_t alg) const override;
   bool allowsIssuer(std::string_view kid, int64_t alg,
                     std::optional<std::string_view> iss) const override;
 
