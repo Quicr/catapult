@@ -116,6 +116,24 @@ CatTokenValidator& CatTokenValidator::withRequiredContextFields(
   return *this;
 }
 
+CatTokenValidator& CatTokenValidator::withAllowedClaims(
+    std::vector<int64_t> claims) {
+  allowed_claims_.emplace(claims.begin(), claims.end());
+  return *this;
+}
+
+CatTokenValidator& CatTokenValidator::withRejectUnrecognizedClaims(
+    bool reject) {
+  reject_unrecognized_claims_ = reject;
+  return *this;
+}
+
+CatTokenValidator& CatTokenValidator::withRejectUnexpectedAudience(
+    bool reject) {
+  reject_unexpected_audience_ = reject;
+  return *this;
+}
+
 CatTokenValidator& CatTokenValidator::withMoqtScopeContextOptional(
     bool optional) {
   moqt_scope_context_optional_ = optional;
@@ -452,6 +470,21 @@ CatTokenValidator::Checked CatTokenValidator::checkAll(
   validate_claims<IssuerClaim, AudienceClaim, ExpirationClaim, NotBeforeClaim,
                   CwtIdClaim, CatUsageClaim, CatVersionClaim>();
 
+  // Claims the relying party does not enforce: refuse rather than ignore.
+  if (reject_unrecognized_claims_ && !token.unrecognized_claim_keys.empty()) {
+    throw InvalidClaimValueError(
+        "token carries unrecognized claim " +
+        std::to_string(token.unrecognized_claim_keys.front()));
+  }
+  if (allowed_claims_) {
+    for (const int64_t key : token.present_claim_keys) {
+      if (!allowed_claims_->contains(key)) {
+        throw InvalidClaimValueError("claim " + std::to_string(key) +
+                                     " is not accepted by this relying party");
+      }
+    }
+  }
+
   // One whole-second clock reading for every step, including the commits,
   // so a check and the state it writes cannot disagree about "now".
   const int64_t now =
@@ -481,6 +514,8 @@ CatTokenValidator::Checked CatTokenValidator::checkAll(
     if (!audienceMatches(*token.core.aud, *expectedAudiences_)) {
       throw InvalidAudienceError();
     }
+  } else if (reject_unexpected_audience_ && token.core.aud) {
+    throw InvalidAudienceError();
   }
 
   if (token.dpop.catdpop && !token.dpop.cnf) {

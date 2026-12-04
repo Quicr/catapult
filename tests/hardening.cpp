@@ -293,6 +293,81 @@ TEST_SUITE("Tokens from other issuers") {
   }
 }
 
+TEST_SUITE("Relying-party claim policy") {
+  // {1: "auth.example", 4: exp, 3: ["relay.example"], 499: 7}: iss, exp,
+  // aud and an unregistered claim, in that wire order.
+  std::vector<uint8_t> tokenWithUnknownClaim(int64_t exp) {
+    return mac0Payload([](CborWriter& w) { algHeader(w); },
+                       [&](CborWriter& w) {
+                         w.map(4);
+                         w.integer(CLAIM_ISS);
+                         w.text("auth.example");
+                         w.integer(CLAIM_EXP);
+                         w.integer(exp);
+                         w.integer(CLAIM_AUD);
+                         w.array(1);
+                         w.text("relay.example");
+                         w.integer(499);
+                         w.integer(7);
+                       });
+  }
+
+  TEST_CASE("Decoding records every top-level claim key in wire order") {
+    HmacSha256Algorithm hmac(kMacKey);
+    const auto t = Cwt::validateCwt(tokenWithUnknownClaim(nowS() + 600), hmac)
+                       .payload;
+    CHECK(t.presentClaimKeys() ==
+          std::vector<int64_t>{CLAIM_ISS, CLAIM_EXP, CLAIM_AUD, 499});
+    CHECK(t.unrecognizedClaimKeys() == std::vector<int64_t>{499});
+    CHECK(CatToken{}.presentClaimKeys().empty());
+  }
+
+  TEST_CASE("withAllowedClaims refuses a claim outside the list") {
+    HmacSha256Algorithm hmac(kMacKey);
+    const auto t = Cwt::validateCwt(tokenWithUnknownClaim(nowS() + 600), hmac)
+                       .payload;
+    CatTokenValidator lax;
+    CHECK_NOTHROW(lax.validate(t));  // default: unknown claims are ignored
+    CatTokenValidator allow_all;
+    allow_all.withAllowedClaims({CLAIM_ISS, CLAIM_EXP, CLAIM_AUD, 499});
+    CHECK_NOTHROW(allow_all.validate(t));
+    CatTokenValidator no_aud;
+    no_aud.withAllowedClaims({CLAIM_ISS, CLAIM_EXP, 499});
+    CHECK_THROWS_AS(no_aud.validate(t), InvalidClaimValueError);
+  }
+
+  TEST_CASE("withRejectUnrecognizedClaims refuses unknown claims") {
+    HmacSha256Algorithm hmac(kMacKey);
+    const auto t = Cwt::validateCwt(tokenWithUnknownClaim(nowS() + 600), hmac)
+                       .payload;
+    CatTokenValidator v;
+    v.withRejectUnrecognizedClaims();
+    CHECK_THROWS_AS(v.validate(t), InvalidClaimValueError);
+    auto known = t;
+    known.unrecognized_claim_keys.clear();
+    CHECK_NOTHROW(v.validate(known));
+  }
+
+  TEST_CASE("withRejectUnexpectedAudience refuses aud nobody configured") {
+    auto t = CatToken::builder()
+                 .issuer("auth.example")
+                 .audience("relay.example")
+                 .expiresIn(std::chrono::minutes(10))
+                 .build();
+    CatTokenValidator lax;
+    CHECK_NOTHROW(lax.validate(t));  // default: aud checked only if configured
+    CatTokenValidator strict;
+    strict.withRejectUnexpectedAudience();
+    CHECK_THROWS_AS(strict.validate(t), InvalidAudienceError);
+    strict.withExpectedAudiences({"relay.example"});
+    CHECK_NOTHROW(strict.validate(t));
+    t.core.aud.reset();
+    CatTokenValidator no_aud;
+    no_aud.withRejectUnexpectedAudience();
+    CHECK_NOTHROW(no_aud.validate(t));
+  }
+}
+
 TEST_SUITE("Request restriction claims") {
   CatToken base() {
     CatToken t;

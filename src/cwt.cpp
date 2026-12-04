@@ -1420,6 +1420,7 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
     if (claim_id == 0) {
       throw InvalidTokenFormatError();
     }
+    token.present_claim_keys.push_back(claim_id);
 
     switch (claim_id) {
       case CLAIM_ISS:
@@ -2247,6 +2248,7 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
         // claims (CATNIP, CATM, CATALPN, CATH, CATGEOISO3166, CATIF, CATR)
         // to this switch so their type is checked strictly.
         CAT_LOG_DEBUG("Ignoring unregistered CAT claim id: {}", claim_id);
+        token.unrecognized_claim_keys.push_back(claim_id);
         break;
     }
   }
