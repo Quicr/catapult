@@ -20,6 +20,7 @@
 #include "catapult/internal/cbor_owned.hpp"
 #include "catapult/internal/cbor_reader.hpp"
 #include "catapult/internal/claims_reference.hpp"
+#include "catapult/internal/cose_key_decode.hpp"
 #include "catapult/internal/parse_limits.hpp"
 #include "catapult/internal/strict_cbor.hpp"
 #include "catapult/key_resolver.hpp"
@@ -3155,11 +3156,6 @@ const internal::StrictCborOptions& payloadOptions() {
   return o;
 }
 
-// A sub-item as a libcbor tree, for the COSE_Key in `cnf`.
-CborItemPtr loadSubItem(ItemView v) {
-  return internal::loadStrict(v.raw(), payloadOptions());
-}
-
 // One head of validated CBOR: major type, additional info, argument and
 // the bytes the head takes. Bounds are checked all the same.
 struct RawHead {
@@ -3945,10 +3941,10 @@ CatToken decodeClaimSetV(ItemView item, size_t depth,
                 cnf.kid = bytesOf(val, "'cnf' kid", 256);
                 break;
               case cnf_labels::COSE_KEY: {
-                // Rare path: parse through libcbor exactly as the reference
-                // decoder does, then keep the canonical encoding.
-                const auto loaded = loadSubItem(val);
-                const auto key = CosePublicKey::fromItem(loaded.get());
+                // Validated with the payload; only the COSE_Key rules
+                // remain. The canonical encoding is kept.
+                internal::CborReader keyReader(val.raw());
+                const auto key = internal::readCoseKey(keyReader);
                 cnf.cose_key = key.encode();
                 break;
               }

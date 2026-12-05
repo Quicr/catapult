@@ -16,7 +16,7 @@
 
 #include "catapult/cose_key.hpp"
 #include "catapult/internal/cbor_reader.hpp"
-#include "catapult/internal/strict_cbor.hpp"
+#include "catapult/internal/cbor_options.hpp"
 
 namespace catapult::internal {
 

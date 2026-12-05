@@ -13,7 +13,7 @@
 #include "catapult/internal/cbor_reader.hpp"
 #include "catapult/internal/cbor_writer.hpp"
 #include "catapult/internal/cose_key_decode.hpp"
-#include "catapult/internal/strict_cbor.hpp"
+#include "catapult/internal/cbor_options.hpp"
 #include "catapult/logging.hpp"
 #include "catapult/metrics.hpp"
 
