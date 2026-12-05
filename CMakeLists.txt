@@ -7,7 +7,7 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
     "Remove CMakeCache.txt and CMakeFiles/ from the source tree before retrying.")
 endif()
 
-project(catapult VERSION 3.0.0 LANGUAGES C CXX)
+project(catapult VERSION 3.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -56,6 +56,8 @@ find_package(OpenSSL REQUIRED)
 # build example binaries and emit install rules; force them off, and keep
 # it EXCLUDE_FROM_ALL so nothing of it reaches `cmake --install`.
 if(CATAPULT_REFERENCE_DECODERS)
+    # The library is C++ only; libcbor is the one C dependency.
+    enable_language(C)
     set(SANITIZE ${CATAPULT_ENABLE_SANITIZERS} CACHE BOOL "" FORCE)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
     set(WITH_EXAMPLES OFF CACHE BOOL "" FORCE)
@@ -130,6 +132,8 @@ if(CATAPULT_ENABLE_JSON)
 endif()
 
 add_library(catapult STATIC ${CATAPULT_SOURCES})
+# The public headers use C++20 (std::span, concepts): consumers need it too.
+target_compile_features(catapult PUBLIC cxx_std_20)
 
 # Link libraries.
 #
