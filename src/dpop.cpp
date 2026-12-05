@@ -1,16 +1,18 @@
 #include "catapult/dpop.hpp"
 
-#include <cbor.h>
 #include <openssl/crypto.h>
 #include <openssl/rand.h>
 #include <openssl/sha.h>
 
 #include <algorithm>
 #include <limits>
+#include <optional>
+#include <string_view>
 
 #include "catapult/error.hpp"
-#include "catapult/internal/cbor_owned.hpp"
+#include "catapult/internal/cbor_reader.hpp"
 #include "catapult/internal/cbor_writer.hpp"
+#include "catapult/internal/cose_key_decode.hpp"
 #include "catapult/internal/strict_cbor.hpp"
 #include "catapult/logging.hpp"
 #include "catapult/metrics.hpp"
@@ -43,44 +45,70 @@ internal::StrictCborOptions proofCborOptions(size_t max_bytes) {
   return o;
 }
 
-bool readInt(const cbor_item_t* item, int64_t& out) {
-  if (!cbor_isa_uint(item) && !cbor_isa_negint(item)) return false;
-  const uint64_t v = cbor_get_int(item);
-  if (v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-    return false;
+using internal::CborReader;
+using internal::CborType;
+
+// An integer that fits in int64_t, consumed. Anything else is left unread.
+// The proof options keep negative integers within int64_t, so readInt()
+// cannot throw here.
+bool readInt(CborReader& r, int64_t& out) {
+  switch (r.peekType()) {
+    case CborType::Uint: {
+      CborReader probe = r;
+      const uint64_t v = probe.readUint();
+      if (v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return false;
+      }
+      out = static_cast<int64_t>(v);
+      r = probe;
+      return true;
+    }
+    case CborType::Negint:
+      out = r.readInt();
+      return true;
+    default:
+      return false;
   }
-  out = cbor_isa_uint(item) ? static_cast<int64_t>(v)
-                            : -1 - static_cast<int64_t>(v);
-  return true;
 }
 
-std::span<const uint8_t> bstr(const cbor_item_t* item, size_t max,
-                              const char* what) {
-  if (!cbor_isa_bytestring(item) || !cbor_bytestring_is_definite(item)) {
-    malformed(what);
-  }
-  const size_t len = cbor_bytestring_length(item);
-  if (len > max) malformed(what);
-  return {cbor_bytestring_handle(item), len};
+std::span<const uint8_t> bstr(CborReader& r, size_t max, const char* what) {
+  if (r.peekType() != CborType::Bytes) malformed(what);
+  const auto b = r.readBytes();
+  if (b.size() > max) malformed(what);
+  return b;
 }
 
-std::string_view tstr(const cbor_item_t* item, size_t max, const char* what) {
-  if (!cbor_isa_string(item) || !cbor_string_is_definite(item)) {
-    malformed(what);
-  }
-  const size_t len = cbor_string_length(item);
-  if (len > max) malformed(what);
-  return {reinterpret_cast<const char*>(cbor_string_handle(item)), len};
+std::string_view tstr(CborReader& r, size_t max, const char* what) {
+  if (r.peekType() != CborType::Text) malformed(what);
+  const auto s = r.readText();
+  if (s.size() > max) malformed(what);
+  return s;
 }
 
-const cbor_item_t* findIntKey(const cbor_item_t* map, int64_t key) {
-  const size_t n = cbor_map_size(map);
-  const cbor_pair* pairs = cbor_map_handle(map);
+// kccs = {8 (cnf): {1 (COSE_Key): key}}. Other kccs entries are ignored.
+CosePublicKey readKccs(CborReader& r) {
+  if (r.peekType() != CborType::Map) malformed("kccs must be a map");
+  const size_t n = r.readMapHeader();
+  std::optional<CosePublicKey> key;
   for (size_t i = 0; i < n; ++i) {
     int64_t k = 0;
-    if (readInt(pairs[i].key, k) && k == key) return pairs[i].value;
+    if (!readInt(r, k)) {
+      r.skip();
+    } else if (k == dpop_labels::KCCS_CNF) {
+      if (r.peekType() != CborType::Map || r.readMapHeader() != 1) {
+        malformed("kccs must carry cnf with exactly one COSE_Key");
+      }
+      int64_t method = 0;
+      if (!readInt(r, method) || method != dpop_labels::CNF_COSE_KEY) {
+        malformed("kccs cnf must carry a COSE_Key");
+      }
+      key = internal::readCoseKey(r);
+      continue;
+    }
+    r.skip();
   }
-  return nullptr;
+  if (!key) malformed("kccs must carry cnf with exactly one COSE_Key");
+  return std::move(*key);
 }
 
 std::vector<uint8_t> buildToBeSigned(std::span<const uint8_t> protected_hdr,
@@ -120,85 +148,75 @@ DpopProof DpopProof::parse(std::span<const uint8_t> wire, size_t max_bytes) {
   if (wire.empty() || wire.size() > max_bytes) {
     throw InvalidTokenFormatError();
   }
-  auto opts = proofCborOptions(max_bytes);
-  opts.allowed_tags = {kCoseSign1Tag};
-  auto outer = internal::loadStrict(wire, opts);
+  // Built once per thread so the tag allow-list is not reallocated for
+  // every proof.
+  thread_local internal::StrictCborOptions outer_opts =
+      proofCborOptions(0).withAllowedTags({kCoseSign1Tag});
+  outer_opts.max_bytes = max_bytes;
+  const auto opts = proofCborOptions(max_bytes);
+  internal::validateStrict(wire, outer_opts);
 
-  CborItemPtr untagged;
-  cbor_item_t* sign1 = outer.get();
-  if (cbor_isa_tag(sign1)) {
-    if (cbor_tag_value(sign1) != kCoseSign1Tag) malformed("unexpected tag");
-    untagged = CborItemPtr(cbor_tag_item(sign1));
-    sign1 = untagged.get();
+  CborReader r(wire);
+  if (r.peekType() == CborType::Tag && r.readTag() != kCoseSign1Tag) {
+    malformed("unexpected tag");
   }
-  if (!cbor_isa_array(sign1) || cbor_array_size(sign1) != 4) {
+  if (r.peekType() != CborType::Array || r.readArrayHeader() != 4) {
     malformed("must be a COSE_Sign1 array");
   }
-  cbor_item_t** parts = cbor_array_handle(sign1);
 
   DpopProof p;
-  const auto protected_bytes = bstr(parts[0], max_bytes, "protected header");
-  const auto payload_bytes = bstr(parts[2], max_bytes, "payload");
-  const auto sig = bstr(parts[3], kMaxSignatureBytes, "signature");
+  const auto protected_bytes = bstr(r, max_bytes, "protected header");
+  CborReader unprotected = r;
+  r.skip();
+  const auto payload_bytes = bstr(r, max_bytes, "payload");
+  const auto sig = bstr(r, kMaxSignatureBytes, "signature");
   if (protected_bytes.empty()) malformed("protected header is empty");
 
   // Unprotected header: only `kid` may appear; alg / typ / kccs / crit must
   // be integrity protected.
-  if (!cbor_isa_map(parts[1])) malformed("unprotected header must be a map");
-  {
-    const size_t n = cbor_map_size(parts[1]);
-    const cbor_pair* pairs = cbor_map_handle(parts[1]);
-    for (size_t i = 0; i < n; ++i) {
-      int64_t k = 0;
-      if (!readInt(pairs[i].key, k) || k != kHeaderKid) {
-        malformed("unprotected header carries a disallowed parameter");
-      }
+  if (unprotected.peekType() != CborType::Map) {
+    malformed("unprotected header must be a map");
+  }
+  for (size_t i = 0, n = unprotected.readMapHeader(); i < n; ++i) {
+    int64_t k = 0;
+    if (!readInt(unprotected, k) || k != kHeaderKid) {
+      malformed("unprotected header carries a disallowed parameter");
     }
+    unprotected.skip();
   }
 
   // Protected header.
-  auto hdr = internal::loadStrict(protected_bytes, proofCborOptions(max_bytes));
-  if (!cbor_isa_map(hdr.get())) malformed("protected header must be a map");
+  internal::validateStrict(protected_bytes, opts);
+  CborReader hdr(protected_bytes);
+  if (hdr.peekType() != CborType::Map) {
+    malformed("protected header must be a map");
+  }
   bool have_alg = false, have_typ = false, have_kccs = false;
-  {
-    const size_t n = cbor_map_size(hdr.get());
-    const cbor_pair* pairs = cbor_map_handle(hdr.get());
-    for (size_t i = 0; i < n; ++i) {
-      int64_t k = 0;
-      if (!readInt(pairs[i].key, k))
-        malformed("header labels must be integers");
-      const cbor_item_t* v = pairs[i].value;
-      switch (k) {
-        case dpop_labels::ALG:
-          if (!readInt(v, p.alg_)) malformed("alg must be an integer");
-          have_alg = true;
-          break;
-        case dpop_labels::TYP:
-          if (tstr(v, 64, "typ must be a text string") != kDpopProofType) {
-            malformed("typ is not dpop-proof+cwt");
-          }
-          have_typ = true;
-          break;
-        case dpop_labels::KCCS: {
-          if (!cbor_isa_map(v)) malformed("kccs must be a map");
-          const cbor_item_t* cnf = findIntKey(v, dpop_labels::KCCS_CNF);
-          if (!cnf || !cbor_isa_map(cnf) || cbor_map_size(cnf) != 1) {
-            malformed("kccs must carry cnf with exactly one COSE_Key");
-          }
-          const cbor_item_t* key = findIntKey(cnf, dpop_labels::CNF_COSE_KEY);
-          if (!key) malformed("kccs cnf must carry a COSE_Key");
-          p.key_ = CosePublicKey::fromItem(key);
-          have_kccs = true;
-          break;
+  for (size_t i = 0, n = hdr.readMapHeader(); i < n; ++i) {
+    int64_t k = 0;
+    if (!readInt(hdr, k)) malformed("header labels must be integers");
+    switch (k) {
+      case dpop_labels::ALG:
+        if (!readInt(hdr, p.alg_)) malformed("alg must be an integer");
+        have_alg = true;
+        break;
+      case dpop_labels::TYP:
+        if (tstr(hdr, 64, "typ must be a text string") != kDpopProofType) {
+          malformed("typ is not dpop-proof+cwt");
         }
-        case kHeaderKid:
-          (void)bstr(v, 256, "kid must be a byte string");
-          break;
-        default:
-          // Includes `crit` (2): an extension we do not implement must not
-          // be silently ignored.
-          malformed("protected header carries an unsupported parameter");
-      }
+        have_typ = true;
+        break;
+      case dpop_labels::KCCS:
+        p.key_ = readKccs(hdr);
+        have_kccs = true;
+        break;
+      case kHeaderKid:
+        (void)bstr(hdr, 256, "kid must be a byte string");
+        break;
+      default:
+        // Includes `crit` (2): an extension we do not implement must not
+        // be silently ignored.
+        malformed("protected header carries an unsupported parameter");
     }
   }
   if (!have_alg || !have_typ || !have_kccs) {
@@ -206,97 +224,98 @@ DpopProof DpopProof::parse(std::span<const uint8_t> wire, size_t max_bytes) {
   }
 
   // Payload claims.
-  auto claims =
-      internal::loadStrict(payload_bytes, proofCborOptions(max_bytes));
-  if (!cbor_isa_map(claims.get())) malformed("payload must be a map");
+  internal::validateStrict(payload_bytes, opts);
+  CborReader claims(payload_bytes);
+  if (claims.peekType() != CborType::Map) malformed("payload must be a map");
   bool have_cti = false, have_iat = false, have_actx = false, have_ath = false;
-  {
-    const size_t n = cbor_map_size(claims.get());
-    const cbor_pair* pairs = cbor_map_handle(claims.get());
-    for (size_t i = 0; i < n; ++i) {
-      int64_t k = 0;
-      if (!readInt(pairs[i].key, k)) malformed("claim keys must be integers");
-      const cbor_item_t* v = pairs[i].value;
-      switch (k) {
-        case dpop_labels::CTI: {
-          const auto c = bstr(v, 1024, "cti must be a byte string");
-          if (c.empty()) malformed("cti must not be empty");
-          p.cti_.assign(c.begin(), c.end());
-          have_cti = true;
-          break;
-        }
-        case dpop_labels::IAT:
-          if (!readInt(v, p.iat_)) malformed("iat must be an integer");
-          have_iat = true;
-          break;
-        case dpop_labels::ATH: {
-          const auto a = bstr(v, 32, "ath must be a byte string");
-          if (a.size() != 32) malformed("ath must be a SHA-256 hash");
-          p.ath_.assign(a.begin(), a.end());
-          have_ath = true;
-          break;
-        }
-        case dpop_labels::ACTX: {
-          if (!cbor_isa_map(v)) malformed("actx must be a map");
-          bool have_type = false, have_action = false;
-          const size_t m = cbor_map_size(v);
-          const cbor_pair* ap = cbor_map_handle(v);
-          for (size_t j = 0; j < m; ++j) {
-            if (!cbor_isa_uint(ap[j].key)) malformed("actx keys must be uints");
-            const cbor_item_t* av = ap[j].value;
-            switch (cbor_get_int(ap[j].key)) {
-              case actx_labels::TYPE:
-                if (tstr(av, 64, "actx type must be text") != kActxTypeMoqt) {
-                  malformed("actx type is not moqt");
-                }
-                have_type = true;
-                break;
-              case actx_labels::ACTION: {
-                if (!cbor_isa_uint(av) ||
-                    cbor_get_int(av) > static_cast<uint64_t>(
-                                           std::numeric_limits<int>::max())) {
-                  malformed("actx action must be a small uint");
-                }
-                p.action_ = static_cast<int>(cbor_get_int(av));
-                have_action = true;
-                break;
-              }
-              case actx_labels::NAMESPACE: {
-                if (!cbor_isa_array(av) ||
-                    cbor_array_size(av) > kMaxActxFields) {
-                  malformed("actx namespace must be an array of fields");
-                }
-                std::vector<std::vector<uint8_t>> ns;
-                ns.reserve(cbor_array_size(av));
-                cbor_item_t** f = cbor_array_handle(av);
-                for (size_t x = 0; x < cbor_array_size(av); ++x) {
-                  const auto b = bstr(f[x], kMaxActxFieldBytes,
-                                      "actx namespace field must be bytes");
-                  ns.emplace_back(b.begin(), b.end());
-                }
-                p.namespace_ = std::move(ns);
-                break;
-              }
-              case actx_labels::TRACK: {
-                const auto b = bstr(av, kMaxActxFieldBytes,
-                                    "actx track must be a byte string");
-                p.track_.emplace(b.begin(), b.end());
-                break;
-              }
-              default:
-                // actx decides what is authorized; refuse keys we do not
-                // understand rather than ignore a narrowing constraint.
-                malformed("actx carries an unknown key");
-            }
-          }
-          if (!have_type || !have_action)
-            malformed("actx requires type and action");
-          have_actx = true;
-          break;
-        }
-        default:
-          break;  // other claims carry no meaning for this profile
+  for (size_t i = 0, n = claims.readMapHeader(); i < n; ++i) {
+    int64_t k = 0;
+    if (!readInt(claims, k)) malformed("claim keys must be integers");
+    switch (k) {
+      case dpop_labels::CTI: {
+        const auto c = bstr(claims, 1024, "cti must be a byte string");
+        if (c.empty()) malformed("cti must not be empty");
+        p.cti_.assign(c.begin(), c.end());
+        have_cti = true;
+        break;
       }
+      case dpop_labels::IAT:
+        if (!readInt(claims, p.iat_)) malformed("iat must be an integer");
+        have_iat = true;
+        break;
+      case dpop_labels::ATH: {
+        const auto a = bstr(claims, 32, "ath must be a byte string");
+        if (a.size() != 32) malformed("ath must be a SHA-256 hash");
+        p.ath_.assign(a.begin(), a.end());
+        have_ath = true;
+        break;
+      }
+      case dpop_labels::ACTX: {
+        if (claims.peekType() != CborType::Map) malformed("actx must be a map");
+        bool have_type = false, have_action = false;
+        for (size_t j = 0, m = claims.readMapHeader(); j < m; ++j) {
+          if (claims.peekType() != CborType::Uint) {
+            malformed("actx keys must be uints");
+          }
+          switch (claims.readUint()) {
+            case actx_labels::TYPE:
+              if (tstr(claims, 64, "actx type must be text") != kActxTypeMoqt) {
+                malformed("actx type is not moqt");
+              }
+              have_type = true;
+              break;
+            case actx_labels::ACTION: {
+              if (claims.peekType() != CborType::Uint) {
+                malformed("actx action must be a small uint");
+              }
+              const uint64_t action = claims.readUint();
+              if (action >
+                  static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+                malformed("actx action must be a small uint");
+              }
+              p.action_ = static_cast<int>(action);
+              have_action = true;
+              break;
+            }
+            case actx_labels::NAMESPACE: {
+              if (claims.peekType() != CborType::Array) {
+                malformed("actx namespace must be an array of fields");
+              }
+              const size_t fields = claims.readArrayHeader();
+              if (fields > kMaxActxFields) {
+                malformed("actx namespace must be an array of fields");
+              }
+              std::vector<std::vector<uint8_t>> ns;
+              ns.reserve(fields);
+              for (size_t x = 0; x < fields; ++x) {
+                const auto b = bstr(claims, kMaxActxFieldBytes,
+                                    "actx namespace field must be bytes");
+                ns.emplace_back(b.begin(), b.end());
+              }
+              p.namespace_ = std::move(ns);
+              break;
+            }
+            case actx_labels::TRACK: {
+              const auto b = bstr(claims, kMaxActxFieldBytes,
+                                  "actx track must be a byte string");
+              p.track_.emplace(b.begin(), b.end());
+              break;
+            }
+            default:
+              // actx decides what is authorized; refuse keys we do not
+              // understand rather than ignore a narrowing constraint.
+              malformed("actx carries an unknown key");
+          }
+        }
+        if (!have_type || !have_action) {
+          malformed("actx requires type and action");
+        }
+        have_actx = true;
+        break;
+      }
+      default:
+        claims.skip();  // other claims carry no meaning for this profile
+        break;
     }
   }
   if (!have_cti || !have_iat || !have_actx || !have_ath) {

@@ -28,6 +28,7 @@ jobs:
           - fuzz_cwt_header
           - fuzz_base64url
           - fuzz_dpop_deserialize
+          - fuzz_dpop_parse_diff
 
     env:
       CC: clang

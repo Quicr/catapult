@@ -1,6 +1,5 @@
 #include "catapult/cose_key.hpp"
 
-#include <cbor.h>
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/ecdsa.h>
@@ -15,10 +14,10 @@
 
 #include "catapult/base64.hpp"
 #include "catapult/error.hpp"
-#include "catapult/internal/cbor_owned.hpp"
+#include "catapult/internal/cbor_reader.hpp"
 #include "catapult/internal/cbor_writer.hpp"
+#include "catapult/internal/cose_key_decode.hpp"
 #include "catapult/internal/ecdsa.hpp"
-#include "catapult/internal/strict_cbor.hpp"
 
 namespace catapult {
 
@@ -46,35 +45,39 @@ constexpr size_t kMaxRsaExponentBytes = 8;
   throw InvalidClaimValueError(std::string("COSE_Key: ") + what);
 }
 
-bool readInt(const cbor_item_t* item, int64_t& out) {
-  if (cbor_isa_uint(item)) {
-    uint64_t v = cbor_get_int(item);
-    if (v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-      return false;
+// An integer that fits in int64_t, consumed. Anything else is left unread.
+bool readInt(internal::CborReader& r, int64_t& out) {
+  internal::CborReader probe = r;
+  switch (probe.peekType()) {
+    case internal::CborType::Uint: {
+      const uint64_t v = probe.readUint();
+      if (v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        return false;
+      }
+      out = static_cast<int64_t>(v);
+      break;
     }
-    out = static_cast<int64_t>(v);
-    return true;
-  }
-  if (cbor_isa_negint(item)) {
-    uint64_t v = cbor_get_int(item);
-    if (v > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    case internal::CborType::Negint:
+      // Below -2^63 only when the caller's options let it through.
+      try {
+        out = probe.readInt();
+      } catch (const InvalidCborError&) {
+        return false;
+      }
+      break;
+    default:
       return false;
-    }
-    out = -1 - static_cast<int64_t>(v);
-    return true;
   }
-  return false;
+  r = probe;
+  return true;
 }
 
-std::vector<uint8_t> readBytes(const cbor_item_t* item, size_t max,
+std::vector<uint8_t> readBytes(internal::CborReader& r, size_t max,
                                const char* what) {
-  if (!cbor_isa_bytestring(item) || !cbor_bytestring_is_definite(item)) {
-    bad(what);
-  }
-  size_t len = cbor_bytestring_length(item);
-  if (len > max) bad(what);
-  const unsigned char* p = cbor_bytestring_handle(item);
-  return std::vector<uint8_t>(p, p + len);
+  if (r.peekType() != internal::CborType::Bytes) bad(what);
+  const auto b = r.readBytes();
+  if (b.size() > max) bad(what);
+  return std::vector<uint8_t>(b.begin(), b.end());
 }
 
 size_t coordinateSize(int64_t crv) {
@@ -384,30 +387,41 @@ bool configurePss(EVP_PKEY_CTX* pctx) {
 // ---------------------------------------------------------------------------
 
 CosePublicKey CosePublicKey::decode(std::span<const uint8_t> cbor) {
-  internal::StrictCborOptions opts;
-  opts.max_bytes = 2048;
-  opts.max_depth = 4;
-  auto item = internal::loadStrict(cbor, opts);
-  return fromItem(item.get());
+  static const internal::StrictCborOptions kOpts = [] {
+    internal::StrictCborOptions o;
+    o.max_bytes = 2048;
+    o.max_depth = 4;
+    return o;
+  }();
+  return internal::decodeCoseKey(cbor, kOpts);
 }
 
-CosePublicKey CosePublicKey::fromItem(const cbor_item_t* item) {
-  if (!item || !cbor_isa_map(item) || !cbor_map_is_definite(item)) {
-    bad("must be a definite-length map");
-  }
-  const size_t count = cbor_map_size(item);
+CosePublicKey internal::decodeCoseKey(std::span<const uint8_t> cbor,
+                                      const StrictCborOptions& opts) {
+  validateStrict(cbor, opts);
+  CborReader r(cbor);
+  return readCoseKey(r);
+}
+
+CosePublicKey internal::readCoseKey(CborReader& r) {
+  if (r.peekType() != CborType::Map) bad("must be a definite-length map");
+  CborReader pass1 = r;
+  r.skip();
+  const size_t count = pass1.readMapHeader();
   if (count > 16) bad("too many parameters");
-  const cbor_pair* pairs = cbor_map_handle(item);
+  const CborReader pairs = pass1;
 
   // First pass: kty decides how negative labels are interpreted.
   std::optional<int64_t> kty;
   for (size_t i = 0; i < count; ++i) {
     int64_t label = 0;
-    if (!readInt(pairs[i].key, label)) bad("labels must be integers");
+    if (!readInt(pass1, label)) bad("labels must be integers");
     if (label == kLabelKty) {
       int64_t v = 0;
-      if (!readInt(pairs[i].value, v)) bad("kty must be an integer");
+      if (!readInt(pass1, v)) bad("kty must be an integer");
       kty = v;
+    } else {
+      pass1.skip();
     }
   }
   if (!kty) bad("missing kty");
@@ -418,11 +432,14 @@ CosePublicKey CosePublicKey::fromItem(const cbor_item_t* item) {
   CosePublicKey key;
   key.kty = *kty;
   bool have_x = false, have_y = false, have_n = false, have_e = false;
+  CborReader v = pairs;
   for (size_t i = 0; i < count; ++i) {
     int64_t label = 0;
-    (void)readInt(pairs[i].key, label);
-    const cbor_item_t* v = pairs[i].value;
-    if (label == kLabelKty) continue;
+    (void)readInt(v, label);  // checked in the first pass
+    if (label == kLabelKty) {
+      v.skip();
+      continue;
+    }
     if (label == kLabelAlg) {
       int64_t a = 0;
       if (!readInt(v, a)) bad("alg must be an integer");
@@ -434,7 +451,8 @@ CosePublicKey CosePublicKey::fromItem(const cbor_item_t* item) {
       continue;
     }
     if (label == kLabelKeyOps) {
-      if (!cbor_isa_array(v)) bad("key_ops must be an array");
+      if (v.peekType() != CborType::Array) bad("key_ops must be an array");
+      v.skip();
       continue;
     }
     if (key.kty == cose_kty::RSA) {

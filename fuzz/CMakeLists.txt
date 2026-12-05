@@ -21,6 +21,7 @@ set(CATAPULT_FUZZ_TARGETS
     fuzz_cwt_header
     fuzz_base64url
     fuzz_dpop_deserialize
+    fuzz_dpop_parse_diff
 )
 
 # Meta-target so CI can build all harnesses with one call.

@@ -17,6 +17,7 @@ directly to the parser under test rather than to a composition of them.
 | `fuzz_cwt_verify` | `CwtVerifier::verify` | Every rejection reported without throwing; a one-key and a routed verifier agree, and recycled `ClaimBuffers` give the same claims. |
 | `fuzz_base64url` | `base64UrlDecode` | Input surface for every base64url-encoded token. |
 | `fuzz_dpop_deserialize` | `DpopProof::parse` | Strict COSE_Sign1 DPoP proof parser (`kccs` COSE_Key, `actx`, `ath`) accepting attacker-controlled proofs. |
+| `fuzz_dpop_parse_diff` | `DpopProof::parse`, `CosePublicKey::decode`, `internal::decodeCoseKey` vs `internal::parseDpopProofReference`, `internal::decodeCoseKeyReference` | Differential: the zero-copy proof and COSE_Key decoders must agree with the libcbor reference decoders. The first input byte routes the rest to the whole proof, the protected header, the payload or a COSE_Key. |
 
 Every harness catches `catapult::CatError` (and any expected `std::exception`)
 and returns `0`, except `fuzz_cwt_header` and `fuzz_cwt_verify`, whose

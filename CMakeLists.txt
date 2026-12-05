@@ -106,6 +106,7 @@ set(CATAPULT_SOURCES
     src/logging.cpp
     src/metrics.cpp
     src/cose_key.cpp
+    src/cose_key_from_item.cpp
     src/parse_limits.cpp
     src/policy_cache.cpp
     src/verified_token_cache.cpp
@@ -135,7 +136,11 @@ endif()
 add_library(catapult STATIC ${CATAPULT_SOURCES} $<TARGET_OBJECTS:cbor>)
 if(CATAPULT_REFERENCE_DECODERS)
     target_compile_definitions(catapult PRIVATE CATAPULT_REFERENCE_DECODERS)
+    target_sources(catapult PRIVATE src/reference/dpop_reference.cpp)
 endif()
+# CosePublicKey::fromItem stays out of the installed API; only the library's
+# own sources (src/cwt.cpp, until it moves to internal::decodeCoseKey) see it.
+target_compile_definitions(catapult PRIVATE CATAPULT_COSE_KEY_FROM_ITEM)
 
 # Link libraries.
 #
@@ -491,7 +496,8 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     endif()
 
     if(CATAPULT_REFERENCE_DECODERS)
-        list(APPEND CATAPULT_TEST_SOURCES tests/claims_decoder_diff.cpp)
+        list(APPEND CATAPULT_TEST_SOURCES tests/claims_decoder_diff.cpp
+                                          tests/dpop_parse_diff.cpp)
     endif()
     add_executable(catapult_tests ${CATAPULT_TEST_SOURCES})
 
