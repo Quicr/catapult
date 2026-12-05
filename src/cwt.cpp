@@ -257,6 +257,28 @@ struct CoseToBeSigned {
   }
 };
 
+// The Enc_structure, ["Encrypt0", protected, h''] (RFC 9052 §5.3), as
+// three pieces: two small heads written here and a view into the token.
+struct CoseEncStructure {
+  std::array<uint8_t, 20> head{};
+  std::array<uint8_t, 1> tail{};
+  std::array<std::span<const uint8_t>, 3> parts;
+
+  explicit CoseEncStructure(std::span<const uint8_t> prot) {
+    constexpr std::string_view kContext = "Encrypt0";
+    size_t h = 0;
+    putCborHead(4, 3, head.data(), h);  // array(3)
+    putCborHead(3, kContext.size(), head.data(), h);
+    std::memcpy(head.data() + h, kContext.data(), kContext.size());
+    h += kContext.size();
+    putCborHead(2, prot.size(), head.data(), h);
+    size_t t = 0;
+    putCborHead(2, 0, tail.data(), t);  // external_aad: h''
+    parts = {std::span<const uint8_t>(head.data(), h), prot,
+             std::span<const uint8_t>(tail.data(), t)};
+  }
+};
+
 // A COSE_Sign1 or COSE_Mac0, as views into the token.
 struct CoseView {
   std::optional<uint64_t> tag;
@@ -2109,11 +2131,8 @@ Reject openEncrypt0(const CoseView& v, const CryptographicAlgorithm& key,
     }
   }
   if (iv.empty()) return reject(R::BadStructure);
-  try {
-    plaintext = key.decrypt(v.payload, iv, createCoseEncrypt0Aad(v.prot));
-  } catch (const std::bad_alloc&) {
-    throw;
-  } catch (const std::exception&) {
+  const CoseEncStructure aad(v.prot);
+  if (!key.decryptParts(v.payload, iv, aad.parts, plaintext)) {
     return reject(R::BadSignature, "COSE_Encrypt0 tag verification failed");
   }
   return {};

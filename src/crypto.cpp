@@ -475,6 +475,130 @@ std::vector<uint8_t> CryptographicAlgorithm::decryptImpl(
   throw CryptoError("Algorithm does not support decryption");
 }
 
+bool CryptographicAlgorithm::decryptPartsImpl(
+    std::span<const uint8_t> encryptedData, std::span<const uint8_t> iv,
+    std::span<const std::span<const uint8_t>> aadParts,
+    std::vector<uint8_t>& plaintext) const {
+  std::vector<uint8_t> aad;
+  for (const auto& part : aadParts)
+    aad.insert(aad.end(), part.begin(), part.end());
+  try {
+    plaintext = decryptImpl(encryptedData, iv, aad);
+    return true;
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception&) {
+    OPENSSL_cleanse(plaintext.data(), plaintext.size());
+    plaintext.clear();
+    return false;
+  }
+}
+
+// Decrypt contexts for one AEAD key (AES-GCM, ChaCha20-Poly1305), keyed
+// once. Each use loads the message's IV, which resets every per-message
+// state (counter, GHASH / Poly1305, AAD and length counts); the tag is set
+// per message. The contexts hold the key schedule for the key's lifetime,
+// as HmacCtxPool does; OpenSSL zeroes it when a context is freed.
+struct AeadCtxPool : CtxPool<EVP_CIPHER_CTX, EVP_CIPHER_CTX_free> {
+  AeadCtxPool(SecureVector<uint8_t> key, const EVP_CIPHER* cipher,
+              size_t ivSize, size_t tagSize)
+      : key_(std::move(key)),
+        cipher_(cipher),
+        iv_size_(ivSize),
+        tag_size_(tagSize) {}
+
+  EVP_CIPHER_CTX* make() const {
+    EVP_CIPHER_CTX* c = EVP_CIPHER_CTX_new();
+    if (!c) return nullptr;
+    if (EVP_DecryptInit_ex(c, cipher_, nullptr, key_.data(), nullptr) != 1) {
+      EVP_CIPHER_CTX_free(c);
+      return nullptr;
+    }
+    return c;
+  }
+
+  /// Opens `sealed` (ciphertext then tag) into `out`. On any failure `out`
+  /// is zeroed and cleared: GCM writes plaintext before the tag is checked.
+  bool open(std::span<const uint8_t> sealed, std::span<const uint8_t> iv,
+            std::span<const std::span<const uint8_t>> aadParts,
+            std::vector<uint8_t>& out) {
+    out.clear();
+    if (iv.size() != iv_size_ || sealed.size() < tag_size_ ||
+        sealed.size() - tag_size_ >
+            static_cast<size_t>(std::numeric_limits<int>::max())) {
+      return false;
+    }
+    EVP_CIPHER_CTX* c = take();
+    if (!c) c = make();
+    if (!c) return false;
+    Lease<AeadCtxPool, EVP_CIPHER_CTX, EVP_CIPHER_CTX_free> lease{*this, c};
+    const size_t ctLen = sealed.size() - tag_size_;
+    // const_cast: SET_TAG only reads the tag.
+    if (EVP_DecryptInit_ex(c, nullptr, nullptr, nullptr, iv.data()) != 1 ||
+        EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_SET_TAG,
+                            static_cast<int>(tag_size_),
+                            const_cast<uint8_t*>(sealed.data() + ctLen)) != 1) {
+      lease.ok = false;
+      return false;
+    }
+    int n = 0;
+    for (const auto& part : aadParts) {
+      if (part.empty()) continue;
+      if (part.size() > static_cast<size_t>(std::numeric_limits<int>::max()) ||
+          EVP_DecryptUpdate(c, nullptr, &n, part.data(),
+                            static_cast<int>(part.size())) != 1) {
+        lease.ok = false;
+        return false;
+      }
+    }
+    out.resize(ctLen);
+    int len = 0;
+    if (ctLen != 0 && EVP_DecryptUpdate(c, out.data(), &len, sealed.data(),
+                                        static_cast<int>(ctLen)) != 1) {
+      lease.ok = false;
+      return fail(out);
+    }
+    int fin = 0;
+    // Checks the tag. A mismatch leaves the context reusable: the next use
+    // loads a new IV and tag before any data.
+    if (EVP_DecryptFinal_ex(c, out.data() + len, &fin) != 1) {
+      ERR_clear_error();
+      return fail(out);
+    }
+    out.resize(static_cast<size_t>(len) + static_cast<size_t>(fin));
+    return true;
+  }
+
+  const SecureVector<uint8_t>& key() const { return key_; }
+
+ private:
+  static bool fail(std::vector<uint8_t>& out) {
+    OPENSSL_cleanse(out.data(), out.size());
+    out.clear();
+    return false;
+  }
+
+  SecureVector<uint8_t> key_;
+  const EVP_CIPHER* cipher_;
+  size_t iv_size_;
+  size_t tag_size_;
+};
+
+namespace {
+const EVP_CIPHER* aesGcmCipher(size_t keySize) {
+  switch (keySize) {
+    case crypto_constants::AES128_KEY_SIZE:
+      return EVP_aes_128_gcm();
+    case crypto_constants::AES192_KEY_SIZE:
+      return EVP_aes_192_gcm();
+    case crypto_constants::AES256_KEY_SIZE:
+      return EVP_aes_256_gcm();
+    default:
+      throw CryptoError("Invalid AES key size");
+  }
+}
+}  // namespace
+
 //
 // ES256 Implementation
 //
@@ -1077,6 +1201,9 @@ AesGcmAlgorithm::AesGcmAlgorithm(const std::vector<uint8_t>& key,
     default:
       throw CryptoError("Invalid AES-GCM algorithm identifier");
   }
+  pool_ = std::make_shared<AeadCtxPool>(key_, aesGcmCipher(key_.size()),
+                                        crypto_constants::GCM_IV_SIZE,
+                                        crypto_constants::GCM_TAG_SIZE);
 }
 
 AesGcmAlgorithm::AesGcmAlgorithm(SecureVector<uint8_t> key, int64_t algorithmId)
@@ -1084,6 +1211,9 @@ AesGcmAlgorithm::AesGcmAlgorithm(SecureVector<uint8_t> key, int64_t algorithmId)
   if (!crypto_constants::is_valid_aes_key_size(key_.size())) {
     throw CryptoError("Invalid AES key size");
   }
+  pool_ = std::make_shared<AeadCtxPool>(key_, aesGcmCipher(key_.size()),
+                                        crypto_constants::GCM_IV_SIZE,
+                                        crypto_constants::GCM_TAG_SIZE);
 }
 
 SecureVector<uint8_t> AesGcmAlgorithm::generateSecureKey(size_t keySize) {
@@ -1288,6 +1418,14 @@ std::vector<uint8_t> AesGcmAlgorithm::decryptImpl(
   return plaintext;
 }
 
+bool AesGcmAlgorithm::decryptPartsImpl(
+    std::span<const uint8_t> encryptedData, std::span<const uint8_t> iv,
+    std::span<const std::span<const uint8_t>> aadParts,
+    std::vector<uint8_t>& plaintext) const {
+  plaintext.clear();
+  return pool_ && pool_->open(encryptedData, iv, aadParts, plaintext);
+}
+
 int64_t AesGcmAlgorithm::algorithmId() const { return algorithmId_; }
 
 //
@@ -1300,6 +1438,9 @@ ChaCha20Poly1305Algorithm::ChaCha20Poly1305Algorithm(
   if (key.size() != crypto_constants::ChaCha20_KEY_SIZE) {
     throw CryptoError("Invalid ChaCha20 key size (must be 32 bytes)");
   }
+  pool_ = std::make_shared<AeadCtxPool>(key_, EVP_chacha20_poly1305(),
+                                        crypto_constants::ChaCha20_NONCE_SIZE,
+                                        crypto_constants::ChaCha20_TAG_SIZE);
 }
 
 ChaCha20Poly1305Algorithm::ChaCha20Poly1305Algorithm(SecureVector<uint8_t> key)
@@ -1307,6 +1448,9 @@ ChaCha20Poly1305Algorithm::ChaCha20Poly1305Algorithm(SecureVector<uint8_t> key)
   if (key_.size() != crypto_constants::ChaCha20_KEY_SIZE) {
     throw CryptoError("Invalid ChaCha20 key size (must be 32 bytes)");
   }
+  pool_ = std::make_shared<AeadCtxPool>(key_, EVP_chacha20_poly1305(),
+                                        crypto_constants::ChaCha20_NONCE_SIZE,
+                                        crypto_constants::ChaCha20_TAG_SIZE);
 }
 
 SecureVector<uint8_t> ChaCha20Poly1305Algorithm::generateSecureKey() {
@@ -1477,6 +1621,14 @@ std::vector<uint8_t> ChaCha20Poly1305Algorithm::decryptImpl(
 
   plaintext.resize(static_cast<size_t>(plaintext_len));
   return plaintext;
+}
+
+bool ChaCha20Poly1305Algorithm::decryptPartsImpl(
+    std::span<const uint8_t> encryptedData, std::span<const uint8_t> nonce,
+    std::span<const std::span<const uint8_t>> aadParts,
+    std::vector<uint8_t>& plaintext) const {
+  plaintext.clear();
+  return pool_ && pool_->open(encryptedData, nonce, aadParts, plaintext);
 }
 
 int64_t ChaCha20Poly1305Algorithm::algorithmId() const {

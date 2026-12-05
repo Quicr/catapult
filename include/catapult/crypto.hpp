@@ -221,6 +221,22 @@ class CryptographicAlgorithm {
   }
 
   /**
+   * @brief AEAD decrypt with the associated data given as `aadParts`,
+   *        concatenated, without joining them in a heap buffer.
+   *
+   * Writes the plaintext to `plaintext` and returns true when the tag
+   * verifies. Returns false, with `plaintext` zeroed and cleared, when it
+   * does not or the input is invalid; never throws on a bad tag. Used for
+   * COSE_Encrypt0 tokens, where a forged token must be cheap to reject.
+   */
+  bool decryptParts(std::span<const uint8_t> encryptedData,
+                    std::span<const uint8_t> iv,
+                    std::span<const std::span<const uint8_t>> aadParts,
+                    std::vector<uint8_t>& plaintext) const {
+    return decryptPartsImpl(encryptedData, iv, aadParts, plaintext);
+  }
+
+  /**
    * @brief Get the COSE algorithm identifier
    * @return Algorithm ID
    */
@@ -248,12 +264,19 @@ class CryptographicAlgorithm {
   virtual std::vector<uint8_t> decryptImpl(
       std::span<const uint8_t> encryptedData, std::span<const uint8_t> iv,
       std::span<const uint8_t> aad) const;
+  /// Default: join `aadParts` and call `decryptImpl`, turning its
+  /// exceptions into false. The AEAD algorithms override it.
+  virtual bool decryptPartsImpl(
+      std::span<const uint8_t> encryptedData, std::span<const uint8_t> iv,
+      std::span<const std::span<const uint8_t>> aadParts,
+      std::vector<uint8_t>& plaintext) const;
 };
 
 /**
  * @brief HMAC-SHA256 algorithm implementation with secure memory handling
  */
 struct HmacCtxPool;
+struct AeadCtxPool;
 
 class HmacSha256Algorithm : public CryptographicAlgorithm {
  private:
@@ -555,6 +578,9 @@ class AesGcmAlgorithm : public CryptographicAlgorithm {
  private:
   SecureVector<uint8_t> key_;  ///< AES key with secure allocator
   int64_t algorithmId_;        ///< COSE algorithm identifier
+  /// Decrypt contexts keyed with `key_`, reused across calls. Shared by
+  /// copies; freed with the last of them.
+  std::shared_ptr<AeadCtxPool> pool_;
 
  public:
   /**
@@ -596,6 +622,10 @@ class AesGcmAlgorithm : public CryptographicAlgorithm {
   std::vector<uint8_t> decryptImpl(std::span<const uint8_t> encryptedData,
                                    std::span<const uint8_t> iv,
                                    std::span<const uint8_t> aad) const override;
+  bool decryptPartsImpl(std::span<const uint8_t> encryptedData,
+                        std::span<const uint8_t> iv,
+                        std::span<const std::span<const uint8_t>> aadParts,
+                        std::vector<uint8_t>& plaintext) const override;
 
   int64_t algorithmId() const override;
   bool supportsEncryption() const override { return true; }
@@ -607,6 +637,9 @@ class AesGcmAlgorithm : public CryptographicAlgorithm {
 class ChaCha20Poly1305Algorithm : public CryptographicAlgorithm {
  private:
   SecureVector<uint8_t> key_;  ///< ChaCha20 key with secure allocator
+  /// Decrypt contexts keyed with `key_`, reused across calls. Shared by
+  /// copies; freed with the last of them.
+  std::shared_ptr<AeadCtxPool> pool_;
 
  public:
   /**
@@ -644,6 +677,10 @@ class ChaCha20Poly1305Algorithm : public CryptographicAlgorithm {
   std::vector<uint8_t> decryptImpl(std::span<const uint8_t> encryptedData,
                                    std::span<const uint8_t> iv,
                                    std::span<const uint8_t> aad) const override;
+  bool decryptPartsImpl(std::span<const uint8_t> encryptedData,
+                        std::span<const uint8_t> iv,
+                        std::span<const std::span<const uint8_t>> aadParts,
+                        std::vector<uint8_t>& plaintext) const override;
 
   int64_t algorithmId() const override;
   bool supportsEncryption() const override { return true; }
