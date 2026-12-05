@@ -86,10 +86,17 @@ struct KeyRef {
 // Every check returns false on the first violation and leaves its reason
 // in `err`, so a rejection costs neither an allocation nor an exception.
 struct Validator {
+  // A constructor, not aggregate initialization: that would zero all of
+  // `keys` (12 KB) on every call. Only keys[0, live_keys) is ever read,
+  // and each entry is written before it is.
+  Validator(const uint8_t* begin, const uint8_t* stop,
+            const StrictCborOptions& options) noexcept
+      : p(begin), end(stop), opts(options) {}
+
   const uint8_t* p;
   const uint8_t* end;
   const StrictCborOptions& opts;
-  std::array<KeyRef, kMaxLiveMapKeys> keys{};
+  std::array<KeyRef, kMaxLiveMapKeys> keys;
   std::size_t live_keys = 0;
   const char* err = nullptr;
 
@@ -476,6 +483,58 @@ std::span<const uint8_t> CborReader::readRawItem() {
   const uint8_t* start = p_;
   skip();
   return {start, static_cast<std::size_t>(p_ - start)};
+}
+
+bool isValidUtf8(std::span<const uint8_t> s) noexcept {
+  std::size_t i = 0;
+  const std::size_t n = s.size();
+  while (i < n) {
+    const uint8_t c = s[i];
+    if (c < 0x80) {
+      ++i;
+      continue;
+    }
+    std::size_t len;
+    uint32_t cp;
+    if (c >= 0xC2 && c <= 0xDF) {
+      len = 2;
+      cp = c & 0x1Fu;
+    } else if (c >= 0xE0 && c <= 0xEF) {
+      len = 3;
+      cp = c & 0x0Fu;
+    } else if (c >= 0xF0 && c <= 0xF4) {
+      len = 4;
+      cp = c & 0x07u;
+    } else {
+      return false;  // continuation byte, overlong lead (C0/C1) or > F4
+    }
+    if (n - i < len) return false;
+    for (std::size_t k = 1; k < len; ++k) {
+      const uint8_t b = s[i + k];
+      if ((b & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (b & 0x3Fu);
+    }
+    if (len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) {
+      return false;  // overlong or a UTF-16 surrogate
+    }
+    if (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
+    i += len;
+  }
+  return true;
+}
+
+bool fitsHalfFloat(float f) noexcept {
+  if (f == 0.0f || std::isinf(f)) return true;
+  if (std::isnan(f)) return false;
+  const float a = std::fabs(f);
+  if (a > 65504.0f) return false;
+  int e = 0;
+  (void)std::frexp(a, &e);  // a = m * 2^e, m in [0.5, 1)
+  // Half has 11 significant bits for normals (exponent >= -14) and a fixed
+  // quantum of 2^-24 for subnormals.
+  const float quantum =
+      e >= -13 ? std::ldexp(1.0f, e - 11) : std::ldexp(1.0f, -24);
+  return std::fmod(a, quantum) == 0.0f;
 }
 
 }  // namespace catapult::internal

@@ -9,7 +9,7 @@
 
 #include "catapult/error.hpp"
 #include "catapult/internal/cbor_reader.hpp"
-#include "catapult/internal/strict_cbor.hpp"
+#include "reference/strict_cbor.hpp"
 
 using namespace catapult;
 using namespace catapult::internal;

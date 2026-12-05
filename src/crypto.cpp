@@ -1,6 +1,5 @@
 #include "catapult/crypto.hpp"
 
-#include <cbor.h>
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/ec.h>
@@ -15,13 +14,14 @@
 
 #include <array>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <string_view>
 
 #include "catapult/base64.hpp"
 #include "catapult/cwt.hpp"
-#include "catapult/internal/cbor_owned.hpp"
 #include "catapult/internal/cbor_writer.hpp"
 #include "catapult/internal/ecdsa.hpp"
 #include "catapult/logging.hpp"
@@ -113,184 +113,45 @@ std::vector<uint8_t> hashSha512_256(const std::vector<uint8_t>& data) {
   return hash;
 }
 
-// Base structure builder - handles common CBOR operations
-class SigStructureBuilder {
- protected:
-  CborItemPtr createArray(size_t size) {
-    auto array = checkedCborItem(cbor_new_definite_array(size));
-    if (!array) {
-      throw InvalidCborError("Failed to create Sig_structure array");
-    }
-    return array;
-  }
+namespace {
 
-  void addString(CborItemPtr& array, const std::string& value) {
-    auto item = checkedCborItem(cbor_build_stringn(value.data(), value.size()));
-    if (!item || !cbor_array_push(array.get(), item.get())) {
-      throw InvalidCborError("Failed to add string to Sig_structure");
-    }
-  }
+// Sig_structure / MAC_structure (RFC 9052 §4.4, §6.3): an array of the
+// context string and byte strings. Written directly, in one buffer of the
+// exact size.
+std::vector<uint8_t> writeToBeSigned(
+    std::string_view context,
+    std::initializer_list<std::span<const uint8_t>> fields) {
+  constexpr size_t kMaxHead = internal::CborWriter::kMaxHeadSize;
+  size_t size = 1 + kMaxHead + context.size();
+  for (const auto& f : fields) size += kMaxHead + f.size();
+  internal::CborWriter w(size);
+  w.array(1 + fields.size());
+  w.text(context);
+  for (const auto& f : fields) w.bytes(f);
+  return w.take();
+}
 
-  void addByteString(CborItemPtr& array, std::span<const uint8_t> data) {
-    auto item = cbor_build_bytestring_owned(data.data(), data.size());
-    if (!item || !cbor_array_push(array.get(), item.get())) {
-      throw InvalidCborError("Failed to add bytestring to Sig_structure");
-    }
-  }
-
-  std::vector<uint8_t> serialize(CborItemPtr& structure) {
-    unsigned char* raw_buffer;
-    size_t buffer_size;
-    size_t length =
-        cbor_serialize_alloc(structure.get(), &raw_buffer, &buffer_size);
-
-    if (length == 0) {
-      CAT_LOG_ERROR("Sig_structure serialization failed");
-      throw InvalidCborError("Failed to serialize Sig_structure");
-    }
-
-    auto buffer = CborBufferPtr(raw_buffer);
-    return std::vector<uint8_t>(buffer.get(), buffer.get() + length);
-  }
-
- public:
-  virtual ~SigStructureBuilder() = default;
-  virtual std::vector<uint8_t> build() = 0;
-};
-
-// Single signature implementation
-class SingleSignatureStructureBuilder : public SigStructureBuilder {
- private:
-  std::span<const uint8_t> protectedHeader_;
-  std::span<const uint8_t> externalAAD_;
-  std::span<const uint8_t> payload_;
-
- public:
-  SingleSignatureStructureBuilder(std::span<const uint8_t> protectedHeader,
-                                  std::span<const uint8_t> externalAAD,
-                                  std::span<const uint8_t> payload)
-      : protectedHeader_(protectedHeader),
-        externalAAD_(externalAAD),
-        payload_(payload) {}
-
-  std::vector<uint8_t> build() override {
-    try {
-      auto sigStructure = createArray(4);
-      addString(sigStructure, "Signature1");
-      addByteString(sigStructure, protectedHeader_);
-      addByteString(sigStructure, externalAAD_);
-      addByteString(sigStructure, payload_);
-      return serialize(sigStructure);
-    } catch (const std::exception& e) {
-      CAT_LOG_ERROR("Failed to create COSE_Sign1 Sig_structure: {}", e.what());
-      throw InvalidCborError(
-          std::string("COSE_Sign1 Sig_structure creation failed: ") + e.what());
-    }
-  }
-};
-
-// COSE_Mac0 MAC_structure implementation (RFC 8152 §6.3):
-//   MAC_structure = [ context: "MAC0", protected, external_aad, payload ]
-class Mac0StructureBuilder : public SigStructureBuilder {
- private:
-  std::span<const uint8_t> protectedHeader_;
-  std::span<const uint8_t> externalAAD_;
-  std::span<const uint8_t> payload_;
-
- public:
-  Mac0StructureBuilder(std::span<const uint8_t> protectedHeader,
-                       std::span<const uint8_t> externalAAD,
-                       std::span<const uint8_t> payload)
-      : protectedHeader_(protectedHeader),
-        externalAAD_(externalAAD),
-        payload_(payload) {}
-
-  std::vector<uint8_t> build() override {
-    try {
-      auto macStructure = createArray(4);
-      addString(macStructure, "MAC0");
-      addByteString(macStructure, protectedHeader_);
-      addByteString(macStructure, externalAAD_);
-      addByteString(macStructure, payload_);
-      return serialize(macStructure);
-    } catch (const std::exception& e) {
-      CAT_LOG_ERROR("Failed to create COSE_Mac0 MAC_structure: {}", e.what());
-      throw InvalidCborError(
-          std::string("COSE_Mac0 MAC_structure creation failed: ") + e.what());
-    }
-  }
-};
-
-// Multi-signature implementation
-class MultiSignatureStructureBuilder : public SigStructureBuilder {
- private:
-  std::span<const uint8_t> bodyProtectedHeader_;
-  std::span<const uint8_t> signatureProtectedHeader_;
-  std::span<const uint8_t> externalAAD_;
-  std::span<const uint8_t> payload_;
-
- public:
-  MultiSignatureStructureBuilder(
-      std::span<const uint8_t> bodyProtectedHeader,
-      std::span<const uint8_t> signatureProtectedHeader,
-      std::span<const uint8_t> externalAAD, std::span<const uint8_t> payload)
-      : bodyProtectedHeader_(bodyProtectedHeader),
-        signatureProtectedHeader_(signatureProtectedHeader),
-        externalAAD_(externalAAD),
-        payload_(payload) {}
-
-  std::vector<uint8_t> build() override {
-    try {
-      // Create 5-element array for COSE_Sign
-      auto sigStructure = createArray(5);
-
-      // Add context "Signature"
-      addString(sigStructure, "Signature");
-
-      // Add body_protected
-      addByteString(sigStructure, bodyProtectedHeader_);
-
-      // Add sign_protected
-      addByteString(sigStructure, signatureProtectedHeader_);
-
-      // Add external_aad
-      addByteString(sigStructure, externalAAD_);
-
-      // Add payload
-      addByteString(sigStructure, payload_);
-
-      return serialize(sigStructure);
-
-    } catch (const std::exception& e) {
-      CAT_LOG_ERROR("Failed to create COSE_Sign Sig_structure: {}", e.what());
-      throw InvalidCborError(
-          std::string("COSE_Sign Sig_structure creation failed: ") + e.what());
-    }
-  }
-};
+}  // namespace
 
 std::vector<uint8_t> createCoseSign1Input(
     std::span<const uint8_t> protectedHeader, std::span<const uint8_t> payload,
     std::span<const uint8_t> externalAAD) {
-  SingleSignatureStructureBuilder builder(protectedHeader, externalAAD,
-                                          payload);
-  return builder.build();
+  return writeToBeSigned("Signature1", {protectedHeader, externalAAD, payload});
 }
 
 std::vector<uint8_t> createCoseSignInput(
     std::span<const uint8_t> bodyProtectedHeader,
     std::span<const uint8_t> signatureProtectedHeader,
     std::span<const uint8_t> externalAAD, std::span<const uint8_t> payload) {
-  MultiSignatureStructureBuilder builder(
-      bodyProtectedHeader, signatureProtectedHeader, externalAAD, payload);
-  return builder.build();
+  return writeToBeSigned(
+      "Signature",
+      {bodyProtectedHeader, signatureProtectedHeader, externalAAD, payload});
 }
 
 std::vector<uint8_t> createCoseMac0Input(
     std::span<const uint8_t> protectedHeader, std::span<const uint8_t> payload,
     std::span<const uint8_t> externalAAD) {
-  Mac0StructureBuilder builder(protectedHeader, externalAAD, payload);
-  return builder.build();
+  return writeToBeSigned("MAC0", {protectedHeader, externalAAD, payload});
 }
 
 // Enc_structure = ["Encrypt0", protected, external_aad] (RFC 9052 §5.3),

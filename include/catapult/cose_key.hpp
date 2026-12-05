@@ -33,8 +33,6 @@
 
 #include "crypto.hpp"
 
-struct cbor_item_t;
-
 namespace catapult {
 
 /// COSE key-type values (RFC 9053 §7).
@@ -56,7 +54,7 @@ using Sha256Digest = std::array<uint8_t, 32>;
 /**
  * @brief A validated COSE_Key public key.
  *
- * Construction (via `decode` / `fromItem`) enforces exact coordinate sizes for
+ * Construction (via `decode`) enforces exact coordinate sizes for
  * the curve, rejects private parameters and unknown labels, and requires that
  * an embedded `alg` (label 3) be consistent with the key type.
  */
@@ -71,10 +69,6 @@ struct CosePublicKey {
 
   /// Parse a CBOR-encoded COSE_Key. Throws `InvalidClaimValueError`.
   static CosePublicKey decode(std::span<const uint8_t> cbor);
-
-  /// Parse from an already-loaded CBOR map item. Throws
-  /// `InvalidClaimValueError`.
-  static CosePublicKey fromItem(const cbor_item_t* item);
 
   /// Import a DER SubjectPublicKeyInfo. The key type and curve must match
   /// `alg_id` (ES256, ES384, EdDSA or PS256). Throws `CryptoError`.

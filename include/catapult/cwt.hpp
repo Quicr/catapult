@@ -203,6 +203,8 @@ class MultiSignedCwtVerifier {
   std::map<int64_t, std::shared_ptr<const CryptographicAlgorithm>> keys_;
   MultiSignaturePolicy policy_;
   ParseLimits limits_;
+  // Envelope options for non-default limits; null for the defaults.
+  std::shared_ptr<const internal::StrictCborOptions> envelope_;
 };
 
 /**

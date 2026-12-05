@@ -10,7 +10,7 @@
 
 #include "catapult/cwt.hpp"
 #include "catapult/error.hpp"
-#include "catapult/internal/claims_reference.hpp"
+#include "reference/claims_reference.hpp"
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   const std::span<const uint8_t> in(data, size);

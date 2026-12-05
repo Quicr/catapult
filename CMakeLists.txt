@@ -21,20 +21,28 @@ option(CATAPULT_ENABLE_WERROR "Treat compiler warnings as errors in library and 
 option(CATAPULT_ENABLE_LTO "Enable interprocedural optimization (LTO) for library targets" OFF)
 option(CATAPULT_ENABLE_FUZZERS "Build libFuzzer harnesses (requires Clang and -fsanitize=fuzzer)" OFF)
 option(CATAPULT_INSTALL "Generate install and package-config targets" ON)
-# The libcbor claim and header decoders the zero-copy ones replaced, kept as
-# the reference that tests/claims_decoder_diff.cpp and fuzz_claims_decoder
-# compare against. Needed only for those; on by default when catapult is
-# the top-level project (its tests are built), off as a subproject.
+# The library has no CBOR dependency: it parses and writes CBOR with its own
+# reader and writer. libcbor is kept only as an independent reference: the
+# libcbor-based decoders and encoders the library's own replaced, built into
+# the test-only `catapult_reference` target that the differential tests and
+# fuzzers compare against. On by default when catapult is the top-level
+# project (its tests are built), off as a subproject.
 if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     set(_catapult_reference_default ON)
 else()
     set(_catapult_reference_default OFF)
 endif()
 option(CATAPULT_REFERENCE_DECODERS
-    "Compile the libcbor reference decoders used by the differential tests"
+    "Build the libcbor-based reference target the differential tests use"
     ${_catapult_reference_default})
 if(CATAPULT_ENABLE_FUZZERS AND NOT CATAPULT_REFERENCE_DECODERS)
     message(STATUS "CATAPULT_ENABLE_FUZZERS turns on CATAPULT_REFERENCE_DECODERS")
+    set(CATAPULT_REFERENCE_DECODERS ON CACHE BOOL "" FORCE)
+endif()
+# The test suite builds malformed inputs with libcbor and links the
+# reference target, so a top-level build (which builds the tests) needs it.
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND NOT CATAPULT_REFERENCE_DECODERS)
+    message(STATUS "The test suite turns on CATAPULT_REFERENCE_DECODERS")
     set(CATAPULT_REFERENCE_DECODERS ON CACHE BOOL "" FORCE)
 endif()
 
@@ -44,23 +52,17 @@ include(CMakePackageConfigHelpers)
 # Dependency management
 find_package(OpenSSL REQUIRED)
 
-# Add submodules
-# Align libcbor's sanitizer option with ours
-set(SANITIZE ${CATAPULT_ENABLE_SANITIZERS} CACHE BOOL "" FORCE)
-set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
-
-# libcbor: only the static `cbor` target is linked into catapult. Its
-# defaults would build ~10 example binaries and emit install rules for
-# headers and pkg-config; force them off so an in-tree rebuild does not
-# spend time on artefacts we never ship. `EXCLUDE_FROM_ALL` also blocks the
-# `install()` calls in the vendored subdirectory from firing when we run
-# `cmake --install` on the parent — the whole libcbor artefact set stays
-# in the build tree only, and its object files reach the consumer through
-# the `$<TARGET_OBJECTS:cbor>` bundling below.
-set(WITH_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(WITH_TESTS OFF CACHE BOOL "" FORCE)
-set(CMAKE_SKIP_INSTALL_ALL_DEPENDENCY ON CACHE BOOL "" FORCE)
-add_subdirectory(external/libcbor EXCLUDE_FROM_ALL)
+# libcbor: test-only (see CATAPULT_REFERENCE_DECODERS). Its defaults would
+# build example binaries and emit install rules; force them off, and keep
+# it EXCLUDE_FROM_ALL so nothing of it reaches `cmake --install`.
+if(CATAPULT_REFERENCE_DECODERS)
+    set(SANITIZE ${CATAPULT_ENABLE_SANITIZERS} CACHE BOOL "" FORCE)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
+    set(WITH_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(WITH_TESTS OFF CACHE BOOL "" FORCE)
+    set(CMAKE_SKIP_INSTALL_ALL_DEPENDENCY ON CACHE BOOL "" FORCE)
+    add_subdirectory(external/libcbor EXCLUDE_FROM_ALL)
+endif()
 
 if(CATAPULT_ENABLE_JSON)
     if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR AND NOT TARGET nlohmann_json::nlohmann_json)
@@ -98,6 +100,7 @@ set(CATAPULT_SOURCES
     src/composite.cpp
     src/crypto.cpp
     src/cwt.cpp
+    src/cwt_encode.cpp
     src/dpop.cpp
     src/error.cpp
     src/key_resolver.cpp
@@ -112,7 +115,6 @@ set(CATAPULT_SOURCES
     src/reference_policies.cpp
     src/request_restrictions.cpp
     src/replay_store.cpp
-    src/strict_cbor.cpp
     src/token.cpp
     src/trie.cpp
     src/uri.cpp
@@ -127,15 +129,7 @@ if(CATAPULT_ENABLE_JSON)
     )
 endif()
 
-# Bundle cbor's compiled object files directly into libcatapult so the
-# installed static archive is self-contained. Without this, catapultTargets
-# would carry a link-time reference to `libcbor::libcbor` — a target that
-# does not exist in the consumer's build tree because cbor is vendored, not
-# installed — and `find_package(catapult)` would fail.
-add_library(catapult STATIC ${CATAPULT_SOURCES} $<TARGET_OBJECTS:cbor>)
-if(CATAPULT_REFERENCE_DECODERS)
-    target_compile_definitions(catapult PRIVATE CATAPULT_REFERENCE_DECODERS)
-endif()
+add_library(catapult STATIC ${CATAPULT_SOURCES})
 
 # Link libraries.
 #
@@ -155,14 +149,6 @@ target_link_libraries(catapult
 if(WIN32)
     target_link_libraries(catapult PRIVATE ws2_32)
 endif()
-
-# libcbor's public headers are consumed by catapult's .cpp files and by
-# `internal/cbor_owned.hpp` in the private include path. Ensure the
-# compiler can find them during the catapult build without exporting the
-# cbor target itself into the install set.
-target_include_directories(catapult PRIVATE
-    $<BUILD_INTERFACE:$<TARGET_PROPERTY:cbor,INCLUDE_DIRECTORIES>>
-)
 
 # nlohmann_json is header-only and appears in catapult's public headers
 # (json_serialization.hpp, jwk.hpp) when JSON is enabled, so it must
@@ -345,6 +331,24 @@ endif()
 # PUBLIC so consumers including <catapult/logging.hpp> see the macros
 # expand.
 
+# The libcbor-based reference implementations: test-only, never installed.
+if(CATAPULT_REFERENCE_DECODERS)
+    add_library(catapult_reference STATIC
+        src/reference/strict_cbor.cpp
+        src/reference/claims_reference.cpp
+        src/reference/claims_encoder_reference.cpp
+        src/reference/dpop_reference.cpp
+    )
+    target_link_libraries(catapult_reference PUBLIC catapult cbor)
+    # Its headers live beside its sources (src/reference/*.hpp), outside
+    # include/, so nothing of it can be installed with the library.
+    target_include_directories(catapult_reference PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        $<BUILD_INTERFACE:$<TARGET_PROPERTY:cbor,INCLUDE_DIRECTORIES>>)
+    target_compile_definitions(catapult_reference PUBLIC
+        CATAPULT_REFERENCE_DECODERS)
+endif()
+
 # ---------------------------------------------------------------------------
 # Install & package-config
 # ---------------------------------------------------------------------------
@@ -356,8 +360,7 @@ endif()
 # Vendored submodules (cbor, nlohmann_json) are pinned upstream to NOT
 # emit install rules (see the CACHE FORCE lines above), so the install
 # set covers only catapult's own headers and the archive built here — a
-# consumer is expected to bring their own OpenSSL / cbor via
-# `find_package` if needed. The generated package config declares
+# consumer is expected to bring their own OpenSSL via `find_package`. The generated package config declares
 # `find_dependency(OpenSSL REQUIRED)` explicitly for that reason.
 if(CATAPULT_INSTALL AND CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
     # install(EXPORT) requires every INTERFACE_LINK_LIBRARIES entry to be
@@ -490,15 +493,14 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
                                           tests/test_vectors_c4m_latest.cpp)
     endif()
 
-    if(CATAPULT_REFERENCE_DECODERS)
-        list(APPEND CATAPULT_TEST_SOURCES tests/claims_decoder_diff.cpp)
-    endif()
+    list(APPEND CATAPULT_TEST_SOURCES tests/claims_decoder_diff.cpp
+                                      tests/dpop_parse_diff.cpp
+                                      tests/claims_encoder_diff.cpp)
     add_executable(catapult_tests ${CATAPULT_TEST_SOURCES})
 
     target_link_libraries(catapult_tests
-        catapult
+        catapult_reference
         ${OPENSSL_LIBRARIES}
-        cbor
         doctest::doctest
     )
 

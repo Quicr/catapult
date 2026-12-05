@@ -288,8 +288,8 @@ TEST_SUITE("CWT Multi-Signature (COSE_Sign) Tests") {
     // Positive control: swap the empty signatures array for a
     // signatures array containing one well-formed (but bogus) triple.
     // The wire body now passes structural checks, so validation must
-    // fail later — at signature verification. This confirms the earlier
-    // rejection was specifically driven by signaturesCount == 0.
+    // fail later: the one signature names no algorithm. This confirms the
+    // earlier rejection was specifically driven by signaturesCount == 0.
     //
     //   81      — signatures: array of length 1
     //   83      — signature triple: array of length 3
@@ -302,7 +302,7 @@ TEST_SUITE("CWT Multi-Signature (COSE_Sign) Tests") {
     // Must be rejected for a *different* reason: the empty-signature
     // rejection has left this path.
     const auto bogusSig = verifier.verify(one_bogus_sig_wire);
-    CHECK(bogusSig.error() == CwtRejection::BadSignature);
+    CHECK(bogusSig.error() == CwtRejection::MissingAlgorithm);
   }
 
   TEST_CASE("COSE_Sign vs COSE_Sign1 Structure Validation") {
@@ -473,9 +473,9 @@ TEST_SUITE("CWT Signing Integration Tests") {
     CHECK(validated->signers[1] == hmac->algorithmId());
     CHECK(validated->claims.core.iss == "per-sig-test");
 
-    // Test missing algorithm error: no key for the HMAC signature
+    // No key for the HMAC signature.
     CHECK(MultiSignedCwtVerifier({es256}).verify(cwtBytes).error() ==
-          CwtRejection::BadSignature);
+          CwtRejection::UnknownKey);
   }
 
   TEST_CASE("Single vs Multi-Signature Mode Comparison") {

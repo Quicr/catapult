@@ -7,7 +7,7 @@
 #include <vector>
 
 #include "catapult/error.hpp"
-#include "catapult/internal/strict_cbor.hpp"
+#include "reference/strict_cbor.hpp"
 
 using catapult::InvalidCborError;
 using catapult::internal::loadStrict;
