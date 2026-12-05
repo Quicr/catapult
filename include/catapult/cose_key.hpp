@@ -33,10 +33,6 @@
 
 #include "crypto.hpp"
 
-#ifdef CATAPULT_COSE_KEY_FROM_ITEM
-struct cbor_item_t;
-#endif
-
 namespace catapult {
 
 /// COSE key-type values (RFC 9053 §7).
@@ -73,13 +69,6 @@ struct CosePublicKey {
 
   /// Parse a CBOR-encoded COSE_Key. Throws `InvalidClaimValueError`.
   static CosePublicKey decode(std::span<const uint8_t> cbor);
-
-#ifdef CATAPULT_COSE_KEY_FROM_ITEM
-  // Not public API: defined only while building catapult, for src/cwt.cpp
-  // until it calls internal::decodeCoseKey. Delete together with
-  // src/cose_key_from_item.cpp.
-  static CosePublicKey fromItem(const cbor_item_t* item);
-#endif
 
   /// Import a DER SubjectPublicKeyInfo. The key type and curve must match
   /// `alg_id` (ES256, ES384, EdDSA or PS256). Throws `CryptoError`.

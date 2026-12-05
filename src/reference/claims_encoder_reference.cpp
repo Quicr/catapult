@@ -20,6 +20,7 @@
 #include "catapult/crypto.hpp"
 #include "catapult/cwt.hpp"
 #include "catapult/internal/cbor_owned.hpp"
+#include "catapult/internal/dpop_reference.hpp"
 #include "catapult/internal/encoder_reference.hpp"
 #include "catapult/internal/strict_cbor.hpp"
 #include "catapult/logging.hpp"
@@ -606,7 +607,7 @@ class CborMapBuilder {
     };
     if (cnf.cose_key.has_value()) {
       auto item = catapult::internal::loadStrict(*cnf.cose_key);
-      (void)CosePublicKey::fromItem(item.get());
+      (void)internal::coseKeyFromItemReference(item.get());
       addPairToMap(m.get(), cbor_build_uint64_owned(cnf_labels::COSE_KEY),
                    std::move(item));
     }

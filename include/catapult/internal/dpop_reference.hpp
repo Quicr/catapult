@@ -52,4 +52,8 @@ CosePublicKey decodeCoseKeyReference(std::span<const uint8_t> cbor,
 /// Same contract as `CosePublicKey::decode`.
 CosePublicKey decodeCoseKeyReference(std::span<const uint8_t> cbor);
 
+/// The COSE_Key rules applied to an item `loadStrict` already loaded, for
+/// the other reference decoders.
+CosePublicKey coseKeyFromItemReference(const cbor_item_t* item);
+
 }  // namespace catapult::internal

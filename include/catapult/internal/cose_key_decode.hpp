@@ -15,8 +15,8 @@
 #include <span>
 
 #include "catapult/cose_key.hpp"
-#include "catapult/internal/cbor_reader.hpp"
 #include "catapult/internal/cbor_options.hpp"
+#include "catapult/internal/cbor_reader.hpp"
 
 namespace catapult::internal {
 

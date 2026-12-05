@@ -19,10 +19,9 @@ include(CMakeFindDependencyMacro)
 # not have OpenSSL, rather than at final link time.
 find_dependency(OpenSSL REQUIRED)
 
-# libcbor is vendored into the catapult static archive; its symbols are
-# already linked in and its headers are not part of the public API surface,
-# so we deliberately do NOT re-export it here. spdlog is likewise bundled
-# and hidden — it never touches the installed include path.
+# catapult has no CBOR library dependency: it reads and writes CBOR with
+# its own code. spdlog is bundled and hidden — it never touches the
+# installed include path.
 #
 # nlohmann_json is the one exception. When the library was built with
 # CATAPULT_ENABLE_JSON=ON, `catapult/json_serialization.hpp` and

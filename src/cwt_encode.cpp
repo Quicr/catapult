@@ -25,6 +25,7 @@
 #include "catapult/cwt.hpp"
 #include "catapult/internal/cbor_reader.hpp"
 #include "catapult/internal/cbor_writer.hpp"
+#include "catapult/internal/cose_key_decode.hpp"
 #include "catapult/logging.hpp"
 
 namespace catapult {
@@ -414,8 +415,9 @@ class ClaimEncoder {
     std::span<const uint8_t> cose_key;
     if (cnf.cose_key.has_value()) {
       cose_key = *cnf.cose_key;
-      internal::validateStrict(cose_key, embeddedItemOptions());
-      (void)CosePublicKey::decode(cose_key);
+      // The key rules under the options the item is held to here, not
+      // decode()'s tighter standalone limits.
+      (void)internal::decodeCoseKey(cose_key, embeddedItemOptions());
     }
     CborWriter& w = m.entry(id);
     w.map(entries);

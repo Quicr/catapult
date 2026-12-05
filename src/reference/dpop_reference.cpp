@@ -486,4 +486,8 @@ DpopProofFields parseDpopProofReference(std::span<const uint8_t> wire,
   return p;
 }
 
+CosePublicKey coseKeyFromItemReference(const cbor_item_t* item) {
+  return coseKeyFromItem(item);
+}
+
 }  // namespace catapult::internal

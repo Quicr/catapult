@@ -9,12 +9,12 @@ directly to the parser under test rather than to a composition of them.
 
 | Harness | Target | Notes |
 |---|---|---|
-| `fuzz_strict_cbor` | `internal::loadStrict` | The post-parse validator that gates every CBOR-carrying claim path — must not crash on any byte string. |
+| `fuzz_strict_cbor` | `internal::loadStrict` | The libcbor reference loader the differential harnesses compare against (test-only, not in the library) — must not crash on any byte string. |
 | `fuzz_cbor_reader` | `internal::validateStrict` vs `internal::loadStrict` | Differential: the allocation-free validator must accept and reject exactly what the libcbor-based loader does, under each option set the token path uses, and `CborReader` must walk any accepted input to its end. |
-| `fuzz_claims_decoder` | `decodeClaims` vs `internal::decodePayloadReference` | Differential: the zero-copy claim decoder must agree with the libcbor reference decoder on every payload — same exception class, or byte-identical re-encoding, claim-key lists and moqt flags. |
+| `fuzz_claims_decoder` | `decodeClaims` vs `internal::decodePayloadReference`; `encodeClaims` vs `internal::encodeClaimsReference` | Differential: the zero-copy claim decoder must agree with the libcbor reference decoder on every payload — same exception class, or byte-identical re-encoding, claim-key lists and moqt flags — and every decoded token must encode to the same bytes as through the libcbor reference encoder. |
 | `fuzz_cwt_decode_payload` | `decodeClaims` | Payload-only decode; exercises the CBOR-to-CatToken conversion without triggering crypto. |
 | `fuzz_cwt_header` | `peekCwtHeader` vs `internal::decodeHeaderReference` | Header extraction by the parse key routing depends on: never throws, and whatever it accepts the reference reads alike. |
-| `fuzz_cwt_verify` | `CwtVerifier::verify` | Every rejection reported without throwing; a one-key and a routed verifier agree, and recycled `ClaimBuffers` give the same claims. |
+| `fuzz_cwt_verify` | `CwtVerifier::verify`, `MultiSignedCwtVerifier::verify` | Every rejection reported without throwing; a one-key and a routed verifier agree, and recycled `ClaimBuffers` give the same claims. |
 | `fuzz_base64url` | `base64UrlDecode` | Input surface for every base64url-encoded token. |
 | `fuzz_dpop_deserialize` | `DpopProof::parse` | Strict COSE_Sign1 DPoP proof parser (`kccs` COSE_Key, `actx`, `ath`) accepting attacker-controlled proofs. |
 | `fuzz_dpop_parse_diff` | `DpopProof::parse`, `CosePublicKey::decode`, `internal::decodeCoseKey` vs `internal::parseDpopProofReference`, `internal::decodeCoseKeyReference` | Differential: the zero-copy proof and COSE_Key decoders must agree with the libcbor reference decoders. The first input byte routes the rest to the whole proof, the protected header, the payload or a COSE_Key. |

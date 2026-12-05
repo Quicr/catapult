@@ -12,9 +12,6 @@
  * same comparison under libFuzzer.
  */
 
-// Expose the transitional CosePublicKey::fromItem so it is checked too.
-#define CATAPULT_COSE_KEY_FROM_ITEM
-
 #include <doctest/doctest.h>
 
 #include <chrono>
@@ -150,13 +147,6 @@ bool keyAgrees(const Bytes& in) {
   const auto relaxed_ref = run<CosePublicKey>(
       [&] { return internal::decodeCoseKeyReference(in, relaxed); });
   check(relaxed_new, relaxed_ref, "decodeCoseKey(relaxed)");
-
-  // fromItem receives items cwt.cpp loaded with the relaxed options.
-  const auto item_new = run<CosePublicKey>([&] {
-    auto item = internal::loadStrict(in, relaxed);
-    return CosePublicKey::fromItem(item.get());
-  });
-  check(item_new, relaxed_ref, "fromItem");
   return ok;
 }
 

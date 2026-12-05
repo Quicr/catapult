@@ -20,7 +20,8 @@
 - Optional: [just](https://github.com/casey/just) (`brew install just` or
   `cargo install just`) for the shortcuts below
 
-libcbor, nlohmann_json and doctest are bundled as git submodules:
+nlohmann_json and doctest are bundled as git submodules, with libcbor,
+which only the tests and fuzzers use (the library has no CBOR dependency):
 
 ```bash
 git clone https://github.com/Quicr/catapult.git
@@ -62,7 +63,7 @@ sanitizers`, `just fuzz`, `just bench` and `just docs`.
 | `CATAPULT_ENABLE_WERROR` | OFF | Treat compiler warnings as errors |
 | `CATAPULT_ENABLE_LTO` | OFF | Link-time optimization for library targets |
 | `CATAPULT_ENABLE_FUZZERS` | OFF | Build libFuzzer harnesses (Clang only) |
-| `CATAPULT_REFERENCE_DECODERS` | ON top-level, OFF as a subproject | The libcbor reference decoders the differential tests and `fuzz_claims_decoder` compare against; turn OFF for a smaller installed library |
+| `CATAPULT_REFERENCE_DECODERS` | ON top-level, OFF as a subproject | Build `catapult_reference`, the test-only libcbor implementations the differential tests and fuzzers compare against. Never part of the library; forced on when the tests or fuzzers are built |
 
 ## Docker
 
