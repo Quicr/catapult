@@ -63,6 +63,7 @@ sanitizers`, `just fuzz`, `just bench` and `just docs`.
 | `CATAPULT_ENABLE_WERROR` | OFF | Treat compiler warnings as errors |
 | `CATAPULT_ENABLE_LTO` | OFF | Link-time optimization for library targets |
 | `CATAPULT_ENABLE_FUZZERS` | OFF | Build libFuzzer harnesses (Clang only) |
+| `CATAPULT_PQC_TOKEN_LIMITS` | OFF | Raise the absolute token-size ceilings to 8,192 encoded / 6,144 decoded bytes and the DPoP signature cap to 5,120 bytes, so post-quantum (ML-DSA-65/87) tokens and proofs can be accepted. The defaults stay the CTA-5007-B values; a deployment opts in through `ParseLimits` and `DpopValidatorConfig::max_proof_bytes`. See [pqc-readiness.md](pqc-readiness.md) |
 | `CATAPULT_REFERENCE_DECODERS` | ON top-level, OFF as a subproject | Build `catapult_reference`, the test-only libcbor implementations the differential tests and fuzzers compare against. Never part of the library; forced on when the tests or fuzzers are built |
 
 ## Docker

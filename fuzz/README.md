@@ -62,6 +62,10 @@ for h in fuzz_strict_cbor fuzz_cwt_decode_payload fuzz_cwt_header \
 done
 ```
 
+With `-DCATAPULT_PQC_TOKEN_LIMITS=ON`, `fuzz_cwt_verify` verifies under the
+raised 6,144-byte ceiling; pass `-max_len=8192` so libFuzzer generates inputs
+past its 4,096-byte default.
+
 ## Corpus
 
 Seed corpora live under `fuzz/corpus/<harness>`. The CI job runs each harness

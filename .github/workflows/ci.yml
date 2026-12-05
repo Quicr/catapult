@@ -36,6 +36,12 @@ jobs:
           # must be surfaced + triaged before being promoted to errors.
           - os: windows-latest
             arch: x64
+          # Post-quantum token-size ceilings (CATAPULT_PQC_TOKEN_LIMITS):
+          # the same suite, whose size tests switch on kPqcTokenLimits.
+          # One Linux config is enough; the option only changes constants.
+          - os: ubuntu-latest
+            arch: x64
+            pqc: 'ON'
 
     runs-on: ${{ matrix.os }}
 
@@ -83,6 +89,7 @@ jobs:
         cd build
         cmake -DCMAKE_BUILD_TYPE=Release -DENABLE_LOGGING=ON \
               -DCATAPULT_ENABLE_WERROR=ON \
+              -DCATAPULT_PQC_TOKEN_LIMITS=${{ matrix.pqc || 'OFF' }} \
               -DCATAPULT_INSTALL=OFF ..
 
     - name: Configure CMake (Windows)
@@ -115,7 +122,7 @@ jobs:
       if: failure()
       uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
       with:
-        name: test-results-${{ matrix.os }}-${{ matrix.arch }}
+        name: test-results-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.pqc == 'ON' && '-pqc' || '' }}
         path: build/Testing/Temporary/LastTest.log
 
   install-consumer:

@@ -217,7 +217,12 @@ struct DpopValidatorConfig {
   /// Parsed-key cache size (verifiers keyed by RFC 9679 thumbprint). 0
   /// disables caching.
   size_t key_cache_capacity = 4096;
-  /// Upper bound on proof size.
+  /// Upper bound on proof size. The default suits classical algorithms.
+  /// A proof signed with ML-DSA-87 carries a 2,592-byte key in `kccs` and
+  /// a 4,627-byte signature, about 7.4 KB in all, so a deployment that
+  /// accepts post-quantum proofs raises this (8,192 is enough) and builds
+  /// with `-DCATAPULT_PQC_TOKEN_LIMITS=ON`, which raises the signature cap
+  /// the parser applies from 1,024 to 5,120 bytes.
   size_t max_proof_bytes = 4096;
   /// Upper bound on proof `cti` length.
   size_t max_cti_bytes = 64;
