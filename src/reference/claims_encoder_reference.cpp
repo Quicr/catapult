@@ -19,11 +19,11 @@
 #include "catapult/cose_key.hpp"
 #include "catapult/crypto.hpp"
 #include "catapult/cwt.hpp"
-#include "catapult/internal/cbor_owned.hpp"
-#include "catapult/internal/dpop_reference.hpp"
-#include "catapult/internal/encoder_reference.hpp"
-#include "catapult/internal/strict_cbor.hpp"
 #include "catapult/logging.hpp"
+#include "reference/cbor_owned.hpp"
+#include "reference/dpop_reference.hpp"
+#include "reference/encoder_reference.hpp"
+#include "reference/strict_cbor.hpp"
 
 namespace catapult::internal {
 

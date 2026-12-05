@@ -13,7 +13,7 @@
 #include <span>
 
 #include "catapult/error.hpp"
-#include "catapult/internal/strict_cbor.hpp"
+#include "reference/strict_cbor.hpp"
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   try {

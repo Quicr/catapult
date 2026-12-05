@@ -334,13 +334,16 @@ endif()
 # The libcbor-based reference implementations: test-only, never installed.
 if(CATAPULT_REFERENCE_DECODERS)
     add_library(catapult_reference STATIC
-        src/strict_cbor.cpp
+        src/reference/strict_cbor.cpp
         src/reference/claims_reference.cpp
         src/reference/claims_encoder_reference.cpp
         src/reference/dpop_reference.cpp
     )
     target_link_libraries(catapult_reference PUBLIC catapult cbor)
+    # Its headers live beside its sources (src/reference/*.hpp), outside
+    # include/, so nothing of it can be installed with the library.
     target_include_directories(catapult_reference PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
         $<BUILD_INTERFACE:$<TARGET_PROPERTY:cbor,INCLUDE_DIRECTORIES>>)
     target_compile_definitions(catapult_reference PUBLIC
         CATAPULT_REFERENCE_DECODERS)
@@ -386,15 +389,10 @@ if(CATAPULT_INSTALL AND CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     )
 
-    # The libcbor-based reference headers belong to the test-only target.
     install(DIRECTORY include/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
         FILES_MATCHING
             PATTERN "*.hpp"
-            PATTERN "strict_cbor.hpp" EXCLUDE
-            PATTERN "cbor_owned.hpp" EXCLUDE
-            PATTERN "cbor_extract.hpp" EXCLUDE
-            PATTERN "*_reference.hpp" EXCLUDE
     )
 
     set(CATAPULT_CMAKE_INSTALL_DIR ${CMAKE_INSTALL_LIBDIR}/cmake/catapult)

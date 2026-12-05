@@ -8,7 +8,7 @@
  * library.
  */
 
-#include "catapult/internal/claims_reference.hpp"
+#include "reference/claims_reference.hpp"
 
 #include <cbor.h>
 
@@ -25,11 +25,11 @@
 #include "catapult/cose_key.hpp"
 #include "catapult/cwt.hpp"
 #include "catapult/dpop.hpp"
-#include "catapult/internal/cbor_extract.hpp"
-#include "catapult/internal/cbor_owned.hpp"
-#include "catapult/internal/dpop_reference.hpp"
-#include "catapult/internal/strict_cbor.hpp"
 #include "catapult/logging.hpp"
+#include "reference/cbor_extract.hpp"
+#include "reference/cbor_owned.hpp"
+#include "reference/dpop_reference.hpp"
+#include "reference/strict_cbor.hpp"
 
 namespace catapult {
 

@@ -1,4 +1,4 @@
-#include "catapult/internal/strict_cbor.hpp"
+#include "reference/strict_cbor.hpp"
 
 #include <cbor.h>
 

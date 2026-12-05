@@ -29,8 +29,8 @@
 
 #include "catapult/error.hpp"
 #include "catapult/internal/cbor_options.hpp"
-#include "catapult/internal/cbor_owned.hpp"
 #include "catapult/internal/parse_limits.hpp"
+#include "reference/cbor_owned.hpp"
 
 namespace catapult::internal {
 

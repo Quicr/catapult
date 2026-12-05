@@ -20,7 +20,7 @@
 #include <vector>
 
 #include "catapult/cose_key.hpp"
-#include "catapult/internal/strict_cbor.hpp"
+#include "reference/strict_cbor.hpp"
 
 namespace catapult::internal {
 

@@ -19,8 +19,8 @@
 
 #include "catapult/crypto.hpp"
 #include "catapult/cwt.hpp"
-#include "catapult/internal/claims_reference.hpp"
-#include "catapult/internal/encoder_reference.hpp"
+#include "reference/claims_reference.hpp"
+#include "reference/encoder_reference.hpp"
 #include "catapult/moqt_claims.hpp"
 
 using namespace catapult;

@@ -22,7 +22,7 @@
 #include "catapult/cwt.hpp"
 #include "catapult/dpop.hpp"
 #include "catapult/internal/cbor_writer.hpp"
-#include "catapult/internal/strict_cbor.hpp"
+#include "reference/strict_cbor.hpp"
 #include "catapult/key_resolver.hpp"
 #include "catapult/token.hpp"
 #include "catapult/usage_state.hpp"

@@ -2,7 +2,7 @@
 // and CosePublicKey::decode replaced, kept verbatim in behaviour as the
 // reference for differential tests and fuzzing.
 
-#include "catapult/internal/dpop_reference.hpp"
+#include "reference/dpop_reference.hpp"
 
 #include <cbor.h>
 
@@ -14,8 +14,8 @@
 
 #include "catapult/dpop.hpp"
 #include "catapult/error.hpp"
-#include "catapult/internal/cbor_owned.hpp"
 #include "catapult/internal/cbor_writer.hpp"
+#include "reference/cbor_owned.hpp"
 
 namespace catapult::internal {
 

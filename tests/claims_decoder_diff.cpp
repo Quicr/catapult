@@ -28,7 +28,7 @@
 #include "catapult/cwt.hpp"
 #include "catapult/error.hpp"
 #include "catapult/internal/cbor_writer.hpp"
-#include "catapult/internal/claims_reference.hpp"
+#include "reference/claims_reference.hpp"
 #include "catapult/moqt_claims.hpp"
 #include "catapult/token.hpp"
 

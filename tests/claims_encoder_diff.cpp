@@ -38,8 +38,8 @@
 #include "catapult/error.hpp"
 #include "catapult/internal/cbor_reader.hpp"
 #include "catapult/internal/cbor_writer.hpp"
-#include "catapult/internal/encoder_reference.hpp"
-#include "catapult/internal/strict_cbor.hpp"
+#include "reference/encoder_reference.hpp"
+#include "reference/strict_cbor.hpp"
 #include "catapult/moqt_claims.hpp"
 #include "catapult/token.hpp"
 

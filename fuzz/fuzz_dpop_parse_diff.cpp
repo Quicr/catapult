@@ -24,8 +24,8 @@
 #include "catapult/error.hpp"
 #include "catapult/internal/cbor_writer.hpp"
 #include "catapult/internal/cose_key_decode.hpp"
-#include "catapult/internal/dpop_reference.hpp"
-#include "catapult/internal/strict_cbor.hpp"
+#include "reference/dpop_reference.hpp"
+#include "reference/strict_cbor.hpp"
 
 using namespace catapult;
 using Bytes = std::vector<uint8_t>;
