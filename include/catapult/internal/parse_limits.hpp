@@ -24,10 +24,42 @@ namespace catapult::internal {
 /// and every DPoP proof accepted from an untrusted source.
 inline constexpr std::size_t kMaxEncodedTokenBytes = 4096;
 
-/// Absolute ceiling on raw (post-base64-decode) CBOR bytes we will hand
-/// to libcbor. Base64url expansion is ~4/3, so a 4096-byte encoded input
-/// decodes to at most 3072 bytes; we keep a small margin for headers.
+/// Default ceiling on raw (post-base64-decode) CBOR bytes. Base64url
+/// expansion is ~4/3, so a 4096-byte encoded input decodes to at most 3072
+/// bytes; we keep a small margin for headers.
 inline constexpr std::size_t kMaxDecodedCborBytes = 3200;
+
+/// True when the library was built with `-DCATAPULT_PQC_TOKEN_LIMITS=ON`,
+/// which raises the absolute token-size ceilings (not the defaults) far
+/// enough for post-quantum (ML-DSA-65/87) signatures. See
+/// docs/pqc-readiness.md.
+#if defined(CATAPULT_PQC_TOKEN_LIMITS) && CATAPULT_PQC_TOKEN_LIMITS
+inline constexpr bool kPqcTokenLimits = true;
+#else
+inline constexpr bool kPqcTokenLimits = false;
+#endif
+
+/// Largest `max_decoded_cbor_bytes` a caller may configure. Without PQC
+/// limits it equals the default, so callers can only tighten. With them it
+/// is 6,144 bytes: an ML-DSA-87 token (4,627-byte signature plus a typical
+/// C4M claim set and headers) is about 5.0 KB, which leaves about 1 KB for
+/// larger claim sets. SLH-DSA (about 8.2 KB) deliberately does not fit.
+inline constexpr std::size_t kCeilingDecodedCborBytes =
+    kPqcTokenLimits ? 6144 : kMaxDecodedCborBytes;
+
+/// Largest `max_encoded_token_bytes` a caller may configure. With PQC
+/// limits it is 8,192 bytes, the base64url length of a 6,144-byte token
+/// (6,144 * 4 / 3), so the two ceilings agree as 4,096 / 3,072 do today.
+/// An ML-DSA-87 token is about 6.6 KB encoded.
+inline constexpr std::size_t kCeilingEncodedTokenBytes =
+    kPqcTokenLimits ? 8192 : kMaxEncodedTokenBytes;
+
+/// Hard cap on a DPoP proof's signature field. 1,024 bytes covers every
+/// classical algorithm (ES256 64 B, ES384 96 B, EdDSA 64 B, RSA up to 512
+/// B). With PQC limits it is 5,120 bytes: ML-DSA-87 signatures are 4,627
+/// bytes (FIPS 204), rounded up to the next KiB.
+inline constexpr std::size_t kMaxDpopSignatureBytes =
+    kPqcTokenLimits ? 5120 : 1024;
 
 /// Maximum CBOR container nesting depth. CTA-5007-B tokens do not exceed
 /// 8 levels in practice; we keep a small margin.

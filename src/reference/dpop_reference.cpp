@@ -15,6 +15,7 @@
 #include "catapult/dpop.hpp"
 #include "catapult/error.hpp"
 #include "catapult/internal/cbor_writer.hpp"
+#include "catapult/internal/parse_limits.hpp"
 #include "reference/cbor_owned.hpp"
 
 namespace catapult::internal {
@@ -228,7 +229,6 @@ CosePublicKey coseKeyFromItem(const cbor_item_t* item) {
 // ---------------------------------------------------------------------------
 
 constexpr uint64_t kCoseSign1Tag = 18;
-constexpr size_t kMaxSignatureBytes = 1024;
 constexpr size_t kMaxActxFields = 32;
 constexpr size_t kMaxActxFieldBytes = 4096;
 constexpr int64_t kHeaderKid = 4;
@@ -326,7 +326,7 @@ DpopProofFields parseDpopProofReference(std::span<const uint8_t> wire,
   DpopProofFields p;
   const auto protected_bytes = bstr(parts[0], max_bytes, "protected header");
   const auto payload_bytes = bstr(parts[2], max_bytes, "payload");
-  const auto sig = bstr(parts[3], kMaxSignatureBytes, "signature");
+  const auto sig = bstr(parts[3], kMaxDpopSignatureBytes, "signature");
   if (protected_bytes.empty()) malformed("protected header is empty");
 
   if (!cbor_isa_map(parts[1])) malformed("unprotected header must be a map");

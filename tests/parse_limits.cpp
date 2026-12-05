@@ -57,13 +57,14 @@ std::vector<uint8_t> buildTaggedCoseSign1(std::vector<uint8_t> protHdr,
   return out;
 }
 
-// Signs like a post-quantum scheme would, as far as sizes go: an
-// ML-DSA-65-sized signature (3,309 bytes, FIPS 204) built by repeating an
-// HMAC tag. It reports PS256's COSE id so the token takes the COSE_Sign1
-// path. Test only; it has none of ML-DSA's security.
-class Mldsa65SizedAlgorithm final : public CryptographicAlgorithm {
+// Signs like a post-quantum scheme would, as far as sizes go: a signature
+// of an ML-DSA parameter set's size (FIPS 204) built by repeating an HMAC
+// tag. It reports PS256's COSE id so the token takes the COSE_Sign1 path.
+// Test only; it has none of ML-DSA's security.
+template <size_t SignatureBytes>
+class PqcSizedAlgorithm final : public CryptographicAlgorithm {
  public:
-  static constexpr size_t kSignatureBytes = 3309;
+  static constexpr size_t kSignatureBytes = SignatureBytes;
   int64_t algorithmId() const override { return ALG_PS256; }
 
  protected:
@@ -83,6 +84,53 @@ class Mldsa65SizedAlgorithm final : public CryptographicAlgorithm {
  private:
   HmacSha256Algorithm mac_{std::vector<uint8_t>(32, 0x42)};
 };
+
+using Mldsa65SizedAlgorithm = PqcSizedAlgorithm<3309>;
+using Mldsa87SizedAlgorithm = PqcSizedAlgorithm<4627>;
+
+// The widest limits validateParseLimits accepts in this build.
+ParseLimits ceilingLimits() {
+  ParseLimits widest = ParseLimits::defaults();
+  widest.max_encoded_token_bytes = kAbsoluteMaxEncodedTokenBytes;
+  widest.max_decoded_cbor_bytes = kAbsoluteMaxDecodedCborBytes;
+  return widest;
+}
+
+// A token signed with `Algorithm` is over the CTA-5007-B defaults in both
+// build modes. Without CATAPULT_PQC_TOKEN_LIMITS no ParseLimits can admit
+// it; with it, a caller that raises ParseLimits to the ceiling can.
+template <typename Algorithm>
+void checkPqcSizedToken() {
+  auto pq = std::make_shared<Algorithm>();
+  const auto token = issueCwt(CatToken().withIssuer("issuer"), *pq);
+  const auto encoded = base64UrlEncode(token);
+  CHECK(token.front() == 0xd2);  // COSE_Sign1
+  CHECK(token.size() > Algorithm::kSignatureBytes);
+  CHECK(token.size() > ParseLimits::defaults().max_decoded_cbor_bytes);
+  CHECK(encoded.size() > ParseLimits::defaults().max_encoded_token_bytes);
+
+  // Default limits reject it whatever the build mode.
+  CHECK(CwtVerifier(pq).verify(token).error() == CwtRejection::TooLarge);
+  CHECK(CwtVerifier(pq).verifyBase64(encoded).error() ==
+        CwtRejection::TooLarge);
+
+  const ParseLimits widest = ceilingLimits();
+  if constexpr (kPqcTokenLimits) {
+    CHECK(token.size() <= kAbsoluteMaxDecodedCborBytes);
+    CHECK(encoded.size() <= kAbsoluteMaxEncodedTokenBytes);
+    const auto raw = CwtVerifier(pq, widest).verify(token);
+    REQUIRE(raw);
+    CHECK(raw->claims.core.iss == "issuer");
+    CHECK(CwtVerifier(pq, widest).verifyBase64(encoded));
+    CHECK(peekCwtHeader(token, widest));
+  } else {
+    CHECK(token.size() > kAbsoluteMaxDecodedCborBytes);
+    CHECK(CwtVerifier(pq, widest).verify(token).error() ==
+          CwtRejection::TooLarge);
+    CHECK(CwtVerifier(pq, widest).verifyBase64(encoded).error() ==
+          CwtRejection::TooLarge);
+  }
+}
 
 std::vector<uint8_t> smallMacToken(const HmacSha256Algorithm& key) {
   return issueCwt(CatToken().withIssuer("issuer"), key);
@@ -241,20 +289,28 @@ TEST_SUITE("Public ParseLimits configuration") {
     CHECK_THROWS_AS((void)peekCwtHeader(token, loose), InvalidParseLimitsError);
   }
 
-  TEST_CASE("A token with an ML-DSA-65-sized signature exceeds the ceiling") {
-    // Pins today's behaviour for docs/pqc-readiness.md: a 3,309-byte
-    // signature plus a small claim set is over the 3,200-byte decoded
-    // ceiling, so no ParseLimits can admit it. Raising the ceiling for
-    // post-quantum tokens changes this test, deliberately.
-    auto pq = std::make_shared<Mldsa65SizedAlgorithm>();
-    const auto token = issueCwt(CatToken().withIssuer("issuer"), *pq);
-    CHECK(token.front() == 0xd2);  // COSE_Sign1
-    CHECK(token.size() > Mldsa65SizedAlgorithm::kSignatureBytes);
-    CHECK(token.size() > kAbsoluteMaxDecodedCborBytes);
-    CHECK(CwtVerifier(pq).verify(token).error() == CwtRejection::TooLarge);
-    ParseLimits widest = ParseLimits::defaults();
-    widest.max_decoded_cbor_bytes = kAbsoluteMaxDecodedCborBytes;
-    CHECK(CwtVerifier(pq, widest).verify(token).error() ==
-          CwtRejection::TooLarge);
+  TEST_CASE("The defaults are the CTA-5007-B values in every build mode") {
+    // CATAPULT_PQC_TOKEN_LIMITS raises the ceilings only; a deployment
+    // opts in to larger tokens through ParseLimits.
+    static_assert(ParseLimits::defaults().max_encoded_token_bytes == 4096);
+    static_assert(ParseLimits::defaults().max_decoded_cbor_bytes == 3200);
+    static_assert(kAbsoluteMaxEncodedTokenBytes ==
+                  (kPqcTokenLimits ? 8192 : 4096));
+    static_assert(kAbsoluteMaxDecodedCborBytes ==
+                  (kPqcTokenLimits ? 6144 : 3200));
+    CHECK_NOTHROW(validateParseLimits(ceilingLimits()));
+  }
+
+  TEST_CASE("A token with an ML-DSA-65-sized signature needs the PQC limits") {
+    // docs/pqc-readiness.md: a 3,309-byte signature plus a small claim set
+    // is over the 3,200-byte default. Only a CATAPULT_PQC_TOKEN_LIMITS
+    // build lets a caller raise ParseLimits far enough to admit it.
+    checkPqcSizedToken<Mldsa65SizedAlgorithm>();
+  }
+
+  TEST_CASE("A token with an ML-DSA-87-sized signature needs the PQC limits") {
+    // A 4,627-byte signature: about 4.6 KB raw and 6.2 KB base64url here,
+    // inside the PQC ceilings of 6,144 and 8,192 bytes.
+    checkPqcSizedToken<Mldsa87SizedAlgorithm>();
   }
 }

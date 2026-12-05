@@ -29,6 +29,20 @@ jobs:
           - fuzz_base64url
           - fuzz_dpop_deserialize
           - fuzz_dpop_parse_diff
+        pqc: ['OFF']
+        # The two harnesses whose limits CATAPULT_PQC_TOKEN_LIMITS raises,
+        # built with it on. fuzz_cwt_verify takes the widest ParseLimits
+        # the build accepts (6,144 decoded bytes with PQC limits), so
+        # -max_len must go past libFuzzer's 4,096 default to reach it.
+        # fuzz_dpop_parse_diff parses within the default 4,096-byte proof
+        # limit, which the raised 5,120-byte signature cap already
+        # exceeds, so it needs no larger inputs.
+        include:
+          - harness: fuzz_cwt_verify
+            pqc: 'ON'
+            max_len: 8192
+          - harness: fuzz_dpop_parse_diff
+            pqc: 'ON'
 
     env:
       CC: clang
@@ -55,6 +69,7 @@ jobs:
           -DCATAPULT_ENABLE_SANITIZERS=ON \
           -DENABLE_LOGGING=OFF \
           -DCATAPULT_ENABLE_JSON=OFF \
+          -DCATAPULT_PQC_TOKEN_LIMITS=${{ matrix.pqc }} \
           -DCMAKE_C_COMPILER=clang \
           -DCMAKE_CXX_COMPILER=clang++ \
           -DCMAKE_BUILD_TYPE=Debug
@@ -70,6 +85,7 @@ jobs:
         mkdir -p fuzz/corpus/${{ matrix.harness }}
         ./build-fuzz/fuzz/${{ matrix.harness }} \
           -max_total_time=60 \
+          ${{ matrix.max_len && format('-max_len={0}', matrix.max_len) || '' }} \
           -print_final_stats=1 \
           fuzz/corpus/${{ matrix.harness }}
 
@@ -77,7 +93,7 @@ jobs:
       if: failure()
       uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
       with:
-        name: fuzz-crash-${{ matrix.harness }}
+        name: fuzz-crash-${{ matrix.harness }}${{ matrix.pqc == 'ON' && '-pqc' || '' }}
         # libFuzzer writes crash-*, oom-*, timeout-* files to the working dir.
         path: |
           crash-*
