@@ -34,6 +34,21 @@ jobs:
     - name: Generate and validate round trip
       run: tools/c4m_roundtrip.sh build-tools
 
+    # The C4M spec's own Appendix A vectors, at the published draft tag.
+    # Vectors that contradict the draft's normative text are listed in
+    # SPEC_ERRATA in the script; anything else fails.
+    - name: draft-ietf-moq-c4m-02 Appendix A vectors
+      run: |
+        python3 -I tools/verify_cat_token_vectors.py \
+          --validator build-tools/c4m_validate --spec draft-ietf-moq-c4m-02
+
+    # Advisory: report drift when the spec's main moves past draft-02.
+    - name: CAT-4-MOQT main Appendix A vectors (advisory)
+      continue-on-error: true
+      run: |
+        python3 -I tools/verify_cat_token_vectors.py \
+          --validator build-tools/c4m_validate --spec main
+
     # Strict gate: pinned so a cat-token change cannot break this build.
     # Divergences from the latest draft are listed, with reasons, in
     # KNOWN_DIVERGENCES; anything else fails.

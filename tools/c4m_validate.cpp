@@ -56,6 +56,11 @@ void printUsage(const char* prog) {
       << "  --now UNIX           Validate as of this Unix time (default: "
          "now)\n"
       << "  --client-ip IP       Client address, for catnip\n"
+      << "  --connection-id ID   Connection the request arrived on, for "
+         "catreplay 1\n"
+      << "  --min-reval SECONDS  Shortest moqt-reval this relay honours; "
+         "without it\n"
+      << "                       tokens carrying moqt-reval are rejected\n"
       << "\n"
       << "MOQT request (checked against the token's moqt scopes):\n"
       << "  --action ACTION      MOQT action (name or number)\n"
@@ -306,6 +311,8 @@ int main(int argc, char* argv[]) {
   std::vector<std::string> audiences;
   std::optional<int64_t> skew;
   std::optional<std::string> client_ip;
+  std::optional<std::string> connection_id;
+  std::optional<int64_t> min_reval;
   std::optional<int> action;
   std::optional<std::string> ns;
   std::optional<std::string> track;
@@ -348,6 +355,11 @@ int main(int argc, char* argv[]) {
         audiences.push_back(args.value(a));
       } else if (a == "--skew") {
         skew = args.intValue(a);
+      } else if (a == "--connection-id") {
+        connection_id = args.value(a);
+      } else if (a == "--min-reval") {
+        min_reval = args.intValue(a);
+        if (*min_reval <= 0) throw UsageError("--min-reval must be positive");
       } else if (a == "--client-ip") {
         client_ip = args.value(a);
       } else if (a == "--action") {
@@ -528,6 +540,12 @@ int main(int argc, char* argv[]) {
       report.checks.push_back("as of Unix time " + std::to_string(*now));
     }
     if (client_ip) ctx.client_ip = *client_ip;
+    if (connection_id) ctx.connection_id = *connection_id;
+    if (min_reval) {
+      validator.withMoqtRevalidation(std::chrono::seconds(*min_reval));
+      report.checks.push_back("moqt-reval at least " +
+                              std::to_string(*min_reval) + " s");
+    }
 
     MoqtTrackNamespace track_ns;
     if (action) {

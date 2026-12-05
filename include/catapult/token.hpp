@@ -11,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <unordered_map>
+#include <vector>
 
 #include "claims.hpp"
 #include "composite.hpp"
@@ -61,6 +62,14 @@ class CatToken {
   CompositeClaims composite{};          ///< Composite claims
   ExtendedCatClaims extended{};         ///< Extended claims including MOQT
   std::unordered_map<int64_t, std::string> custom{};  ///< Custom claims
+  /// Top-level claim keys of the decoded payload, recognized or not, in
+  /// wire order. Set by `Cwt::decodePayload`; empty for a token built in
+  /// memory. Lets a relying party reject claims it does not enforce (see
+  /// `CatTokenValidator::withAllowedClaims`).
+  std::vector<int64_t> present_claim_keys{};
+  /// The keys in `present_claim_keys` this library does not recognize.
+  /// Their values are not decoded and grant nothing.
+  std::vector<int64_t> unrecognized_claim_keys{};
 
   CatToken() = default;
   // Non-virtual on purpose. `CatToken` is a value type, never inherited
@@ -96,6 +105,13 @@ class CatToken {
   [[nodiscard]] const std::unordered_map<int64_t, std::string>& customClaims()
       const noexcept {
     return custom;
+  }
+  [[nodiscard]] const std::vector<int64_t>& presentClaimKeys() const noexcept {
+    return present_claim_keys;
+  }
+  [[nodiscard]] const std::vector<int64_t>& unrecognizedClaimKeys()
+      const noexcept {
+    return unrecognized_claim_keys;
   }
 
   /**

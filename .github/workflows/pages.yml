@@ -58,6 +58,11 @@ jobs:
           --validator build-wasm/node-bin/c4m_validate \
           --ref cb7e29fe3e84c19efef3c2e0db5b76b4f9883e8f
 
+    - name: draft-ietf-moq-c4m-02 vectors through the WebAssembly build
+      run: |
+        python3 -I tools/verify_cat_token_vectors.py \
+          --validator build-wasm/node-bin/c4m_validate --spec draft-ietf-moq-c4m-02
+
     - name: Upload site
       uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
       with:

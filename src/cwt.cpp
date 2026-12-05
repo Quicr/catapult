@@ -23,6 +23,30 @@ namespace catapult {
 
 namespace {
 
+// Outer COSE envelope options, built once per process: building the tag
+// list per call allocated on every token.
+const internal::StrictCborOptions& singleRecipientEnvelope() {
+  static const internal::StrictCborOptions o = [] {
+    auto opts = internal::StrictCborOptions::signedTokenInput();
+    opts.allowed_tags = {16, 17, 18};  // COSE_Encrypt0, COSE_Mac0, Sign1
+    return opts;
+  }();
+  return o;
+}
+
+const internal::StrictCborOptions& multiSignedEnvelope() {
+  static const internal::StrictCborOptions o = [] {
+    auto opts = internal::StrictCborOptions::signedTokenInput();
+    opts.allowed_tags = {98};  // COSE_Sign
+    return opts;
+  }();
+  return o;
+}
+
+}  // namespace
+
+namespace {
+
 // COSE alg IDs are drawn from the IANA COSE Algorithms registry, which uses
 // small positive/negative integers. Reject anything outside a conservative
 // range so an attacker cannot smuggle a value whose CBOR round-trip would
@@ -138,7 +162,9 @@ void checkCoseHeaderBuckets(std::span<const uint8_t> protected_bytes,
   CborItemPtr prot;
   if (!protected_bytes.empty()) {
     try {
-      prot = catapult::internal::loadStrict(protected_bytes);
+      prot = catapult::internal::loadStrict(
+          protected_bytes,
+          catapult::internal::StrictCborOptions::signedTokenInput());
     } catch (const InvalidCborError&) {
       throw InvalidTokenFormatError();
     }
@@ -1319,9 +1345,13 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
   // whitelisted here so a well-formed dual-stack policy round-trips;
   // per-entry semantic validation of the tag/value combination remains
   // the CLAIM_CATNIP switch's responsibility below.
-  catapult::internal::StrictCborOptions opts;
-  opts.allowed_tags = {kRfc9164IPv4Tag, kRfc9164IPv6Tag};
-  auto item = catapult::internal::loadStrict(cborData, opts);
+  // Built once: rebuilding the tag list allocated on every decode.
+  static const catapult::internal::StrictCborOptions kPayloadOptions = [] {
+    auto o = catapult::internal::StrictCborOptions::signedTokenInput();
+    o.allowed_tags = {kRfc9164IPv4Tag, kRfc9164IPv6Tag};
+    return o;
+  }();
+  auto item = catapult::internal::loadStrict(cborData, kPayloadOptions);
   return decodeClaimSet(item.get(), 0);
 }
 
@@ -1418,6 +1448,10 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
     if (claim_id == 0) {
       throw InvalidTokenFormatError();
     }
+    if (token.present_claim_keys.empty()) {
+      token.present_claim_keys.reserve(map_size);  // one allocation per token
+    }
+    token.present_claim_keys.push_back(claim_id);
 
     switch (claim_id) {
       case CLAIM_ISS:
@@ -2245,6 +2279,7 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
         // claims (CATNIP, CATM, CATALPN, CATH, CATGEOISO3166, CATIF, CATR)
         // to this switch so their type is checked strictly.
         CAT_LOG_DEBUG("Ignoring unregistered CAT claim id: {}", claim_id);
+        token.unrecognized_claim_keys.push_back(claim_id);
         break;
     }
   }
@@ -2581,7 +2616,8 @@ CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes) {
   // helper enforces size, definite-length, duplicate-key, trailing-bytes,
   // and nesting-depth policy uniformly across every COSE-parse entry
   // point (see also validateCwt, validateMultiSignedCwt, DpopProof).
-  auto env = catapult::internal::loadStrictCoseEnvelope(cwtBytes, {16, 17, 18});
+  auto env = catapult::internal::loadStrictCoseEnvelope(
+      cwtBytes, singleRecipientEnvelope());
   CborItemPtr coseItem = std::move(env.item);
 
   if (!cbor_isa_array(coseItem.get())) {
@@ -2611,8 +2647,10 @@ CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes) {
   // bytes, and unrecognised CBOR tags.
   CborItemPtr headerItem;
   try {
-    headerItem = catapult::internal::loadStrict(std::span<const uint8_t>(
-        protectedHeaderBytes.data(), protectedHeaderBytes.size()));
+    headerItem = catapult::internal::loadStrict(
+        std::span<const uint8_t>(protectedHeaderBytes.data(),
+                                 protectedHeaderBytes.size()),
+        catapult::internal::StrictCborOptions::signedTokenInput());
   } catch (const InvalidCborError&) {
     throw InvalidTokenFormatError();
   }
@@ -2673,8 +2711,8 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
     // producer emitted a tag, it must be 16 (COSE_Encrypt0), 17
     // (COSE_Mac0), or 18 (COSE_Sign1); anything else is rejected before
     // we spend any crypto.
-    auto env =
-        catapult::internal::loadStrictCoseEnvelope(cwtBytes, {16, 17, 18});
+    auto env = catapult::internal::loadStrictCoseEnvelope(
+        cwtBytes, singleRecipientEnvelope());
     CborItemPtr coseItem = std::move(env.item);
     std::optional<uint64_t> coseTag = env.tag;
 
@@ -2839,7 +2877,9 @@ Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
     // indefinite-length maps, duplicate keys, and trailing bytes.
     CborItemPtr headerItem;
     try {
-      headerItem = catapult::internal::loadStrict(protectedHeaderBytes);
+      headerItem = catapult::internal::loadStrict(
+          protectedHeaderBytes,
+          catapult::internal::StrictCborOptions::signedTokenInput());
     } catch (const InvalidCborError&) {
       throw;
     }
@@ -2997,7 +3037,8 @@ Cwt Cwt::validateMultiSignedCwt(
     // through the same strict-CBOR boundary as the single-recipient path:
     // whitelisting only tag 98 keeps a producer from labelling a multi-
     // signed body as Sign1/Mac0/Encrypt0 and vice-versa.
-    auto env = catapult::internal::loadStrictCoseEnvelope(cwtBytes, {98});
+    auto env = catapult::internal::loadStrictCoseEnvelope(
+        cwtBytes, multiSignedEnvelope());
     CborItemPtr coseItem = std::move(env.item);
 
     if (!cbor_isa_array(coseItem.get())) {
@@ -3034,9 +3075,10 @@ Cwt Cwt::validateMultiSignedCwt(
     // protected header", not "malformed CBOR".
     if (!protectedHeaderBytes.empty()) {
       try {
-        CborItemPtr outerHeaderItem =
-            catapult::internal::loadStrict(std::span<const uint8_t>(
-                protectedHeaderBytes.data(), protectedHeaderBytes.size()));
+        CborItemPtr outerHeaderItem = catapult::internal::loadStrict(
+            std::span<const uint8_t>(protectedHeaderBytes.data(),
+                                     protectedHeaderBytes.size()),
+            catapult::internal::StrictCborOptions::signedTokenInput());
         if (!outerHeaderItem || !cbor_isa_map(outerHeaderItem.get())) {
           throw InvalidTokenFormatError();
         }
@@ -3113,9 +3155,10 @@ Cwt Cwt::validateMultiSignedCwt(
         // Per-signature protected header: strict parse.
         CborItemPtr sigHeaderItem;
         try {
-          sigHeaderItem =
-              catapult::internal::loadStrict(std::span<const uint8_t>(
-                  sigProtectedHeader.data(), sigProtectedHeader.size()));
+          sigHeaderItem = catapult::internal::loadStrict(
+              std::span<const uint8_t>(sigProtectedHeader.data(),
+                                       sigProtectedHeader.size()),
+              catapult::internal::StrictCborOptions::signedTokenInput());
         } catch (const InvalidCborError&) {
           throw InvalidTokenFormatError();
         }

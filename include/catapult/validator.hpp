@@ -266,6 +266,12 @@ class CatTokenValidator {
   ///< `moqt-reval` is rejected (draft-ietf-moq-c4m §"moqt-reval claim").
   bool strict_namespace_actions_ = false;
   ///< See `withStrictNamespaceActions()`.
+  std::optional<std::unordered_set<int64_t>> allowed_claims_;
+  ///< See `withAllowedClaims()`.
+  bool reject_unrecognized_claims_ = false;
+  ///< See `withRejectUnrecognizedClaims()`.
+  bool reject_unexpected_audience_ = false;
+  ///< See `withRejectUnexpectedAudience()`.
   bool moqt_action_required_ = false;
   std::optional<std::chrono::seconds> request_time_tolerance_;
   ///< When set, `PolicyContext::request_time` must lie within this distance
@@ -429,6 +435,33 @@ class CatTokenValidator {
    * opting out is an explicit, auditable choice.
    */
   CatTokenValidator& withMoqtScopeContextOptional(bool optional = true);
+
+  /**
+   * @brief Accept only tokens whose top-level claims are all in `claims`.
+   *
+   * A relying party that enforces a known set of claims can refuse a token
+   * carrying any other: a restriction the relay ignores would grant more
+   * than the issuer intended. The check uses the claim keys recorded by
+   * `Cwt::decodePayload`, so it applies to decoded tokens; a token built in
+   * memory carries no key list and passes it.
+   *
+   * @throws InvalidClaimValueError naming the first claim not allowed.
+   */
+  CatTokenValidator& withAllowedClaims(std::vector<int64_t> claims);
+
+  /**
+   * @brief Reject a token carrying a top-level claim this library does not
+   *        recognize, instead of ignoring it (the CTA-5007-B default).
+   */
+  CatTokenValidator& withRejectUnrecognizedClaims(bool reject = true);
+
+  /**
+   * @brief With no expected audience configured, reject a token that
+   *        carries `aud`, since the relay cannot honour it.
+   *
+   * By default `aud` is checked only when `withExpectedAudiences()` is set.
+   */
+  CatTokenValidator& withRejectUnexpectedAudience(bool reject = true);
 
   /**
    * @brief Enable DPoP (draft-ietf-moq-c4m §"DPoP for MOQT").

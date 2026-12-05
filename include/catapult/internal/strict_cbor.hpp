@@ -78,6 +78,23 @@ struct StrictCborOptions {
            allowed_tags.end();
   }
 
+  /// Options for signed or MACed input produced by other implementations
+  /// (CWT envelopes, protected headers, claim sets); the same rules DPoP
+  /// proofs use. RFC 8392 and RFC 9052 do not require deterministic
+  /// encoding and the signature covers the exact bytes, so encoding choices
+  /// are not enforced: claims in the issuer's own order (moqx writes `cnf`
+  /// before `iss`), integers in a wider head than needed, or a `number`
+  /// claim such as `moqt-reval` sent as a float64 must still interoperate.
+  /// Duplicate keys (including the same integer in two widths), indefinite
+  /// lengths, `undefined` and unexpected tags are still rejected.
+  static StrictCborOptions signedTokenInput() noexcept {
+    StrictCborOptions o;
+    o.require_canonical_map_order = false;
+    o.require_shortest_integer = false;
+    o.require_preferred_floats = false;
+    return o;
+  }
+
   /// Derive strict options from an aggregated ParseLimits struct.
   static StrictCborOptions fromLimits(const ParseLimits& limits) noexcept {
     StrictCborOptions o;
@@ -144,6 +161,12 @@ struct StrictCoseEnvelope {
 StrictCoseEnvelope loadStrictCoseEnvelope(
     std::span<const uint8_t> data,
     std::initializer_list<uint64_t> allowed_tags);
+
+/// As above with prepared options whose `allowed_tags` already holds the
+/// accepted outer tags, so hot paths can keep them in a static and skip
+/// building the list on every call.
+StrictCoseEnvelope loadStrictCoseEnvelope(std::span<const uint8_t> data,
+                                          const StrictCborOptions& opts);
 
 /**
  * @brief Recursively sort the pairs of every map in a CBOR tree so that the

@@ -85,6 +85,7 @@ set(CATAPULT_SOURCES
     src/error.cpp
     src/key_resolver.cpp
     src/keyed_hash.cpp
+    src/key_material.cpp
     src/logging.cpp
     src/metrics.cpp
     src/cose_key.cpp
@@ -441,6 +442,7 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         tests/moqt_claims.cpp
         tests/moqt_relay_flow.cpp
         tests/hardening.cpp
+        tests/key_material.cpp
         tests/parse_limits.cpp
         tests/policy_cache.cpp
         tests/reference_policies.cpp

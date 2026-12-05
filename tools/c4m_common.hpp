@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "catapult/catapult.hpp"
+#include "catapult/key_material.hpp"
 
 namespace c4m_tools {
 
@@ -255,31 +256,9 @@ struct OsslBioFree {
 using OsslPkey = std::unique_ptr<EVP_PKEY, OsslPkeyFree>;
 using OsslBio = std::unique_ptr<BIO, OsslBioFree>;
 
-struct LoadedKey {
-  bool has_private = false;
-  Bytes private_der;  ///< traditional / PKCS#8 DER, when has_private
-  Bytes public_der;   ///< SubjectPublicKeyInfo DER
-  int64_t alg = 0;    ///< COSE algorithm implied by the key type
-};
-
-inline int noPassword(char*, int, int, void*) { return 0; }
-
-inline int64_t algForKey(EVP_PKEY* pkey) {
-  int id = EVP_PKEY_get_base_id(pkey);
-  if (id == EVP_PKEY_RSA || id == EVP_PKEY_RSA_PSS) return catapult::ALG_PS256;
-  if (id == EVP_PKEY_ED25519) return catapult::ALG_EDDSA;
-  if (id == EVP_PKEY_EC) {
-    char group[64] = {0};
-    size_t len = 0;
-    if (EVP_PKEY_get_group_name(pkey, group, sizeof(group), &len) == 1) {
-      std::string_view g(group, len);
-      if (g == "prime256v1" || g == "P-256") return catapult::ALG_ES256;
-      if (g == "secp384r1" || g == "P-384") return catapult::ALG_ES384;
-    }
-    throw UsageError("unsupported EC curve (expected P-256 or P-384)");
-  }
-  throw UsageError("unsupported key type (expected EC, RSA or Ed25519)");
-}
+/// A PEM or DER key, private or public, with the COSE algorithm its type
+/// implies (catapult::KeyMaterial).
+using LoadedKey = catapult::KeyMaterial;
 
 inline Bytes derFrom(EVP_PKEY* pkey, bool priv) {
   unsigned char* buf = nullptr;
@@ -290,45 +269,13 @@ inline Bytes derFrom(EVP_PKEY* pkey, bool priv) {
   return out;
 }
 
-/// Load a PEM or DER key file holding either a private key or a public key.
-/// Encrypted PEM keys are rejected rather than prompting for a password.
+/// Load a PEM or DER key holding either a private key or a public key.
 inline LoadedKey loadAsymmetricKey(const Bytes& data) {
-  OsslPkey pkey;
-  bool priv = false;
-  std::string_view text(reinterpret_cast<const char*>(data.data()),
-                        data.size());
-  if (text.find("-----BEGIN") != std::string_view::npos) {
-    if (text.find("ENCRYPTED") != std::string_view::npos) {
-      throw UsageError("encrypted PEM keys are not supported");
-    }
-    OsslBio bio(BIO_new_mem_buf(data.data(), static_cast<int>(data.size())));
-    if (text.find("PRIVATE KEY") != std::string_view::npos) {
-      pkey.reset(
-          PEM_read_bio_PrivateKey(bio.get(), nullptr, noPassword, nullptr));
-      priv = true;
-    } else {
-      pkey.reset(PEM_read_bio_PUBKEY(bio.get(), nullptr, noPassword, nullptr));
-    }
-  } else {
-    const unsigned char* p = data.data();
-    pkey.reset(d2i_AutoPrivateKey(nullptr, &p, static_cast<long>(data.size())));
-    priv = pkey != nullptr;
-    if (!pkey) {
-      p = data.data();
-      pkey.reset(d2i_PUBKEY(nullptr, &p, static_cast<long>(data.size())));
-    }
+  try {
+    return catapult::KeyMaterial::parse(data);
+  } catch (const catapult::CryptoError& e) {
+    throw UsageError(e.what());
   }
-  if (!pkey) {
-    throw UsageError(
-        "cannot parse key (expected a PEM or DER public/private "
-        "key)");
-  }
-  LoadedKey key;
-  key.alg = algForKey(pkey.get());
-  key.has_private = priv;
-  if (priv) key.private_der = derFrom(pkey.get(), true);
-  key.public_der = derFrom(pkey.get(), false);
-  return key;
 }
 
 inline LoadedKey loadAsymmetricKeyFile(const std::string& path) {
@@ -366,14 +313,7 @@ inline std::unique_ptr<catapult::CryptographicAlgorithm> makeTokenAlgorithm(
     throw UsageError("signing needs a private key; " + key_path +
                      " holds only a public key");
   }
-  if (alg == ALG_ES256) {
-    return need_private ? std::make_unique<Es256Algorithm>(key.private_der,
-                                                           key.public_der)
-                        : std::make_unique<Es256Algorithm>(key.public_der);
-  }
-  return need_private
-             ? std::make_unique<Ps256Algorithm>(key.private_der, key.public_der)
-             : std::make_unique<Ps256Algorithm>(key.public_der);
+  return key.tokenAlgorithm();
 }
 
 // ---------------------------------------------------------------------------
