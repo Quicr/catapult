@@ -23,6 +23,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <random>
@@ -1034,10 +1035,11 @@ TEST_SUITE("Claim encoder differential") {
   TEST_CASE("COSE alg ids at the accepted range and head-width boundaries") {
     CatToken t;
     t.core.iss = "a";
-    for (int64_t alg : {0LL, 1LL, 23LL, 24LL, 255LL, 256LL, 65535LL, 65536LL,
-                        -1LL, -24LL, -25LL, -256LL, -257LL, -65536LL, -65537LL,
-                        std::numeric_limits<int64_t>::min(),
-                        std::numeric_limits<int64_t>::max()}) {
+    // int64_t is long on Linux and long long on macOS: name the type.
+    for (int64_t alg : std::initializer_list<int64_t>{
+             0, 1, 23, 24, 255, 256, 65535, 65536, -1, -24, -25, -256, -257,
+             -65536, -65537, std::numeric_limits<int64_t>::min(),
+             std::numeric_limits<int64_t>::max()}) {
       CAPTURE(alg);
       const FixedAlgorithm fixed(alg, 32);
       const Encoded mine = run([&] { return issueCwt(t, fixed); });
