@@ -6,6 +6,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <random>
@@ -376,5 +377,165 @@ TEST_SUITE("MultiSignedCwtVerifier") {
     CHECK_THROWS_AS(
         MultiSignedCwtVerifier({es256, std::make_shared<Es256Algorithm>()}),
         std::invalid_argument);
+  }
+}
+
+namespace {
+
+// `token` behind a CWT tag, 61 (RFC 8392 §6).
+Bytes cwtTagged(const Bytes& token) {
+  Bytes out = {0xd8, 0x3d};
+  out.insert(out.end(), token.begin(), token.end());
+  return out;
+}
+
+// A COSE_Mac0 whose `kid` (and an optional `typ`) is in the unprotected
+// header.
+Bytes macWithUnprotectedKid(const std::string& kid, bool typToo = false) {
+  return mac0(
+      [](CborWriter& w) {
+        w.map(1);
+        w.integer(1);
+        w.integer(ALG_HMAC256_256);
+      },
+      [&](CborWriter& w) {
+        w.map(typToo ? 2 : 1);
+        w.integer(4);
+        w.bytes({reinterpret_cast<const uint8_t*>(kid.data()), kid.size()});
+        if (typToo) {
+          w.integer(16);
+          w.text("CAT");
+        }
+      });
+}
+
+}  // namespace
+
+TEST_SUITE("CwtVerifier interop") {
+  TEST_CASE("issueCwt writes kid as a byte string") {
+    HmacSha256Algorithm hmac(kMacKey);
+    const auto token = issueCwt(claims(), hmac, {.kid = "k1"});
+    // Protected header {1: 5, 4: h'6b31', 16: "CAT"}.
+    const Bytes kidBstr = {0x04, 0x42, 'k', '1'};
+    CHECK(std::search(token.begin(), token.end(), kidBstr.begin(),
+                      kidBstr.end()) != token.end());
+    CHECK(peekCwtHeader(token)->kid == "k1");
+    auto hmacKey = std::make_shared<HmacSha256Algorithm>(kMacKey);
+    const auto cwt = CwtVerifier(keysFor("k1", hmacKey)).verify(token);
+    REQUIRE(cwt);
+    CHECK(cwt->kid == "k1");
+  }
+
+  TEST_CASE("An outer CWT tag is accepted only around a COSE tag") {
+    auto hmac = std::make_shared<HmacSha256Algorithm>(kMacKey);
+    const CwtVerifier verifier(hmac);
+    const auto token = issueCwt(claims(), *hmac);
+    REQUIRE(token.front() == 0xd1);  // 17(...)
+    CHECK(verifier.verify(cwtTagged(token)));
+    CHECK(peekCwtHeader(cwtTagged(token))->alg == ALG_HMAC256_256);
+    // 61 must wrap the COSE tag, once.
+    const Bytes untagged(token.begin() + 1, token.end());
+    CHECK(verifier.verify(cwtTagged(untagged)).error() == R::BadStructure);
+    CHECK(verifier.verify(cwtTagged(cwtTagged(token))).error() ==
+          R::BadStructure);
+    // A wrong COSE tag under 61 is still wrong.
+    auto mislabelled = token;
+    mislabelled.front() = 0xd2;
+    CHECK(verifier.verify(cwtTagged(mislabelled)).error() == R::BadStructure);
+
+    auto aes = std::make_shared<AesGcmAlgorithm>(Bytes(16, 7), ALG_A128GCM);
+    CHECK(CwtVerifier(aes).verify(cwtTagged(issueCwt(claims(), *aes))));
+
+    auto es256 = std::make_shared<Es256Algorithm>();
+    const MultiSignedCwtVerifier multi({es256});
+    const auto signed1 = issueMultiSignedCwt(claims(), {*es256});
+    CHECK(multi.verify(cwtTagged(signed1)));
+    const Bytes bare(signed1.begin() + 2, signed1.end());  // drop 98's head
+    CHECK(multi.verify(cwtTagged(bare)).error() == R::BadStructure);
+  }
+
+  TEST_CASE("A kid in the unprotected header routes to the key") {
+    auto hmac = std::make_shared<HmacSha256Algorithm>(kMacKey);
+    const CwtVerifier verifier(keysFor("u1", hmac));
+    const auto cwt = verifier.verify(macWithUnprotectedKid("u1"));
+    REQUIRE(cwt);
+    CHECK(cwt->kid == "u1");
+    CHECK(peekCwtHeader(macWithUnprotectedKid("u1"))->kid == "u1");
+    CHECK(verifier.verify(macWithUnprotectedKid("other")).error() ==
+          R::UnknownKey);
+    // Signed under kMacKey but routed to a different key: the MAC fails.
+    auto otherKey = std::make_shared<HmacSha256Algorithm>(Bytes(32, 0x11));
+    CHECK(CwtVerifier(keysFor("u1", otherKey))
+              .verify(macWithUnprotectedKid("u1"))
+              .error() == R::BadSignature);
+  }
+
+  TEST_CASE("expected_typ rejects other token types") {
+    auto hmac = std::make_shared<HmacSha256Algorithm>(kMacKey);
+    const CwtVerifier cat(hmac, {.expected_typ = "CAT"});
+    CHECK(cat.verify(issueCwt(claims(), *hmac)));  // typ "CAT" by default
+    CHECK(cat.verify(issueCwt(claims(), *hmac, {.typ = "dpop-proof+cwt"}))
+              .error() == R::BadHeader);
+    const auto noTyp = issueCwt(claims(), *hmac, {.typ = std::nullopt});
+    CHECK(cat.verify(noTyp));
+    const CwtVerifier strict(hmac,
+                             {.expected_typ = "CAT", .require_typ = true});
+    CHECK(strict.verify(noTyp).error() == R::BadHeader);
+    // typ outside the protected header is not integrity-protected.
+    CHECK(CwtVerifier(keysFor("u1", hmac), {.expected_typ = "CAT"})
+              .verify(macWithUnprotectedKid("u1", /*typToo=*/true))
+              .error() == R::BadHeader);
+    // An integer typ (a CoAP content format) is not "CAT".
+    const auto intTyp = mac0(
+        [](CborWriter& w) {
+          w.map(2);
+          w.integer(1);
+          w.integer(ALG_HMAC256_256);
+          w.integer(16);
+          w.integer(61);
+        },
+        [](CborWriter& w) { w.map(0); });
+    CHECK(CwtVerifier(hmac).verify(intTyp));
+    CHECK(cat.verify(intTyp).error() == R::BadHeader);
+  }
+
+  TEST_CASE("try_keys_without_kid tries each key of the token's alg") {
+    auto k1 = std::make_shared<HmacSha256Algorithm>(Bytes(32, 1));
+    auto k2 = std::make_shared<HmacSha256Algorithm>(Bytes(32, 2));
+    auto es = std::make_shared<Es256Algorithm>();
+    auto keys = std::make_shared<StaticKeyResolver>();
+    keys->add("k1", ALG_HMAC256_256, k1);
+    keys->add("es", ALG_ES256, es);
+    keys->add("k2", ALG_HMAC256_256, k2, {"issuer"});
+    const auto byK2 = issueCwt(claims(), *k2);  // no kid
+
+    CHECK(CwtVerifier(keys).verify(byK2).error() == R::UnknownKey);
+    const CwtVerifier trial(keys, {.try_keys_without_kid = true});
+    const auto cwt = trial.verify(byK2);
+    REQUIRE(cwt);
+    CHECK(cwt->kid == "k2");
+    CHECK(cwt->alg == ALG_HMAC256_256);
+    CHECK(trial.verify(issueCwt(claims(), *es)));
+    // The matched key's issuer list still applies.
+    CHECK(trial.verify(issueCwt(claims("mallory"), *k2)).error() ==
+          R::IssuerNotAllowed);
+    // No key verifies: a bad signature, not an unknown key.
+    HmacSha256Algorithm stranger(Bytes(32, 3));
+    CHECK(trial.verify(issueCwt(claims(), stranger)).error() ==
+          R::BadSignature);
+    // A token that names a kid is never tried against the others.
+    CHECK(trial.verify(issueCwt(claims(), *k2, {.kid = "nope"})).error() ==
+          R::UnknownKey);
+    // A kid-less entry, when registered, is used without trying others.
+    keys->add("", ALG_HMAC256_256, k1);
+    CHECK(trial.verify(byK2).error() == R::BadSignature);
+
+    // A copy of the resolver lists its own keys.
+    auto copy = std::make_shared<StaticKeyResolver>(*keys);
+    keys.reset();
+    REQUIRE(copy->candidates(ALG_HMAC256_256).size() == 3);
+    CHECK(copy->candidates(ALG_HMAC256_256)[1].kid == "k2");
+    CHECK(copy->candidates(ALG_ES256).size() == 1);
+    CHECK(copy->candidates(ALG_PS256).empty());
   }
 }

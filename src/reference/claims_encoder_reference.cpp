@@ -1116,8 +1116,9 @@ std::vector<uint8_t> CoseWriter::createCoseHeader() const {
     // Add key ID if present (label 4)
     if (header.kid.has_value()) {
       auto kid_key = checkedCborItem(cbor_build_uint8(4));
-      auto kid_val =
-          checkedCborItem(buildText(header.kid->data(), header.kid->size()));
+      auto kid_val = checkedCborItem(
+          buildBytes(reinterpret_cast<const uint8_t*>(header.kid->data()),
+                     header.kid->size()));
 
       struct cbor_pair kid_pair = {kid_key.get(), kid_val.get()};
       if (!cbor_map_add(headerMap.get(), kid_pair)) {

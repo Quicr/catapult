@@ -27,10 +27,14 @@ namespace {
 
 // Outer COSE envelope options, built once per process: building the tag
 // list per call allocated on every token.
+// RFC 8392 §6: the CWT tag, which may prefix a COSE message's own tag.
+constexpr uint64_t kCwtTag = 61;
+
 const internal::StrictCborOptions& singleRecipientEnvelope() {
   static const internal::StrictCborOptions o = [] {
     auto opts = internal::StrictCborOptions::signedTokenInput();
-    opts.allowed_tags = {16, 17, 18};  // COSE_Encrypt0, COSE_Mac0, Sign1
+    // COSE_Encrypt0, COSE_Mac0, Sign1, and the CWT tag that may wrap them.
+    opts.allowed_tags = {16, 17, 18, kCwtTag};
     return opts;
   }();
   return o;
@@ -39,7 +43,7 @@ const internal::StrictCborOptions& singleRecipientEnvelope() {
 const internal::StrictCborOptions& multiSignedEnvelope() {
   static const internal::StrictCborOptions o = [] {
     auto opts = internal::StrictCborOptions::signedTokenInput();
-    opts.allowed_tags = {98};  // COSE_Sign
+    opts.allowed_tags = {98, kCwtTag};  // COSE_Sign, optionally CWT-tagged
     return opts;
   }();
   return o;
@@ -184,39 +188,60 @@ Reject checkHeadersZeroCopy(std::span<const uint8_t> prot,
   return {};
 }
 
-// The protected `kid` (label 4: a bstr in COSE, text accepted too) and
-// `typ` (16, text), as views into the header.
+// The routing fields of a COSE header, as views into the token.
+struct KidAndTyp {
+  std::optional<std::string_view> kid;  ///< label 4, either bucket
+  std::optional<std::string_view> typ;  ///< label 16 text, protected
+  bool typOther = false;  ///< label 16 not protected text (e.g. a CoAP id)
+};
+
+// `kid` (label 4: a bstr in COSE, text accepted too) from the protected
+// header, or from the unprotected one when the protected has none (RFC 9052
+// §3.1 allows either; checkHeadersZeroCopy() rejects it in both). An
+// unprotected kid only picks the key: the signature still has to verify
+// under it. `typ` (16) counts only when protected and text.
 Reject readKidAndTyp(std::span<const uint8_t> prot,
-                     std::optional<std::string_view>& kid,
-                     std::optional<std::string_view>& typ) {
-  if (prot.empty()) return {};
-  internal::CborReader h(prot);
-  const size_t n = h.readMapHeader();
-  for (size_t i = 0; i < n; ++i) {
-    if (h.peekType() != internal::CborType::Uint) {
-      h.skip();  // label
-      h.skip();  // value
-      continue;
-    }
-    const uint64_t label = h.readUint();
-    const auto type = h.peekType();
-    if (label == 4) {
-      if (type == internal::CborType::Text) {
-        kid = h.readText();
-      } else if (type == internal::CborType::Bytes) {
-        const auto b = h.readBytes();
-        kid =
-            std::string_view(reinterpret_cast<const char*>(b.data()), b.size());
-      } else {
-        return reject(CwtRejection::BadStructure);
+                     std::span<const uint8_t> unprot, KidAndTyp& out) {
+  out = KidAndTyp{};
+  const auto scan = [&out](std::span<const uint8_t> bytes,
+                           bool isProtected) -> Reject {
+    internal::CborReader h(bytes);
+    const size_t n = h.readMapHeader();
+    for (size_t i = 0; i < n; ++i) {
+      if (h.peekType() != internal::CborType::Uint) {
+        h.skip();  // label
+        h.skip();  // value
+        continue;
       }
-    } else if (label == 16 && type == internal::CborType::Text) {
-      typ = h.readText();
-    } else {
-      h.skip();
+      const uint64_t label = h.readUint();
+      const auto type = h.peekType();
+      if (label == 4) {
+        if (type == internal::CborType::Text) {
+          out.kid = h.readText();
+        } else if (type == internal::CborType::Bytes) {
+          const auto b = h.readBytes();
+          out.kid = std::string_view(reinterpret_cast<const char*>(b.data()),
+                                     b.size());
+        } else {
+          return reject(CwtRejection::BadStructure);
+        }
+      } else if (label == 16) {
+        if (isProtected && type == internal::CborType::Text) {
+          out.typ = h.readText();
+        } else {
+          out.typOther = true;
+          h.skip();
+        }
+      } else {
+        h.skip();
+      }
     }
+    return {};
+  };
+  if (!prot.empty()) {
+    if (const auto r = scan(prot, true)) return r;
   }
-  return {};
+  return scan(unprot, false);
 }
 
 void putCborHead(uint8_t major, uint64_t v, uint8_t* out, size_t& at) {
@@ -277,6 +302,13 @@ Reject parseSingleCose(std::span<const uint8_t> cwtBytes,
   }
   internal::CborReader r(cwtBytes);
   if (r.peekType() == internal::CborType::Tag) v.tag = r.readTag();
+  if (v.tag == kCwtTag) {
+    // A CWT tag prefixes the COSE tag (RFC 8392 §6); it never stands alone.
+    if (r.peekType() != internal::CborType::Tag) {
+      return reject(R::BadStructure);
+    }
+    v.tag = r.readTag();
+  }
   if (r.peekType() != internal::CborType::Array) {
     return reject(R::BadStructure);
   }
@@ -1887,7 +1919,12 @@ Reject verifyCoseSign(
   }
   internal::CborReader r(token);
   if (r.peekType() == internal::CborType::Tag) {
-    (void)r.readTag();  // the envelope options allow tag 98 only
+    // The envelope options allow tags 98 and 61 only. A CWT tag must
+    // prefix the COSE_Sign tag (RFC 8392 §6).
+    if (r.readTag() == kCwtTag &&
+        (r.peekType() != internal::CborType::Tag || r.readTag() != 98)) {
+      return reject(R::BadStructure);
+    }
   }
   if (r.peekType() != internal::CborType::Array || r.readArrayHeader() != 4 ||
       r.peekType() != internal::CborType::Bytes) {
@@ -2142,17 +2179,25 @@ std::string kidString(std::string_view kid, ClaimBuffers* buffers) {
 }  // namespace
 
 CwtVerifier::CwtVerifier(std::shared_ptr<const KeyResolver> keys,
-                         const ParseLimits& limits)
+                         CwtVerifyOptions options)
     : keys_(std::move(keys)),
-      limits_(limits),
-      envelope_(envelopeFor(limits, singleRecipientEnvelope())) {
+      options_(std::move(options)),
+      envelope_(envelopeFor(options_.limits, singleRecipientEnvelope())) {
   if (!keys_) throw std::invalid_argument("CwtVerifier needs a KeyResolver");
 }
 
+CwtVerifier::CwtVerifier(std::shared_ptr<const KeyResolver> keys,
+                         const ParseLimits& limits)
+    : CwtVerifier(std::move(keys), CwtVerifyOptions{.limits = limits}) {}
+
+CwtVerifier::CwtVerifier(std::shared_ptr<const CryptographicAlgorithm> key,
+                         CwtVerifyOptions options)
+    : CwtVerifier(std::make_shared<SingleKeyResolver>(std::move(key)),
+                  std::move(options)) {}
+
 CwtVerifier::CwtVerifier(std::shared_ptr<const CryptographicAlgorithm> key,
                          const ParseLimits& limits)
-    : CwtVerifier(std::make_shared<SingleKeyResolver>(std::move(key)), limits) {
-}
+    : CwtVerifier(std::move(key), CwtVerifyOptions{.limits = limits}) {}
 
 CwtVerifier::CwtVerifier(const CwtVerifier&) = default;
 CwtVerifier& CwtVerifier::operator=(const CwtVerifier&) = default;
@@ -2171,7 +2216,7 @@ CwtVerifier::Outcome CwtVerifier::verify(std::span<const uint8_t> token,
 
 CwtVerifier::Outcome CwtVerifier::verifyBase64(std::string_view token) const {
   using R = CwtRejection;
-  if (token.size() > limits_.max_encoded_token_bytes) {
+  if (token.size() > options_.limits.max_encoded_token_bytes) {
     return fail<Outcome>(reject(R::TooLarge, "encoded token too large"));
   }
   std::vector<uint8_t> bytes;
@@ -2203,21 +2248,49 @@ CwtVerifier::Outcome CwtVerifier::run(std::span<const uint8_t> token,
     return fail<Outcome>(
         reject(R::MissingAlgorithm, "Token missing required algorithm header"));
   }
-  std::optional<std::string_view> kid, typ;
-  if (const auto r = readKidAndTyp(v.prot, kid, typ)) return fail<Outcome>(r);
-  const std::string_view k = kid.value_or(std::string_view{});
-  const CryptographicAlgorithm* key = keys_->find(k, v.alg);
-  if (!key) return fail<Outcome>(reject(R::UnknownKey, "no key for the token"));
+  KidAndTyp h;
+  if (const auto r = readKidAndTyp(v.prot, v.unprot, h)) {
+    return fail<Outcome>(r);
+  }
+  if (options_.expected_typ) {
+    if (h.typOther || (h.typ && *h.typ != *options_.expected_typ)) {
+      return fail<Outcome>(reject(R::BadHeader, "unexpected typ"));
+    }
+    if (!h.typ && options_.require_typ) {
+      return fail<Outcome>(reject(R::BadHeader, "typ missing"));
+    }
+  }
 
   std::vector<uint8_t> plaintext;
   std::span<const uint8_t> payload = v.payload;
-  if (encrypt0) {
-    if (const auto r = openEncrypt0(v, *key, plaintext)) {
-      return fail<Outcome>(r);
-    }
+  // The one signature, MAC or AEAD check under `key`.
+  const auto check = [&](const CryptographicAlgorithm& key) -> Reject {
+    if (!encrypt0) return verifyCoseView(v, key);
+    if (auto r = openEncrypt0(v, key, plaintext)) return r;
     payload = plaintext;
-  } else if (const auto r = verifyCoseView(v, *key)) {
-    return fail<Outcome>(r);
+    return {};
+  };
+  std::string_view k = h.kid.value_or(std::string_view{});
+  const CryptographicAlgorithm* key = keys_->find(k, v.alg);
+  if (key) {
+    if (const auto r = check(*key)) return fail<Outcome>(r);
+  } else if (!h.kid && options_.try_keys_without_kid) {
+    // Each candidate costs one verification; the first that verifies wins.
+    // Anything but a bad signature (a wrong structure) fails for every key.
+    Reject last = reject(R::UnknownKey, "no key for the token");
+    for (const auto& c : keys_->candidates(v.alg)) {
+      if (!c.key) continue;
+      last = check(*c.key);
+      if (!last) {
+        key = c.key;
+        k = c.kid;
+        break;
+      }
+      if (last.kind != R::BadSignature) break;
+    }
+    if (!key) return fail<Outcome>(last);
+  } else {
+    return fail<Outcome>(reject(R::UnknownKey, "no key for the token"));
   }
 
   VerifiedCwt out;
@@ -2237,7 +2310,11 @@ CwtVerifier::Outcome CwtVerifier::run(std::span<const uint8_t> token,
     return fail<Outcome>(reject(R::IssuerNotAllowed, "issuer not allowed"));
   }
   out.alg = key->algorithmId();
-  if (kid) out.kid = kidString(*kid, buffers);
+  if (h.kid) {
+    out.kid = kidString(*h.kid, buffers);
+  } else if (!k.empty()) {
+    out.kid = kidString(k, buffers);
+  }
   return Outcome(std::move(out));
 }
 
@@ -2326,12 +2403,14 @@ Result<CwtHeader, CwtRejection> peekCwtHeader(std::span<const uint8_t> token,
     return fail<Outcome>(
         reject(R::MissingAlgorithm, "Token missing required algorithm header"));
   }
-  std::optional<std::string_view> kid, typ;
-  if (const auto r = readKidAndTyp(v.prot, kid, typ)) return fail<Outcome>(r);
+  KidAndTyp h;
+  if (const auto r = readKidAndTyp(v.prot, v.unprot, h)) {
+    return fail<Outcome>(r);
+  }
   CwtHeader header;
   header.alg = v.alg;
-  if (kid) header.kid.emplace(*kid);
-  if (typ) header.typ.emplace(*typ);
+  if (h.kid) header.kid.emplace(*h.kid);
+  if (h.typ) header.typ.emplace(*h.typ);
   return Outcome(std::move(header));
 }
 }  // namespace catapult
