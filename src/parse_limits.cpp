@@ -20,8 +20,8 @@ void requireAtMost(const char* field, std::size_t value, std::size_t ceiling) {
     std::ostringstream os;
     os << "ParseLimits::" << field << " (" << value
        << ") exceeds the compiled-in absolute ceiling (" << ceiling
-       << "). Loosening beyond the default is a configuration error; "
-          "tighten below the default instead.";
+       << "). Loosening beyond the ceiling is a configuration error; "
+          "tighten instead.";
     throw InvalidParseLimitsError(os.str());
   }
 }

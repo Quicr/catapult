@@ -14,6 +14,7 @@
 #include "catapult/internal/cbor_reader.hpp"
 #include "catapult/internal/cbor_writer.hpp"
 #include "catapult/internal/cose_key_decode.hpp"
+#include "catapult/internal/parse_limits.hpp"
 #include "catapult/logging.hpp"
 #include "catapult/metrics.hpp"
 
@@ -22,7 +23,6 @@ namespace catapult {
 namespace {
 
 constexpr uint64_t kCoseSign1Tag = 18;
-constexpr size_t kMaxSignatureBytes = 1024;
 constexpr size_t kMaxActxFields = 32;
 constexpr size_t kMaxActxFieldBytes = 4096;
 constexpr int64_t kHeaderKid = 4;
@@ -169,7 +169,7 @@ DpopProof DpopProof::parse(std::span<const uint8_t> wire, size_t max_bytes) {
   CborReader unprotected = r;
   r.skip();
   const auto payload_bytes = bstr(r, max_bytes, "payload");
-  const auto sig = bstr(r, kMaxSignatureBytes, "signature");
+  const auto sig = bstr(r, internal::kMaxDpopSignatureBytes, "signature");
   if (protected_bytes.empty()) malformed("protected header is empty");
 
   // Unprotected header: only `kid` may appear; alg / typ / kccs / crit must

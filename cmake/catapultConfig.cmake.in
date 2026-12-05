@@ -5,9 +5,10 @@
 #   target_link_libraries(mytarget PRIVATE catapult::catapult)
 #
 # The exported target already carries the include search path, the
-# CATAPULT_ENABLE_JSON public compile-definition (when JSON was enabled at
-# library-build time), and the transitive dependency on OpenSSL declared
-# below. Consumers do not need to `find_package(OpenSSL)` themselves.
+# CATAPULT_ENABLE_JSON and CATAPULT_PQC_TOKEN_LIMITS public compile
+# definitions (when enabled at library-build time), and the transitive
+# dependency on OpenSSL declared below. Consumers do not need to
+# `find_package(OpenSSL)` themselves.
 
 @PACKAGE_INIT@
 
@@ -38,6 +39,11 @@ set(CATAPULT_ENABLE_JSON @CATAPULT_ENABLE_JSON@)
 if(CATAPULT_ENABLE_JSON)
     find_dependency(nlohmann_json CONFIG)
 endif()
+
+# Whether the library was built with CATAPULT_PQC_TOKEN_LIMITS=ON. The
+# exported target already carries the matching compile definition; this
+# variable lets a consumer check the mode at configure time.
+set(CATAPULT_PQC_TOKEN_LIMITS @CATAPULT_PQC_TOKEN_LIMITS@)
 
 include("${CMAKE_CURRENT_LIST_DIR}/catapultTargets.cmake")
 

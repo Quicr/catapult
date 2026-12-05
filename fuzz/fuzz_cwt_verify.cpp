@@ -7,6 +7,10 @@
 // verify through recycled
 // ClaimBuffers must give the same claims. Seeds named mac_*.bin are MACed
 // with kFuzzKey, so mutations of them reach the claims as well.
+//
+// The verifiers take the widest ParseLimits the build accepts. That is the
+// defaults, unless the build has CATAPULT_PQC_TOKEN_LIMITS, whose larger
+// ceilings are then what gets fuzzed (run with -max_len=8192).
 
 #include <cstdint>
 #include <cstdlib>
@@ -19,6 +23,7 @@
 #include "catapult/crypto.hpp"
 #include "catapult/cwt.hpp"
 #include "catapult/key_resolver.hpp"
+#include "catapult/parse_limits.hpp"
 
 using namespace catapult;
 
@@ -26,32 +31,45 @@ namespace {
 
 const std::vector<uint8_t> kFuzzKey(32, 0x2b);
 
+ParseLimits widestLimits() {
+  ParseLimits l = ParseLimits::defaults();
+  l.max_encoded_token_bytes = kAbsoluteMaxEncodedTokenBytes;
+  l.max_decoded_cbor_bytes = kAbsoluteMaxDecodedCborBytes;
+  return l;
+}
+
 struct Verifiers {
-  CwtVerifier oneKey{std::make_shared<HmacSha256Algorithm>(kFuzzKey)};
-  CwtVerifier byKid{[] {
-    auto keys = std::make_shared<StaticKeyResolver>();
-    keys->add("k1", ALG_HMAC256_256,
-              std::make_shared<HmacSha256Algorithm>(kFuzzKey));
-    keys->add("", ALG_HMAC256_256,
-              std::make_shared<HmacSha256Algorithm>(kFuzzKey));
-    return keys;
-  }()};
-  // No kid-less entry: kid-less tokens are tried against "other", then
-  // "k1"; typ, when present, must be "CAT".
-  CwtVerifier trial{
+  CwtVerifier oneKey{std::make_shared<HmacSha256Algorithm>(kFuzzKey),
+                     widestLimits()};
+  CwtVerifier byKid{
       [] {
         auto keys = std::make_shared<StaticKeyResolver>();
-        keys->add("other", ALG_HMAC256_256,
-                  std::make_shared<HmacSha256Algorithm>(
-                      std::vector<uint8_t>(32, 0x11)));
         keys->add("k1", ALG_HMAC256_256,
+                  std::make_shared<HmacSha256Algorithm>(kFuzzKey));
+        keys->add("", ALG_HMAC256_256,
                   std::make_shared<HmacSha256Algorithm>(kFuzzKey));
         return keys;
       }(),
-      CwtVerifyOptions{.expected_typ = "CAT", .try_keys_without_kid = true}};
+      widestLimits()};
+  // No kid-less entry: kid-less tokens are tried against "other", then
+  // "k1"; typ, when present, must be "CAT".
+  CwtVerifier trial{[] {
+                      auto keys = std::make_shared<StaticKeyResolver>();
+                      keys->add("other", ALG_HMAC256_256,
+                                std::make_shared<HmacSha256Algorithm>(
+                                    std::vector<uint8_t>(32, 0x11)));
+                      keys->add(
+                          "k1", ALG_HMAC256_256,
+                          std::make_shared<HmacSha256Algorithm>(kFuzzKey));
+                      return keys;
+                    }(),
+                    CwtVerifyOptions{.limits = widestLimits(),
+                                     .expected_typ = "CAT",
+                                     .try_keys_without_kid = true}};
   MultiSignedCwtVerifier multi{{std::make_shared<HmacSha256Algorithm>(kFuzzKey),
                                 std::make_shared<Es256Algorithm>()},
-                               MultiSignaturePolicy::RequireAny};
+                               MultiSignaturePolicy::RequireAny,
+                               widestLimits()};
   ClaimBuffers buffers;
 };
 

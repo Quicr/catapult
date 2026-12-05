@@ -21,6 +21,11 @@ option(CATAPULT_ENABLE_WERROR "Treat compiler warnings as errors in library and 
 option(CATAPULT_ENABLE_LTO "Enable interprocedural optimization (LTO) for library targets" OFF)
 option(CATAPULT_ENABLE_FUZZERS "Build libFuzzer harnesses (requires Clang and -fsanitize=fuzzer)" OFF)
 option(CATAPULT_INSTALL "Generate install and package-config targets" ON)
+# Raise the absolute token-size ceilings (not the defaults) so a deployment
+# can opt in, through ParseLimits and DpopValidatorConfig, to post-quantum
+# (ML-DSA-65/87) signed tokens and DPoP proofs. See docs/pqc-readiness.md.
+option(CATAPULT_PQC_TOKEN_LIMITS
+    "Raise token-size ceilings for post-quantum signatures (defaults unchanged)" OFF)
 # The library has no CBOR dependency: it parses and writes CBOR with its own
 # reader and writer. libcbor is kept only as an independent reference: the
 # libcbor-based decoders and encoders the library's own replaced, built into
@@ -229,6 +234,13 @@ endif()
 # no-ops and the hot-path instrumentation is a hard zero.
 if(ENABLE_METRICS)
     target_compile_definitions(catapult PUBLIC ENABLE_METRICS)
+endif()
+
+# Post-quantum token-size ceilings. PUBLIC because the ceilings are
+# constants in a public header: every consumer, and the installed exported
+# target, must see the same values the library was built with.
+if(CATAPULT_PQC_TOKEN_LIMITS)
+    target_compile_definitions(catapult PUBLIC CATAPULT_PQC_TOKEN_LIMITS=1)
 endif()
 
 # Windows / MSVC hygiene. These are PUBLIC so downstream consumers that

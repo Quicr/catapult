@@ -26,6 +26,7 @@
 #include "catapult/error.hpp"
 #include "catapult/internal/cbor_writer.hpp"
 #include "catapult/internal/cose_key_decode.hpp"
+#include "catapult/internal/parse_limits.hpp"
 #include "reference/dpop_reference.hpp"
 #include "reference/strict_cbor.hpp"
 
@@ -367,6 +368,46 @@ TEST_SUITE("DPoP parse differential") {
       for (size_t max : {size_t{64}, size_t{300}, p.size(), p.size() - 1}) {
         REQUIRE(proofAgrees(p, max));
       }
+    }
+  }
+
+  TEST_CASE("the signature cap admits PQC-sized signatures only in PQC mode") {
+    // No post-quantum algorithm is implemented yet, so this checks the
+    // size gate alone: a proof whose signature field is ML-DSA-87-sized
+    // (4,627 bytes, FIPS 204) parses only in a CATAPULT_PQC_TOKEN_LIMITS
+    // build, and only once the caller raises the proof size limit.
+    constexpr size_t kMlDsa87Signature = 4627;
+    constexpr size_t kCap = internal::kMaxDpopSignatureBytes;
+    constexpr size_t kWideProof = 8192;
+    static_assert(kCap == (internal::kPqcTokenLimits ? 5120 : 1024));
+
+    ProofParts p = corpus().parts.front();
+    const auto withSignature = [&](size_t n) {
+      p.signature = Bytes(n, 0x5a);
+      return p.wire();
+    };
+
+    // At and just over the cap, in either mode.
+    const Bytes at_cap = withSignature(kCap);
+    REQUIRE(proofAgrees(at_cap, kWideProof));
+    CHECK(DpopProof::parse(at_cap, kWideProof).signature().size() == kCap);
+    const Bytes over_cap = withSignature(kCap + 1);
+    REQUIRE(proofAgrees(over_cap, kWideProof));
+    CHECK_THROWS_AS((void)DpopProof::parse(over_cap, kWideProof),
+                    InvalidClaimValueError);
+
+    const Bytes pqc = withSignature(kMlDsa87Signature);
+    REQUIRE(pqc.size() > 4096);
+    REQUIRE(proofAgrees(pqc, kWideProof));
+    // The default proof size limit rejects it in both modes.
+    CHECK_THROWS_AS((void)DpopProof::parse(pqc), InvalidTokenFormatError);
+    if constexpr (internal::kPqcTokenLimits) {
+      const auto proof = DpopProof::parse(pqc, kWideProof);
+      CHECK(proof.signature().size() == kMlDsa87Signature);
+      CHECK(proof.algorithm() == ALG_ES256);
+    } else {
+      CHECK_THROWS_AS((void)DpopProof::parse(pqc, kWideProof),
+                      InvalidClaimValueError);
     }
   }
 
