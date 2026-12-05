@@ -86,10 +86,17 @@ struct KeyRef {
 // Every check returns false on the first violation and leaves its reason
 // in `err`, so a rejection costs neither an allocation nor an exception.
 struct Validator {
+  // A constructor, not aggregate initialization: that would zero all of
+  // `keys` (12 KB) on every call. Only keys[0, live_keys) is ever read,
+  // and each entry is written before it is.
+  Validator(const uint8_t* begin, const uint8_t* stop,
+            const StrictCborOptions& options) noexcept
+      : p(begin), end(stop), opts(options) {}
+
   const uint8_t* p;
   const uint8_t* end;
   const StrictCborOptions& opts;
-  std::array<KeyRef, kMaxLiveMapKeys> keys{};
+  std::array<KeyRef, kMaxLiveMapKeys> keys;
   std::size_t live_keys = 0;
   const char* err = nullptr;
 
