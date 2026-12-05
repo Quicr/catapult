@@ -378,3 +378,91 @@ TEST_CASE("Enc_structure matches libcbor's encoding at every head size") {
     }
   }
 }
+
+// decryptParts reuses pooled decrypt contexts. Each call must start from a
+// fresh per-message state: a failed tag, another IV or other AAD on one
+// call must not change the outcome of the next.
+TEST_CASE("decryptParts: pooled AEAD contexts carry no state between calls") {
+  using Bytes = std::vector<uint8_t>;
+  using Part = std::span<const uint8_t>;
+  const std::vector<std::shared_ptr<CryptographicAlgorithm>> keys = {
+      std::make_shared<AesGcmAlgorithm>(Bytes(16, 1), ALG_A128GCM),
+      std::make_shared<AesGcmAlgorithm>(Bytes(32, 2), ALG_A256GCM),
+      std::make_shared<ChaCha20Poly1305Algorithm>(Bytes(32, 3))};
+  for (const auto& key : keys) {
+    CAPTURE(key->algorithmId());
+    const Bytes ivA(12, 0xa1), ivB(12, 0xb2);
+    const Bytes aad = {'h', 'e', 'a', 'd', 'e', 'r'};
+    const Bytes msgA(40, 'a'), msgB(3, 'b');
+    const auto sealedA = key->encrypt(msgA, ivA, aad);
+    const auto sealedB = key->encrypt(msgB, ivB, Bytes{});
+    auto forged = sealedA;
+    forged[5] ^= 0x01;
+
+    // The AAD in pieces, as the verifier passes the Enc_structure.
+    const Part split[] = {Part(aad.data(), 2), Part(), Part(aad.data() + 2, 4)};
+    const Part none[] = {Part()};
+    Bytes out;
+    for (int round = 0; round < 50; ++round) {
+      REQUIRE(key->decryptParts(sealedA, ivA, split, out));
+      CHECK(out == msgA);
+      // A forged ciphertext: false, and no unauthenticated plaintext left.
+      CHECK_FALSE(key->decryptParts(forged, ivA, split, out));
+      CHECK(out.empty());
+      REQUIRE(key->decryptParts(sealedB, ivB, none, out));
+      CHECK(out == msgB);
+      // Right ciphertext, wrong IV or AAD.
+      CHECK_FALSE(key->decryptParts(sealedA, ivB, split, out));
+      CHECK_FALSE(key->decryptParts(sealedA, ivA, none, out));
+      CHECK(out.empty());
+    }
+    // Malformed input is false, not an exception.
+    CHECK_FALSE(key->decryptParts(Bytes(15, 0), ivA, none, out));
+    CHECK_FALSE(key->decryptParts(sealedA, Bytes(8, 0), split, out));
+  }
+}
+
+TEST_CASE("decryptParts: copies share the pool; a moved-from key rejects") {
+  using Bytes = std::vector<uint8_t>;
+  using Part = std::span<const uint8_t>;
+  AesGcmAlgorithm key(Bytes(16, 4), ALG_A128GCM);
+  const Bytes iv(12, 7), msg(10, 'x');
+  const auto sealed = key.encrypt(msg, iv, Bytes{});
+  const Part none[] = {Part()};
+  Bytes out;
+  AesGcmAlgorithm copy = key;
+  REQUIRE(copy.decryptParts(sealed, iv, none, out));
+  CHECK(out == msg);
+  AesGcmAlgorithm moved = std::move(key);
+  CHECK(moved.decryptParts(sealed, iv, none, out));
+  // Deliberately used after the move: a moved-from key has no pool and
+  // must reject, not crash.
+  // NOLINTNEXTLINE(bugprone-use-after-move)
+  CHECK_FALSE(key.decryptParts(sealed, iv, none, out));
+  CHECK(copy.decryptParts(sealed, iv, none, out));
+}
+
+TEST_CASE("decryptParts: one key opened from many threads") {
+  using Bytes = std::vector<uint8_t>;
+  using Part = std::span<const uint8_t>;
+  const AesGcmAlgorithm key(Bytes(16, 9), ALG_A128GCM);
+  const Bytes msg(64, 'm');
+  std::atomic<int> wrong{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < 8; ++t) {
+    threads.emplace_back([&, t] {
+      const Bytes iv(12, static_cast<uint8_t>(t));
+      const auto sealed = key.encrypt(msg, iv, Bytes{});
+      auto forged = sealed;
+      forged.back() ^= 0x80;
+      const Part none[] = {Part()};
+      Bytes out;
+      for (int i = 0; i < 500; ++i) {
+        if (!key.decryptParts(sealed, iv, none, out) || out != msg) ++wrong;
+        if (key.decryptParts(forged, iv, none, out) || !out.empty()) ++wrong;
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  CHECK(wrong.load() == 0);
+}
