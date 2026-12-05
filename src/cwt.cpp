@@ -308,6 +308,7 @@ Reject parseSingleCose(std::span<const uint8_t> cwtBytes,
       return reject(R::BadStructure);
     }
     v.tag = r.readTag();
+    if (v.tag == kCwtTag) return reject(R::BadStructure);
   }
   if (r.peekType() != internal::CborType::Array) {
     return reject(R::BadStructure);

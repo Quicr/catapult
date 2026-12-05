@@ -438,6 +438,9 @@ TEST_SUITE("CwtVerifier interop") {
     CHECK(verifier.verify(cwtTagged(untagged)).error() == R::BadStructure);
     CHECK(verifier.verify(cwtTagged(cwtTagged(token))).error() ==
           R::BadStructure);
+    CHECK(peekCwtHeader(cwtTagged(cwtTagged(token))).error() ==
+          R::BadStructure);
+    CHECK(peekCwtHeader(cwtTagged(untagged)).error() == R::BadStructure);
     // A wrong COSE tag under 61 is still wrong.
     auto mislabelled = token;
     mislabelled.front() = 0xd2;

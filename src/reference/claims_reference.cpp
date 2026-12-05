@@ -53,7 +53,8 @@ constexpr double kMaxMoqtRevalSeconds = 4294967296.0;
 const internal::StrictCborOptions& singleRecipientEnvelope() {
   static const internal::StrictCborOptions o = [] {
     auto opts = internal::StrictCborOptions::signedTokenInput();
-    opts.allowed_tags = {16, 17, 18};  // COSE_Encrypt0, COSE_Mac0, Sign1
+    // COSE_Encrypt0, COSE_Mac0, Sign1, and the CWT tag that may wrap them.
+    opts.allowed_tags = {16, 17, 18, 61};
     return opts;
   }();
   return o;
@@ -1424,6 +1425,13 @@ CwtHeader internal::decodeHeaderReference(std::span<const uint8_t> cwtBytes) {
   auto env = catapult::internal::loadStrictCoseEnvelope(
       cwtBytes, singleRecipientEnvelope());
   CborItemPtr coseItem = std::move(env.item);
+  // A CWT tag (61, RFC 8392 §6) must wrap one COSE tag.
+  if (env.tag == 61u) {
+    if (!cbor_isa_tag(coseItem.get()) || cbor_tag_value(coseItem.get()) == 61) {
+      throw InvalidTokenFormatError();
+    }
+    coseItem = CborItemPtr(cbor_tag_item(coseItem.get()));
+  }
 
   if (!cbor_isa_array(coseItem.get())) {
     throw InvalidTokenFormatError();
@@ -1444,6 +1452,27 @@ CwtHeader internal::decodeHeaderReference(std::span<const uint8_t> cwtBytes) {
                            cbor_bytestring_handle(coseArray[0]) +
                                cbor_bytestring_length(coseArray[0]));
   checkCoseHeaderBuckets(protectedHeaderBytes, coseArray[1]);
+
+  // An unprotected kid (label 4) routes when the protected header has none;
+  // checkCoseHeaderBuckets() rejected it in both.
+  std::optional<std::string> unprotectedKid;
+  if (cbor_isa_map(coseArray[1])) {
+    struct cbor_pair* u = cbor_map_handle(coseArray[1]);
+    for (size_t i = 0; i < cbor_map_size(coseArray[1]); i++) {
+      if (!cbor_isa_uint(u[i].key) || cbor_get_int(u[i].key) != 4) continue;
+      if (cbor_isa_string(u[i].value)) {
+        unprotectedKid = std::string(
+            reinterpret_cast<const char*>(cbor_string_handle(u[i].value)),
+            cbor_string_length(u[i].value));
+      } else if (cbor_isa_bytestring(u[i].value)) {
+        unprotectedKid = std::string(
+            reinterpret_cast<const char*>(cbor_bytestring_handle(u[i].value)),
+            cbor_bytestring_length(u[i].value));
+      } else {
+        throw InvalidTokenFormatError();
+      }
+    }
+  }
 
   coseItem.reset();
 
@@ -1501,7 +1530,7 @@ CwtHeader internal::decodeHeaderReference(std::span<const uint8_t> cwtBytes) {
 
   CwtHeader header;
   header.alg = algId;
-  header.kid = std::move(kid);
+  header.kid = kid ? std::move(kid) : std::move(unprotectedKid);
   header.typ = std::move(typ);
   return header;
 }
