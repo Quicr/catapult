@@ -8,7 +8,6 @@
  */
 
 #include <iostream>
-#include <map>
 #include <memory>
 #include <vector>
 
@@ -39,78 +38,57 @@ int main() {
                  token.core.iss.value_or("none"));
 
     // Create different cryptographic algorithms
-    auto es256Algorithm = std::make_unique<Es256Algorithm>();
+    auto es256Algorithm = std::make_shared<Es256Algorithm>();
 
     std::vector<uint8_t> hmacKey(
         reinterpret_cast<const uint8_t*>("hmac-secret-key-16"),
         reinterpret_cast<const uint8_t*>("hmac-secret-key-16") + 16);
-    auto hmacAlgorithm = std::make_unique<HmacSha256Algorithm>(hmacKey);
+    auto hmacAlgorithm = std::make_shared<HmacSha256Algorithm>(hmacKey);
 
-    // Create CWT with primary algorithm
-    Cwt cwt(es256Algorithm->algorithmId(), token);
-    cwt.withKeyId("multi-authority-key");
-
-    // Add ES256 signature (PKI authority)
-    cwt.addSignature(*es256Algorithm);
-
-    // Add HMAC signature (Internal authority)
-    cwt.addSignature(*hmacAlgorithm);
-
-    // Display algorithm IDs for each signature
-    for (size_t i = 0; i < cwt.signatures.size(); ++i) {
-      CAT_LOG_INFO("  Signature {}: Algorithm ID {}", i,
-                   cwt.signatures[i].algorithmId);
-    }
-
-    // Create the multi-signed CWT using COSE_Sign format and use ES256 as
-    // primary
-    std::string multiSignedCwt =
-        cwt.createCwtBase64(CwtMode::MultiSigned, *es256Algorithm);
+    // Create the multi-signed CWT using COSE_Sign format, with an ES256
+    // signature (PKI authority) and an HMAC signature (internal authority)
+    std::vector<uint8_t> multiSignedCwt =
+        issueMultiSignedCwt(token, {*es256Algorithm, *hmacAlgorithm},
+                            {.kid = "multi-authority-key"});
 
     CAT_LOG_INFO("COSE_Sign CWT created successfully!");
 
-    // Create algorithm map for validation
-    std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>>
-        algorithmMap;
-    algorithmMap.emplace(es256Algorithm->algorithmId(),
-                         std::cref(*es256Algorithm));
-    algorithmMap.emplace(hmacAlgorithm->algorithmId(),
-                         std::cref(*hmacAlgorithm));
-
     // Validate the multi-signed CWT with per-signature algorithms
-    Cwt validatedCwt =
-        Cwt::validateMultiSignedCwtBase64(multiSignedCwt, algorithmMap);
+    const MultiSignedCwtVerifier verifier({es256Algorithm, hmacAlgorithm});
+    auto validated = verifier.verify(multiSignedCwt);
+    if (!validated) {
+      CAT_LOG_ERROR("Validation failed: {}",
+                    rejectionToString(validated.error()));
+      return 1;
+    }
 
-    CAT_LOG_INFO("Validated signatures count: {}",
-                 validatedCwt.signatures.size());
+    CAT_LOG_INFO("Validated signatures count: {}", validated->signers.size());
     CAT_LOG_INFO("Decoded issuer: {}",
-                 validatedCwt.payload.core.iss.value_or("none"));
+                 validated->claims.core.iss.value_or("none"));
     CAT_LOG_INFO("Decoded audience count: {}",
-                 validatedCwt.payload.core.aud.has_value()
-                     ? validatedCwt.payload.core.aud->size()
+                 validated->claims.core.aud.has_value()
+                     ? validated->claims.core.aud->size()
                      : 0);
     CAT_LOG_INFO("Decoded CAT version: {}",
-                 validatedCwt.payload.cat.catv.has_value()
-                     ? std::to_string(*validatedCwt.payload.cat.catv)
+                 validated->claims.cat.catv.has_value()
+                     ? std::to_string(*validated->claims.cat.catv)
                      : std::string{"none"});
     CAT_LOG_INFO("Decoded CAT usage components: {}",
-                 validatedCwt.payload.cat.catu.has_value()
-                     ? validatedCwt.payload.cat.catu->components.size()
+                 validated->claims.cat.catu.has_value()
+                     ? validated->claims.cat.catu->components.size()
                      : 0);
 
     // Display validated signatures with their algorithm IDs
     CAT_LOG_INFO("Validated signatures:");
-    for (size_t i = 0; i < validatedCwt.signatures.size(); ++i) {
+    for (size_t i = 0; i < validated->signers.size(); ++i) {
+      const int64_t algId = validated->signers[i];
       std::string algName = "Unknown";
-      if (validatedCwt.signatures[i].algorithmId ==
-          es256Algorithm->algorithmId()) {
+      if (algId == es256Algorithm->algorithmId()) {
         algName = "ES256";
-      } else if (validatedCwt.signatures[i].algorithmId ==
-                 hmacAlgorithm->algorithmId()) {
+      } else if (algId == hmacAlgorithm->algorithmId()) {
         algName = "HMAC-SHA256";
       }
-      CAT_LOG_INFO("  Signature {}: {} (ID: {})", i, algName,
-                   validatedCwt.signatures[i].algorithmId);
+      CAT_LOG_INFO("  Signature {}: {} (ID: {})", i, algName, algId);
     }
 
     CAT_LOG_INFO("\n=== Example completed successfully! ===");

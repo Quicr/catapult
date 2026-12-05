@@ -71,6 +71,15 @@ struct StrictCborOptions {
   /// If true, require RFC 8949 §4.2.3 "Length-first" canonical map key
   /// ordering: shorter serialised key first, ties broken bytewise.
   bool require_canonical_map_order = true;
+  /// If true, every text string (values and map keys) must be well-formed
+  /// UTF-8 (RFC 8949 §3.1, RFC 3629): no overlong forms, surrogates or code
+  /// points above U+10FFFF.
+  bool require_valid_utf8 = true;
+  /// If true, map keys must be integers, text strings or byte strings; an
+  /// array, map, tag, float or simple value as a key is rejected.
+  bool strict_map_keys = true;
+  /// If true, negative integers must fit in int64_t (>= -2^63).
+  bool require_int64_range = true;
 
   /// Return true if `tag` appears in the caller-supplied allowlist.
   [[nodiscard]] bool isTagAllowed(uint64_t tag) const noexcept {
@@ -185,6 +194,10 @@ void canonicalizeMapOrder(cbor_item_t* item);
 /// True when `f` (finite or infinite, not NaN) is exactly representable as an
 /// IEEE 754 half-precision float.
 [[nodiscard]] bool fitsHalfFloat(float f) noexcept;
+
+/// True when `s` is well-formed UTF-8 (RFC 3629): shortest forms only, no
+/// UTF-16 surrogates, nothing above U+10FFFF.
+[[nodiscard]] bool isValidUtf8(std::span<const uint8_t> s) noexcept;
 
 /// Build a CBOR float in preferred serialization: the shortest of half,
 /// single or double that represents `value` exactly.

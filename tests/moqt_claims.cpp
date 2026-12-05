@@ -330,7 +330,7 @@ TEST_SUITE("MOQT claim wire form") {
       w.integer(1);
       w.bytes(moqtBytes("/sports/"));
     });
-    auto token = Cwt::decodePayload(payload);
+    auto token = decodeClaims(payload);
     REQUIRE(token.extended.hasMoqtClaims());
     const auto& c = *token.extended.getMoqtClaimsReadOnly();
     CHECK(allows(c, moqt_actions::SUBSCRIBE, {{"cdn", "example.com"}, "/sports/live"}));
@@ -352,8 +352,7 @@ TEST_SUITE("MOQT claim wire form") {
     t.withMoqtScope(std::vector<int>{6}, MoqtNamespaceMatch({}, true),
                     MoqtBinaryMatch::exact(""));
     t.withMoqtRevalidationInterval(300s);
-    Cwt cwt(ALG_HMAC256_256, t);
-    auto decoded = Cwt::decodePayload(cwt.encodePayload());
+    auto decoded = decodeClaims(encodeClaims(t));
     CHECK(*decoded.extended.moqt == *t.extended.moqt);
     CHECK(decoded.extended.moqt_reval == 300s);
   }
@@ -370,7 +369,7 @@ TEST_SUITE("MOQT claim wire form") {
     w.integer(4);
     w.integer(1);  // unknown key
     w.integer(0);
-    CHECK_THROWS_AS(Cwt::decodePayload(w.data()), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(w.data()), InvalidClaimValueError);
   }
 
   TEST_CASE("Legacy array form and missing scopes are rejected") {
@@ -381,13 +380,13 @@ TEST_SUITE("MOQT claim wire form") {
     legacy.array(1);
     legacy.array(1);
     legacy.integer(4);
-    CHECK_THROWS_AS(Cwt::decodePayload(legacy.data()), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(legacy.data()), InvalidClaimValueError);
 
     CborWriter empty;
     empty.map(1);
     empty.integer(CLAIM_MOQT);
     empty.map(0);
-    CHECK_THROWS_AS(Cwt::decodePayload(empty.data()), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(empty.data()), InvalidClaimValueError);
   }
 
   TEST_CASE("nil anywhere but last is rejected") {
@@ -399,12 +398,12 @@ TEST_SUITE("MOQT claim wire form") {
       w.null();
       w.bytes(moqtBytes("a"));
     });
-    CHECK_THROWS_AS(Cwt::decodePayload(payload), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(payload), InvalidClaimValueError);
   }
 
   TEST_CASE("Malformed scopes are rejected") {
     auto bad = [](auto body) {
-      return Cwt::decodePayload(moqtPayload(1, body));
+      return decodeClaims(moqtPayload(1, body));
     };
     // empty action list
     CHECK_THROWS(bad([](CborWriter& w) { w.array(1); w.array(0); }));
@@ -445,24 +444,24 @@ TEST_SUITE("MOQT claim wire form") {
         w.integer(4);
       }
     });
-    CHECK_THROWS_AS(Cwt::decodePayload(payload), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(payload), InvalidClaimValueError);
   }
 }
 
 TEST_SUITE("moqt-reval wire form") {
   TEST_CASE("Accepts integer and fractional seconds") {
-    auto t = Cwt::decodePayload(revalPayload([](CborWriter& w) { w.integer(300); }));
+    auto t = decodeClaims(revalPayload([](CborWriter& w) { w.integer(300); }));
     CHECK(t.extended.moqt_reval == 300s);
 
     // 1.5 as a CBOR half float (its preferred serialization)
     std::vector<uint8_t> f = {0xa1, 0x3a, 0x00, 0x01, 0x00, 0x01,
                               0xf9, 0x3e, 0x00};
-    auto tf = Cwt::decodePayload(f);
+    auto tf = decodeClaims(f);
     CHECK(tf.extended.moqt_reval == 1500ms);
   }
 
   TEST_CASE("Zero is decoded but means no revalidation") {
-    auto t = Cwt::decodePayload(revalPayload([](CborWriter& w) { w.integer(0); }));
+    auto t = decodeClaims(revalPayload([](CborWriter& w) { w.integer(0); }));
     CHECK(t.extended.moqt_reval == 0ms);
     CHECK_FALSE(t.extended.revalidationInterval().has_value());
   }
@@ -471,22 +470,22 @@ TEST_SUITE("moqt-reval wire form") {
     // 0.0004 as a CBOR float64
     std::vector<uint8_t> tiny = {0xa1, 0x3a, 0x00, 0x01, 0x00, 0x01, 0xfb,
                                  0x3f, 0x3a, 0x36, 0xe2, 0xeb, 0x1c, 0x43, 0x2d};
-    CHECK_THROWS_AS(Cwt::decodePayload(tiny), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(tiny), InvalidClaimValueError);
   }
 
   TEST_CASE("Negative, non-finite and non-numeric values are rejected") {
-    CHECK_THROWS(Cwt::decodePayload(revalPayload([](CborWriter& w) { w.integer(-1); })));
-    CHECK_THROWS(Cwt::decodePayload(revalPayload([](CborWriter& w) { w.text("5"); })));
+    CHECK_THROWS(decodeClaims(revalPayload([](CborWriter& w) { w.integer(-1); })));
+    CHECK_THROWS(decodeClaims(revalPayload([](CborWriter& w) { w.text("5"); })));
     std::vector<uint8_t> nan = {0xa1, 0x3a, 0x00, 0x01, 0x00, 0x01,
                                 0xfb, 0x7f, 0xf8, 0, 0, 0, 0, 0, 0};
-    CHECK_THROWS(Cwt::decodePayload(nan));
+    CHECK_THROWS(decodeClaims(nan));
     std::vector<uint8_t> neg = {0xa1, 0x3a, 0x00, 0x01, 0x00, 0x01,
                                 0xfb, 0xbf, 0xf0, 0, 0, 0, 0, 0, 0};
-    CHECK_THROWS(Cwt::decodePayload(neg));
+    CHECK_THROWS(decodeClaims(neg));
   }
 
   TEST_CASE("moqt-reval does not require a moqt claim") {
-    auto t = Cwt::decodePayload(revalPayload([](CborWriter& w) { w.integer(60); }));
+    auto t = decodeClaims(revalPayload([](CborWriter& w) { w.integer(60); }));
     CHECK_FALSE(t.extended.hasMoqtClaims());
     CHECK(t.extended.revalidationInterval() == 60s);
   }

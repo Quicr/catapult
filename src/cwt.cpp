@@ -4,8 +4,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <concepts>
 #include <limits>
+#include <new>
+#include <optional>
 #include <typeinfo>
+#include <utility>
 
 #include "catapult/base64.hpp"
 #include "catapult/cose_key.hpp"
@@ -13,6 +17,8 @@
 #include "catapult/dpop.hpp"
 #include "catapult/internal/cbor_extract.hpp"
 #include "catapult/internal/cbor_owned.hpp"
+#include "catapult/internal/cbor_reader.hpp"
+#include "catapult/internal/claims_reference.hpp"
 #include "catapult/internal/parse_limits.hpp"
 #include "catapult/internal/strict_cbor.hpp"
 #include "catapult/key_resolver.hpp"
@@ -88,6 +94,7 @@ CborItemPtr buildAlgCborValue(int64_t alg) {
 //   - `iat` uses floor (informational only; matches historical behaviour).
 //
 // NaN, ±Infinity, and values outside `[INT64_MIN, INT64_MAX]` are rejected.
+#ifdef CATAPULT_REFERENCE_DECODERS
 bool decodeNumericDate(cbor_item_t* value, bool round_up_on_fraction,
                        int64_t& out) {
   if (cbor_isa_uint(value)) {
@@ -127,6 +134,7 @@ bool decodeNumericDate(cbor_item_t* value, bool round_up_on_fraction,
   }
   return false;
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
 // Decode a COSE alg header value, enforcing the same range and rejecting
 // negints whose (-1 - n) representation would exceed int64_t.
@@ -205,6 +213,295 @@ void checkCoseHeaderBuckets(std::span<const uint8_t> protected_bytes,
   collect(unprotected, false);
 }
 
+// ---------------------------------------------------------------------------
+// Zero-copy COSE_Sign1 / COSE_Mac0 verification
+// ---------------------------------------------------------------------------
+
+// A rejection on the zero-copy path, before it becomes an exception or a
+// CwtRejection. Messages are static strings, so rejecting allocates
+// nothing.
+struct Reject {
+  CwtRejection kind{};
+  const char* message = "";
+  bool failed = false;
+  explicit operator bool() const noexcept { return failed; }
+};
+
+Reject reject(CwtRejection kind, const char* message = "") {
+  return {kind, message, true};
+}
+
+// A COSE header label: an integer in the COSE range or a text string.
+struct HeaderLabel {
+  bool is_int;
+  int64_t number;
+  std::string_view text;
+  bool operator==(const HeaderLabel& o) const noexcept {
+    return is_int == o.is_int && (is_int ? number == o.number : text == o.text);
+  }
+};
+
+// Same range rule as decodeAlgCborValue(). False for an integer outside
+// the COSE range (consumed) or an item that is not an integer.
+bool readCoseInt(internal::CborReader& r, int64_t& out) {
+  int64_t v = 0;
+  switch (r.peekType()) {
+    case internal::CborType::Uint: {
+      const uint64_t u = r.readUint();
+      if (u > static_cast<uint64_t>(kMaxCoseAlgId)) return false;
+      v = static_cast<int64_t>(u);
+      break;
+    }
+    case internal::CborType::Negint:
+      v = r.readInt();  // strict input keeps negative integers in int64
+      break;
+    default:
+      return false;
+  }
+  if (v < kMinCoseAlgId || v > kMaxCoseAlgId) return false;
+  out = v;
+  return true;
+}
+
+// An integer label outside the COSE range is an error, as in the reference
+// decoder; it must not fall through and take the next item as a label.
+bool readHeaderLabel(internal::CborReader& r, HeaderLabel& l) {
+  l = HeaderLabel{};
+  const auto t = r.peekType();
+  if (t == internal::CborType::Uint || t == internal::CborType::Negint) {
+    l.is_int = true;
+    return readCoseInt(r, l.number);
+  }
+  if (t == internal::CborType::Text) {
+    l.text = r.readText();
+    return true;
+  }
+  return false;
+}
+
+// Called after checkHeadersZeroCopy() has read every protected label.
+bool protectedHas(std::span<const uint8_t> prot, const HeaderLabel& label) {
+  if (prot.empty()) return false;
+  internal::CborReader r(prot);
+  const size_t n = r.readMapHeader();
+  for (size_t i = 0; i < n; ++i) {
+    HeaderLabel l;
+    if (readHeaderLabel(r, l) && l == label) return true;
+    r.skip();
+  }
+  return false;
+}
+
+// RFC 9052 §3 header rules (see checkCoseHeaderBuckets) on views, plus the
+// protected `alg` (0 when absent).
+Reject checkHeadersZeroCopy(std::span<const uint8_t> prot,
+                            std::span<const uint8_t> unprot, int64_t& alg) {
+  using R = CwtRejection;
+  constexpr const char* kCrit =
+      "COSE 'crit' header parameter names an unsupported extension";
+  alg = 0;
+  HeaderLabel l;
+  if (!prot.empty()) {
+    if (internal::checkStrict(
+            prot, internal::StrictCborOptions::signedTokenInput())) {
+      return reject(R::BadStructure);
+    }
+    internal::CborReader r(prot);
+    if (r.peekType() != internal::CborType::Map) {
+      return reject(R::BadStructure);
+    }
+    const size_t n = r.readMapHeader();
+    for (size_t i = 0; i < n; ++i) {
+      if (!readHeaderLabel(r, l)) return reject(R::BadStructure);
+      if (l.is_int && l.number == 2) return reject(R::BadHeader, kCrit);
+      if (l.is_int && l.number == 1) {
+        if (!readCoseInt(r, alg)) return reject(R::BadStructure);
+        continue;
+      }
+      r.skip();
+    }
+  }
+  internal::CborReader u(unprot);
+  const size_t n = u.readMapHeader();
+  for (size_t i = 0; i < n; ++i) {
+    if (!readHeaderLabel(u, l)) return reject(R::BadStructure);
+    if (l.is_int && l.number == 2) return reject(R::BadHeader, kCrit);
+    if (l.is_int && l.number == 1) {
+      return reject(R::BadHeader, "COSE 'alg' must be in the protected header");
+    }
+    if (protectedHas(prot, l)) {
+      return reject(R::BadHeader,
+                    "COSE header parameter appears in both header buckets");
+    }
+    u.skip();
+  }
+  return {};
+}
+
+// The protected `kid` (label 4: a bstr in COSE, text accepted too) and
+// `typ` (16, text), as views into the header.
+Reject readKidAndTyp(std::span<const uint8_t> prot,
+                     std::optional<std::string_view>& kid,
+                     std::optional<std::string_view>& typ) {
+  if (prot.empty()) return {};
+  internal::CborReader h(prot);
+  const size_t n = h.readMapHeader();
+  for (size_t i = 0; i < n; ++i) {
+    if (h.peekType() != internal::CborType::Uint) {
+      h.skip();  // label
+      h.skip();  // value
+      continue;
+    }
+    const uint64_t label = h.readUint();
+    const auto type = h.peekType();
+    if (label == 4) {
+      if (type == internal::CborType::Text) {
+        kid = h.readText();
+      } else if (type == internal::CborType::Bytes) {
+        const auto b = h.readBytes();
+        kid =
+            std::string_view(reinterpret_cast<const char*>(b.data()), b.size());
+      } else {
+        return reject(CwtRejection::BadStructure);
+      }
+    } else if (label == 16 && type == internal::CborType::Text) {
+      typ = h.readText();
+    } else {
+      h.skip();
+    }
+  }
+  return {};
+}
+
+void putCborHead(uint8_t major, uint64_t v, uint8_t* out, size_t& at) {
+  const auto m = static_cast<uint8_t>(major << 5);
+  if (v < 24) {
+    out[at++] = static_cast<uint8_t>(m | v);
+    return;
+  }
+  const int n = v <= 0xFF ? 1 : v <= 0xFFFF ? 2 : v <= 0xFFFFFFFFull ? 4 : 8;
+  out[at++] = static_cast<uint8_t>(m | (n == 1   ? 24
+                                        : n == 2 ? 25
+                                        : n == 4 ? 26
+                                                 : 27));
+  for (int i = n - 1; i >= 0; --i)
+    out[at++] = static_cast<uint8_t>(v >> (8 * i));
+}
+
+// The ToBeSigned / ToBeMaced bytes, [context, protected, h'', payload], as
+// four pieces: two small heads written here and two views into the token.
+struct CoseToBeSigned {
+  std::array<uint8_t, 24> head{};
+  std::array<uint8_t, 10> mid{};
+  std::array<std::span<const uint8_t>, 4> parts;
+
+  CoseToBeSigned(std::string_view context, std::span<const uint8_t> prot,
+                 std::span<const uint8_t> payload) {
+    size_t h = 0;
+    putCborHead(4, 4, head.data(), h);  // array(4)
+    putCborHead(3, context.size(), head.data(), h);
+    std::memcpy(head.data() + h, context.data(), context.size());
+    h += context.size();
+    putCborHead(2, prot.size(), head.data(), h);
+    size_t m = 0;
+    putCborHead(2, 0, mid.data(), m);  // external_aad: h''
+    putCborHead(2, payload.size(), mid.data(), m);
+    parts = {std::span<const uint8_t>(head.data(), h), prot,
+             std::span<const uint8_t>(mid.data(), m), payload};
+  }
+};
+
+// A COSE_Sign1 or COSE_Mac0, as views into the token.
+struct CoseView {
+  std::optional<uint64_t> tag;
+  std::span<const uint8_t> prot, unprot, payload, signature;
+  int64_t alg = 0;
+};
+
+// Envelope, structure and header rules for a single-recipient message,
+// on views and without throwing. A three-element body is a COSE_Encrypt0
+// and sets `encrypt0`.
+Reject parseSingleCose(std::span<const uint8_t> cwtBytes,
+                       const internal::StrictCborOptions& envelope, CoseView& v,
+                       bool& encrypt0) {
+  using R = CwtRejection;
+  encrypt0 = false;
+  if (const char* why = internal::checkStrict(cwtBytes, envelope)) {
+    return reject(R::MalformedCbor, why);
+  }
+  internal::CborReader r(cwtBytes);
+  if (r.peekType() == internal::CborType::Tag) v.tag = r.readTag();
+  if (r.peekType() != internal::CborType::Array) {
+    return reject(R::BadStructure);
+  }
+  const size_t elements = r.readArrayHeader();
+  if (elements == 3) {
+    // COSE_Encrypt0: [protected, unprotected, ciphertext]; the ciphertext
+    // goes in `payload`.
+    encrypt0 = true;
+    if (r.peekType() != internal::CborType::Bytes) {
+      return reject(R::BadStructure);
+    }
+    v.prot = r.readBytes();
+    if (r.peekType() != internal::CborType::Map) {
+      return reject(R::BadStructure);
+    }
+    v.unprot = r.readRawItem();
+    if (r.peekType() != internal::CborType::Bytes) {
+      return reject(R::BadStructure);
+    }
+    v.payload = r.readBytes();
+    return checkHeadersZeroCopy(v.prot, v.unprot, v.alg);
+  }
+  if (elements != 4 || r.peekType() != internal::CborType::Bytes) {
+    return reject(R::BadStructure);
+  }
+  v.prot = r.readBytes();
+  if (r.peekType() != internal::CborType::Map) return reject(R::BadStructure);
+  v.unprot = r.readRawItem();
+  if (r.peekType() != internal::CborType::Bytes) {
+    return reject(R::BadStructure);
+  }
+  v.payload = r.readBytes();
+  if (r.peekType() != internal::CborType::Bytes) {
+    return reject(R::BadStructure);  // COSE_Sign is not handled here
+  }
+  v.signature = r.readBytes();
+  return checkHeadersZeroCopy(v.prot, v.unprot, v.alg);
+}
+
+// Algorithm checks come before any crypto, so a token naming another
+// algorithm costs no verification work.
+Reject verifyCoseView(const CoseView& v,
+                      const CryptographicAlgorithm& algorithm) {
+  using R = CwtRejection;
+  if (v.alg == 0) {
+    return reject(R::MissingAlgorithm,
+                  "Token missing required algorithm header");
+  }
+  if (v.alg != algorithm.algorithmId()) {
+    return reject(
+        R::AlgorithmMismatch,
+        "Token algorithm does not match provided verification algorithm");
+  }
+  const bool isMac = v.alg == ALG_HMAC256_256;
+  if (!isMac && v.alg != ALG_ES256 && v.alg != ALG_PS256) {
+    return reject(R::UnsupportedAlgorithm,
+                  "Unknown algorithm ID in token header");
+  }
+  if (v.tag.has_value() && *v.tag != (isMac ? 17u : 18u)) {
+    return reject(R::BadStructure);
+  }
+  const CoseToBeSigned tbs(isMac ? "MAC0" : "Signature1", v.prot, v.payload);
+  if (!algorithm.verifyParts(tbs.parts, v.signature)) {
+    return reject(R::BadSignature,
+                  isMac ? "COSE_Mac0 tag verification failed"
+                        : "COSE_Sign1 signature verification failed");
+  }
+  return {};
+}
+
+#ifdef CATAPULT_REFERENCE_DECODERS
 // CTA-5007-B `catnip` entry: RFC 9164 tagged address (52/54 bstr) or
 // prefix (52/54 [len, trimmed-bytes]), an ASN (uint), or an ASN range
 // ([lo, hi]). Prefixes must be canonical per RFC 9164 §4: no trailing zero
@@ -271,6 +568,7 @@ CatNipEntry decodeCatNipEntry(cbor_item_t* item) {
   }
   return CatNipEntry::prefix(tag, std::move(addr), static_cast<uint8_t>(len));
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
 // draft-ietf-moq-c4m decode ceilings for the `moqt` claim. Each bounds the
 // work a single token can make the relay do on every authorization.
@@ -282,6 +580,7 @@ constexpr size_t kMaxMoqtMatchBytes = 4096;
 // int64 overflow while admitting any plausible interval.
 constexpr double kMaxMoqtRevalSeconds = 4294967296.0;
 
+#ifdef CATAPULT_REFERENCE_DECODERS
 MoqtBytes bstrView(cbor_item_t* item) {
   if (!cbor_bytestring_is_definite(item)) {
     throw InvalidClaimValueError("MOQT match value must be definite-length");
@@ -459,6 +758,7 @@ std::chrono::milliseconds decodeMoqtReval(cbor_item_t* value) {
   throw InvalidClaimValueError(
       "'moqt-reval' must be a non-negative number of seconds");
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
 CborItemPtr buildClaimKey(int64_t id) {
   if (id >= 0) {
@@ -469,18 +769,12 @@ CborItemPtr buildClaimKey(int64_t id) {
 
 }  // namespace
 
-// RAII deleter implementations
-void CborItemDeleter::operator()(cbor_item_t* item) const noexcept {
-  if (item) {
-    cbor_decref(&item);
-  }
-}
-
-void CborBufferDeleter::operator()(unsigned char* buffer) const noexcept {
-  if (buffer) {
-    free(buffer);
-  }
-}
+// An optional-like claim value: encoded when present.
+template <typename T>
+concept CborEncodable = requires(T t) {
+  { t.has_value() } -> std::convertible_to<bool>;
+  { t.value() };
+};
 
 /**
  * @brief RAII CBOR map builder
@@ -1210,24 +1504,49 @@ class ClaimProcessor {
   static constexpr size_t kMaxClaimsPerSet = 40;
 };
 
-Cwt::Cwt(int64_t alg, const CatToken& token) : header(alg), payload(token) {}
+namespace {
 
-Cwt& Cwt::withKeyId(const std::string& kid) {
-  header.kid = kid;
-  return *this;
-}
+// The COSE messages catapult issues.
+enum class CoseMessage { Sign1, Sign, Mac0, Encrypt0 };
 
-Cwt& Cwt::addSignature(const CryptographicAlgorithm& algorithm,
-                       const std::vector<uint8_t>& signatureHeader) {
+// One COSE_Sign signature: its protected header and bytes.
+struct CoseSignature {
+  std::vector<uint8_t> protectedHeader;
+  std::vector<uint8_t> signature;
+  int64_t algorithmId;
+};
+
+// Builds the COSE message for issueCwt() and issueMultiSignedCwt(): the
+// protected header, the encoded claims and, for COSE_Sign, the signatures
+// added so far. Holds the claims by reference: it lives only as long as
+// one issue call.
+class CoseWriter {
+ public:
+  CoseWriter(CwtHeader h, const CatToken& claims)
+      : header(std::move(h)), payload(claims) {}
+
+  CoseWriter& addSignature(const CryptographicAlgorithm& algorithm);
+  std::vector<uint8_t> encodePayload() const;
+  std::vector<uint8_t> createCoseHeader() const;
+  std::vector<uint8_t> createCwt(CoseMessage mode,
+                                 const CryptographicAlgorithm& algorithm) const;
+
+  CwtHeader header;
+  const CatToken& payload;
+  std::vector<CoseSignature> signatures;
+};
+
+}  // namespace
+
+CoseWriter& CoseWriter::addSignature(const CryptographicAlgorithm& algorithm) {
   try {
     // Create payload and body header for signing
     auto payloadBytes = encodePayload();
     auto bodyHeader = createCoseHeader();
 
-    // Create signature-specific header or use empty one
-    std::vector<uint8_t> sigHeader = signatureHeader;
-    if (sigHeader.empty()) {
-      // Create minimal signature header with just algorithm
+    // Signature header: just the algorithm.
+    std::vector<uint8_t> sigHeader;
+    {
       auto headerMap = checkedCborItem(cbor_new_definite_map(1));
       auto alg_key = checkedCborItem(cbor_build_uint8(1));
       auto alg_val = buildAlgCborValue(algorithm.algorithmId());
@@ -1258,7 +1577,8 @@ Cwt& Cwt::addSignature(const CryptographicAlgorithm& algorithm,
     auto signatureBytes = algorithm.sign(signingInput);
 
     // Add to signatures array with algorithm ID
-    signatures.emplace_back(sigHeader, signatureBytes, algorithm.algorithmId());
+    signatures.push_back({std::move(sigHeader), std::move(signatureBytes),
+                          algorithm.algorithmId()});
 
     return *this;
 
@@ -1268,7 +1588,7 @@ Cwt& Cwt::addSignature(const CryptographicAlgorithm& algorithm,
   }
 }
 
-std::vector<uint8_t> Cwt::encodePayload() const {
+std::vector<uint8_t> CoseWriter::encodePayload() const {
   try {
     CborMapBuilder builder(ClaimProcessor<CatToken>::kMaxClaimsPerSet);
 
@@ -1322,11 +1642,14 @@ std::vector<uint8_t> Cwt::encodePayload() const {
   }
 }
 
+#ifdef CATAPULT_REFERENCE_DECODERS
 namespace {
 CatToken decodeClaimSet(cbor_item_t* item, size_t depth);
 }  // namespace
 
-CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
+// The libcbor-based claim decoder, kept as the reference the zero-copy
+// decoder is differentially tested against (claims_reference.hpp).
+CatToken internal::decodePayloadReference(std::span<const uint8_t> cborData) {
   // Strict load enforces empty/oversize rejection, definite-length forms,
   // no duplicate keys, no unrecognized tags, no trailing bytes, and the
   // per-token size cap. This is the primary CAT payload parse entry
@@ -1354,9 +1677,120 @@ CatToken Cwt::decodePayload(std::span<const uint8_t> cborData) {
   auto item = catapult::internal::loadStrict(cborData, kPayloadOptions);
   return decodeClaimSet(item.get(), 0);
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
+
+// The pools behind ClaimBuffers. Every buffer handed out is emptied first
+// (pop() clears it), and the decoder then fills it from the token being
+// read, so nothing of a recycled token reaches a new one.
+struct internal::TokenRecycler {
+  static constexpr size_t kMaxSpare = 32;         // buffers kept per pool
+  static constexpr size_t kMaxSpareBytes = 4096;  // larger ones are freed
+
+  std::vector<int64_t> keys;
+  std::vector<std::string> strings;
+  std::vector<std::vector<std::string>> lists;
+  std::vector<std::vector<uint8_t>> bytes;
+  std::vector<std::vector<uint64_t>> actions;
+  std::vector<std::vector<MoqtBinaryMatch>> fields;
+  std::vector<std::vector<MoqtScope>> scopes;
+
+  // Pools never grow past kMaxSpare, so recycling never allocates.
+  TokenRecycler() {
+    strings.reserve(kMaxSpare);
+    lists.reserve(kMaxSpare);
+    bytes.reserve(kMaxSpare);
+    actions.reserve(kMaxSpare);
+    fields.reserve(kMaxSpare);
+    scopes.reserve(kMaxSpare);
+  }
+
+  static TokenRecycler* of(ClaimBuffers& b) { return b.pools_.get(); }
+
+  template <typename T>
+  static T pop(std::vector<T>& pool) {
+    if (pool.empty()) return T{};
+    T x = std::move(pool.back());
+    pool.pop_back();
+    x.clear();
+    return x;
+  }
+
+  template <typename T>
+  static void give(std::vector<T>& pool, T&& x) {
+    if (pool.size() >= kMaxSpare ||
+        x.capacity() * sizeof(typename T::value_type) > kMaxSpareBytes) {
+      return;
+    }
+    x.clear();
+    pool.push_back(std::move(x));
+  }
+
+  std::string text(std::string_view v) {
+    std::string s = pop(strings);
+    s.assign(v);
+    return s;
+  }
+
+  std::vector<uint8_t> byteString(std::span<const uint8_t> b) {
+    std::vector<uint8_t> v = pop(bytes);
+    v.assign(b.begin(), b.end());
+    return v;
+  }
+
+  MoqtBinaryMatch match(BinaryMatchType t, MoqtBytes b) {
+    return MoqtBinaryMatch(t, b, pop(bytes));
+  }
+
+  MoqtClaims moqtClaims(size_t n_scopes) {
+    MoqtClaims c;
+    c.scopes_ = pop(scopes);
+    c.scopes_.reserve(n_scopes);
+    return c;
+  }
+
+  void take(CatToken& t) {
+    if (t.present_claim_keys.capacity() > keys.capacity() &&
+        t.present_claim_keys.capacity() * sizeof(int64_t) <= kMaxSpareBytes) {
+      keys = std::move(t.present_claim_keys);
+      keys.clear();
+    }
+    if (t.core.iss) give(strings, std::move(*t.core.iss));
+    if (t.informational.sub) give(strings, std::move(*t.informational.sub));
+    if (t.core.aud) {
+      for (auto& a : *t.core.aud) give(strings, std::move(a));
+      give(lists, std::move(*t.core.aud));
+    }
+    if (t.core.cti) give(bytes, std::move(*t.core.cti));
+    if (t.extended.moqt) {
+      for (auto& sc : t.extended.moqt->scopes_) {
+        give(actions, std::move(sc.actions_));
+        if (sc.namespace_) {
+          for (auto& f : sc.namespace_->fields_) {
+            give(bytes, std::move(f.pattern_));
+          }
+          give(fields, std::move(sc.namespace_->fields_));
+        }
+        if (sc.track_) give(bytes, std::move(sc.track_->pattern_));
+      }
+      give(scopes, std::move(t.extended.moqt->scopes_));
+    }
+  }
+};
+
+ClaimBuffers::ClaimBuffers()
+    : pools_(std::make_unique<internal::TokenRecycler>()) {}
+ClaimBuffers::~ClaimBuffers() = default;
+ClaimBuffers::ClaimBuffers(ClaimBuffers&&) noexcept = default;
+ClaimBuffers& ClaimBuffers::operator=(ClaimBuffers&&) noexcept = default;
+
+void ClaimBuffers::recycle(CatToken&& done) {
+  if (!pools_) pools_ = std::make_unique<internal::TokenRecycler>();
+  pools_->take(done);
+}
 
 namespace {
 
+#ifdef CATAPULT_REFERENCE_DECODERS
 // draft-lemmons-cose-composite-claims: `or` / `nor` / `and` carry an array
 // of claim sets. Each element is decoded with the same strict rules as the
 // top-level set, one level deeper.
@@ -1385,12 +1819,14 @@ std::unique_ptr<TypedCompositeClaim<Op>> decodeComposite(cbor_item_t* value,
   }
   return composite;
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
 [[noreturn]] void rejectNested(const char* claim) {
   throw InvalidClaimValueError(std::string("'") + claim +
                                "' is not permitted inside a composite claim");
 }
 
+#ifdef CATAPULT_REFERENCE_DECODERS
 CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
   if (!cbor_isa_map(item)) {
     throw InvalidTokenFormatError();
@@ -2291,10 +2727,1305 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
   }
   return token;
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
+
+// ---------------------------------------------------------------------------
+// Zero-copy claim decoding
+//
+// The decoders below mirror decodeClaimSet() and its helpers above, case for
+// case, but read the validated payload in place through ItemView instead of
+// a libcbor tree. They make the same accept/reject decisions and throw the
+// same exception types; tests/claims_decoder_diff.cpp and the
+// fuzz_claims_decoder target hold them to that against the libcbor version
+// (internal::decodePayloadReference).
+// ---------------------------------------------------------------------------
+
+// One complete CBOR item that internal::validateStrict() has accepted.
+class ItemView {
+ public:
+  ItemView() = default;
+  explicit ItemView(std::span<const uint8_t> raw) : raw_(raw) {}
+
+  std::span<const uint8_t> raw() const noexcept { return raw_; }
+  uint8_t major() const noexcept { return raw_[0] >> 5; }
+  bool isUint() const noexcept { return major() == 0; }
+  bool isNegint() const noexcept { return major() == 1; }
+  bool isBytes() const noexcept { return major() == 2; }
+  bool isText() const noexcept { return major() == 3; }
+  bool isArray() const noexcept { return major() == 4; }
+  bool isMap() const noexcept { return major() == 5; }
+  bool isTag() const noexcept { return major() == 6; }
+  /// A half, single or double float (libcbor: float_ctrl, not ctrl).
+  bool isFloat() const noexcept {
+    const uint8_t info = raw_[0] & 0x1f;
+    return major() == 7 && info >= 25 && info <= 27;
+  }
+  bool isNull() const noexcept { return raw_[0] == 0xf6; }
+  bool isBool() const noexcept { return raw_[0] == 0xf4 || raw_[0] == 0xf5; }
+  bool boolValue() const noexcept { return raw_[0] == 0xf5; }
+
+  /// Integer magnitude (as cbor_get_int), string length, element or pair
+  /// count, or tag number.
+  uint64_t arg() const {
+    const uint8_t info = raw_[0] & 0x1f;
+    if (info <= 23) return info;
+    const size_t n = info == 24 ? 1 : info == 25 ? 2 : info == 26 ? 4 : 8;
+    if (raw_.size() < 1 + n) throw InvalidCborError("Truncated CBOR head");
+    uint64_t v = 0;
+    for (size_t i = 1; i <= n; ++i) v = (v << 8) | raw_[i];
+    return v;
+  }
+  std::span<const uint8_t> bytes() const {
+    internal::CborReader r(raw_);
+    return r.readBytes();
+  }
+  std::string_view text() const {
+    internal::CborReader r(raw_);
+    return r.readText();
+  }
+  double floatValue() const {
+    internal::CborReader r(raw_);
+    return r.readFloat();
+  }
+  ItemView tagged() const {
+    internal::CborReader r(raw_);
+    (void)r.readTag();
+    return ItemView(r.readRawItem());
+  }
+
+ private:
+  std::span<const uint8_t> raw_;
+};
+
+// Walks the elements of an array, or the keys and values of a map,
+// alternating.
+class Children {
+ public:
+  explicit Children(ItemView container) : r_(container.raw()) {
+    count_ = container.isArray() ? r_.readArrayHeader() : r_.readMapHeader();
+  }
+  size_t count() const noexcept { return count_; }
+  ItemView next() { return ItemView(r_.readRawItem()); }
+
+ private:
+  internal::CborReader r_;
+  size_t count_ = 0;
+};
+
+// The first `n` elements of a small array (n <= N), like cbor_array_handle.
+template <size_t N>
+std::array<ItemView, N> elementsOf(ItemView array, size_t n) {
+  std::array<ItemView, N> out{};
+  Children c(array);
+  for (size_t i = 0; i < n && i < N; ++i) out[i] = c.next();
+  return out;
+}
+
+std::string_view textViewOf(ItemView v, std::string_view field,
+                            size_t max_bytes) {
+  const auto t = v.text();
+  if (t.size() > max_bytes) {
+    throw InvalidClaimValueError(std::string(field) +
+                                 " exceeds maximum length");
+  }
+  return t;
+}
+
+std::string textOf(ItemView v, std::string_view field, size_t max_bytes) {
+  return std::string(textViewOf(v, field, max_bytes));
+}
+
+std::span<const uint8_t> bytesViewOf(ItemView v, std::string_view field,
+                                     size_t max_bytes) {
+  const auto b = v.bytes();
+  if (b.size() > max_bytes) {
+    throw InvalidClaimValueError(std::string(field) +
+                                 " exceeds maximum length");
+  }
+  return b;
+}
+
+std::vector<uint8_t> bytesOf(ItemView v, std::string_view field,
+                             size_t max_bytes) {
+  const auto b = bytesViewOf(v, field, max_bytes);
+  return std::vector<uint8_t>(b.begin(), b.end());
+}
+
+bool decodeNumericDateV(ItemView value, bool round_up_on_fraction,
+                        int64_t& out) {
+  if (value.isUint()) {
+    const uint64_t raw = value.arg();
+    if (raw > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return false;
+    }
+    out = static_cast<int64_t>(raw);
+    return true;
+  }
+  if (value.isNegint()) {
+    const uint64_t magnitude = value.arg();
+    if (magnitude >
+        static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return false;
+    }
+    out = -static_cast<int64_t>(magnitude) - 1;
+    return true;
+  }
+  if (value.isFloat()) {
+    const double d = value.floatValue();
+    if (std::isnan(d) || std::isinf(d)) return false;
+    constexpr double kMax = 9223372036854774784.0;   // largest double < 2^63
+    constexpr double kMin = -9223372036854775808.0;  // exactly -2^63
+    if (d > kMax || d < kMin) return false;
+    const double rounded = round_up_on_fraction ? std::ceil(d) : std::floor(d);
+    out = static_cast<int64_t>(rounded);
+    return true;
+  }
+  return false;
+}
+
+bool decodeAlgV(ItemView value, int64_t& out) {
+  if (value.isUint()) {
+    const uint64_t raw = value.arg();
+    if (raw > static_cast<uint64_t>(kMaxCoseAlgId)) return false;
+    out = static_cast<int64_t>(raw);
+    return true;
+  }
+  if (value.isNegint()) {
+    const uint64_t magnitude = value.arg();
+    if (magnitude > static_cast<uint64_t>(-(kMinCoseAlgId + 1))) return false;
+    out = -static_cast<int64_t>(magnitude) - 1;
+    return true;
+  }
+  return false;
+}
+
+CatNipEntry decodeCatNipEntryV(ItemView item) {
+  auto asn = [](ItemView v) {
+    if (!v.isUint() || v.arg() > 0xFFFFFFFFull) {
+      throw InvalidClaimValueError("'catnip' ASN must be a 32-bit uint");
+    }
+    return static_cast<uint32_t>(v.arg());
+  };
+  if (item.isUint()) return CatNipEntry::asn(asn(item));
+  if (item.isArray()) {
+    if (item.arg() != 2) {
+      throw InvalidClaimValueError("'catnip' ASN range must be [lo, hi]");
+    }
+    const auto r = elementsOf<2>(item, 2);
+    const uint32_t lo = asn(r[0]);
+    const uint32_t hi = asn(r[1]);
+    if (lo > hi) throw InvalidClaimValueError("'catnip' ASN range is empty");
+    return CatNipEntry::asnRange(lo, hi);
+  }
+  if (!item.isTag()) {
+    throw InvalidClaimValueError("'catnip' entry has an unsupported type");
+  }
+  const uint64_t tag = item.arg();
+  if (tag != kRfc9164IPv4Tag && tag != kRfc9164IPv6Tag) {
+    throw InvalidClaimValueError(
+        "'catnip' entry uses an unrecognised tag (only RFC 9164 52/54)");
+  }
+  const size_t width =
+      tag == kRfc9164IPv4Tag ? kRfc9164IPv4Bytes : kRfc9164IPv6Bytes;
+  const ItemView inner = item.tagged();
+  if (inner.isBytes()) {
+    const auto d = inner.bytes();
+    if (d.size() != width) {
+      throw InvalidClaimValueError(
+          "'catnip' address length does not match its tag (RFC 9164 §3)");
+    }
+    return CatNipEntry{tag, std::vector<uint8_t>(d.begin(), d.end())};
+  }
+  if (!inner.isArray() || inner.arg() != 2) {
+    throw InvalidClaimValueError(
+        "'catnip' tagged item must be an address or [prefix-len, bytes]");
+  }
+  const auto pr = elementsOf<2>(inner, 2);
+  if (!pr[0].isUint() || !pr[1].isBytes()) {
+    throw InvalidClaimValueError("'catnip' prefix must be [uint, bstr]");
+  }
+  const uint64_t len = pr[0].arg();
+  const auto d = pr[1].bytes();
+  const size_t nbytes = d.size();
+  if (len > width * 8 || nbytes > (len + 7) / 8 ||
+      (nbytes > 0 && d[nbytes - 1] == 0)) {
+    throw InvalidClaimValueError("'catnip' prefix is not canonical (RFC 9164)");
+  }
+  std::vector<uint8_t> addr(width, 0);
+  std::copy(d.begin(), d.end(), addr.begin());
+  if (len % 8 != 0 && nbytes == (len + 7) / 8 &&
+      (addr[len / 8] & static_cast<uint8_t>(0xFF >> (len % 8))) != 0) {
+    throw InvalidClaimValueError(
+        "'catnip' prefix has bits set past its length");
+  }
+  return CatNipEntry::prefix(tag, std::move(addr), static_cast<uint8_t>(len));
+}
+
+MoqtBytes bstrViewV(ItemView item) {
+  const auto b = item.bytes();
+  if (b.size() > kMaxMoqtMatchBytes) {
+    throw InvalidClaimValueError("MOQT match value too long");
+  }
+  return b;
+}
+
+MoqtBinaryMatch parseMoqtBinaryMatchV(ItemView item,
+                                      internal::TokenRecycler* rc) {
+  auto make = [rc](BinaryMatchType t, MoqtBytes b) {
+    if (rc) return rc->match(t, b);
+    switch (t) {
+      case BinaryMatchType::PREFIX:
+        return MoqtBinaryMatch::prefix(b);
+      case BinaryMatchType::SUFFIX:
+        return MoqtBinaryMatch::suffix(b);
+      default:
+        return MoqtBinaryMatch::exact(b);
+    }
+  };
+  if (item.isBytes()) {
+    return make(BinaryMatchType::EXACT, bstrViewV(item));
+  }
+  if (item.isArray() && item.arg() == 2) {
+    const auto el = elementsOf<2>(item, 2);
+    if (!el[0].isUint() || !el[1].isBytes()) {
+      throw InvalidClaimValueError("MOQT match tuple must be [uint, bstr]");
+    }
+    switch (el[0].arg()) {
+      case 1:
+        return make(BinaryMatchType::PREFIX, bstrViewV(el[1]));
+      case 2:
+        return make(BinaryMatchType::SUFFIX, bstrViewV(el[1]));
+      default:
+        throw InvalidClaimValueError("MOQT match tuple has unknown type");
+    }
+  }
+  throw InvalidClaimValueError(
+      "MOQT match must be a byte string or [type, byte string]");
+}
+
+MoqtScope parseMoqtScopeV(ItemView scope, internal::TokenRecycler* rc) {
+  if (!scope.isArray()) {
+    throw InvalidClaimValueError("MOQT scope must be an array");
+  }
+  const size_t len = scope.arg();
+  if (len < 1 || len > 3) {
+    throw InvalidClaimValueError("MOQT scope must have 1 to 3 elements");
+  }
+  const auto el = elementsOf<3>(scope, len);
+
+  if (!el[0].isArray()) {
+    throw InvalidClaimValueError("MOQT scope actions must be an array");
+  }
+  const size_t n_actions = el[0].arg();
+  if (n_actions == 0 || n_actions > kMaxMoqtActionsPerScope) {
+    throw InvalidClaimValueError("MOQT scope action count out of range");
+  }
+  std::vector<uint64_t> actions =
+      rc ? rc->pop(rc->actions) : std::vector<uint64_t>{};
+  actions.reserve(n_actions);
+  Children acts(el[0]);
+  for (size_t i = 0; i < n_actions; ++i) {
+    const ItemView a = acts.next();
+    if (!a.isUint()) {
+      throw InvalidClaimValueError("MOQT action must be an unsigned integer");
+    }
+    // Unknown action codes are kept but never authorize anything.
+    actions.push_back(a.arg());
+  }
+
+  std::optional<MoqtNamespaceMatch> ns;
+  if (len >= 2) {
+    if (!el[1].isArray()) {
+      throw InvalidClaimValueError("MOQT namespace matches must be an array");
+    }
+    const size_t n_fields = el[1].arg();
+    if (n_fields == 0 || n_fields > kMaxMoqtNamespaceFields + 1) {
+      throw InvalidClaimValueError("MOQT namespace match count out of range");
+    }
+    std::vector<MoqtBinaryMatch> fields =
+        rc ? rc->pop(rc->fields) : std::vector<MoqtBinaryMatch>{};
+    fields.reserve(n_fields);
+    bool exact_length = false;
+    Children f(el[1]);
+    for (size_t i = 0; i < n_fields; ++i) {
+      const ItemView field = f.next();
+      if (field.isNull()) {
+        if (i + 1 != n_fields) {
+          throw InvalidClaimValueError(
+              "MOQT nil namespace match is only allowed as the last element");
+        }
+        exact_length = true;
+        continue;
+      }
+      fields.push_back(parseMoqtBinaryMatchV(field, rc));
+    }
+    if (fields.size() > kMaxMoqtNamespaceFields) {
+      throw InvalidClaimValueError("MOQT namespace match count out of range");
+    }
+    ns.emplace(std::move(fields), exact_length);
+  }
+
+  std::optional<MoqtBinaryMatch> track;
+  if (len == 3) {
+    track = parseMoqtBinaryMatchV(el[2], rc);
+  }
+  return MoqtScope(std::move(actions), std::move(ns), std::move(track));
+}
+
+void decodeMoqtClaimV(ItemView value, CatToken& token, bool top_level,
+                      internal::TokenRecycler* rc) {
+  if (!value.isMap()) {
+    throw InvalidClaimValueError("'moqt' must be a CBOR map");
+  }
+  Children pairs(value);
+  const size_t n = pairs.count();
+  std::optional<ItemView> scopes;
+  bool unrecognized = false;
+  for (size_t i = 0; i < n; ++i) {
+    const ItemView k = pairs.next();
+    const ItemView v = pairs.next();
+    if (k.isUint() && k.arg() == MOQT_SCOPES_KEY) {
+      scopes = v;
+    } else if (k.isUint() || k.isNegint()) {
+      unrecognized = true;
+    } else {
+      throw InvalidClaimValueError("'moqt' map keys must be integers");
+    }
+  }
+  if (unrecognized && top_level) {
+    throw InvalidClaimValueError(
+        "'moqt' claim carries a key this implementation does not recognize");
+  }
+  if (!scopes) {
+    throw InvalidClaimValueError("'moqt' claim is missing scopes (key 0)");
+  }
+  if (!scopes->isArray()) {
+    throw InvalidClaimValueError("'moqt' scopes must be an array");
+  }
+  const size_t n_scopes = scopes->arg();
+  if (n_scopes == 0 || n_scopes > kMaxMoqtScopes) {
+    throw InvalidClaimValueError("'moqt' scope count out of range");
+  }
+  auto claims = rc ? rc->moqtClaims(n_scopes) : MoqtClaims::create(n_scopes);
+  Children sc(*scopes);
+  for (size_t i = 0; i < n_scopes; ++i) {
+    claims.addScope(parseMoqtScopeV(sc.next(), rc));
+  }
+  if (unrecognized) {
+    claims.markUnrecognized();
+  }
+  token.extended.setMoqtClaims(std::move(claims));
+}
+
+std::chrono::milliseconds decodeMoqtRevalV(ItemView value) {
+  if (value.isUint()) {
+    const uint64_t v = value.arg();
+    if (static_cast<double>(v) > kMaxMoqtRevalSeconds) {
+      throw InvalidClaimValueError("'moqt-reval' is out of range");
+    }
+    return std::chrono::milliseconds(static_cast<int64_t>(v) * 1000);
+  }
+  if (value.isFloat()) {
+    const double seconds = value.floatValue();
+    if (!std::isfinite(seconds) || seconds < 0 ||
+        seconds > kMaxMoqtRevalSeconds) {
+      throw InvalidClaimValueError("'moqt-reval' is out of range");
+    }
+    const auto ms = static_cast<int64_t>(std::floor(seconds * 1000.0));
+    if (ms == 0 && seconds > 0) {
+      throw InvalidClaimValueError(
+          "'moqt-reval' is shorter than any supported revalidation interval");
+    }
+    return std::chrono::milliseconds(ms);
+  }
+  throw InvalidClaimValueError(
+      "'moqt-reval' must be a non-negative number of seconds");
+}
+
+// Payload options: token input rules plus the RFC 9164 catnip tags.
+const internal::StrictCborOptions& payloadOptions() {
+  static const internal::StrictCborOptions o = [] {
+    auto opts = internal::StrictCborOptions::signedTokenInput();
+    opts.allowed_tags = {kRfc9164IPv4Tag, kRfc9164IPv6Tag};
+    return opts;
+  }();
+  return o;
+}
+
+// A sub-item as a libcbor tree, for the two rare claims whose stored form
+// is defined by libcbor (catif/catr raw re-serialization, COSE_Key parsing).
+CborItemPtr loadSubItem(ItemView v) {
+  return internal::loadStrict(v.raw(), payloadOptions());
+}
+
+CatToken decodeClaimSetV(ItemView item, size_t depth,
+                         internal::TokenRecycler* rc = nullptr);
+
+template <CompositeOperator Op>
+std::unique_ptr<TypedCompositeClaim<Op>> decodeCompositeV(ItemView value,
+                                                          size_t depth) {
+  if (!value.isArray()) {
+    throw InvalidClaimValueError("composite claim value must be an array");
+  }
+  const size_t n = value.arg();
+  if (n == 0 || n > composite_constants::MAX_CLAIM_SETS_PER_COMPOSITE) {
+    throw InvalidClaimValueError("composite claim set count out of range");
+  }
+  if (depth + 1 > composite_constants::MAX_NESTING_DEPTH) {
+    throw InvalidClaimValueError("composite claim nesting too deep");
+  }
+  auto composite = std::make_unique<TypedCompositeClaim<Op>>();
+  composite->claims.reserve(n);
+  Children el(value);
+  for (size_t i = 0; i < n; ++i) {
+    const ItemView set = el.next();
+    if (!set.isMap()) {
+      throw InvalidClaimValueError("composite claim sets must be maps");
+    }
+    composite->claims.emplace_back(
+        std::make_unique<CatToken>(decodeClaimSetV(set, depth + 1)));
+  }
+  return composite;
+}
+
+CatToken decodeClaimSetV(ItemView item, size_t depth,
+                         internal::TokenRecycler* rc) {
+  if (!item.isMap()) {
+    throw InvalidTokenFormatError();
+  }
+  auto extract_string = [](ItemView v) {
+    return textOf(v, "String value", internal::kMaxClaimStringBytes);
+  };
+
+  // A recycled string when buffers were supplied, else a new one.
+  auto owned_string = [rc](ItemView v) {
+    const auto t =
+        textViewOf(v, "String value", internal::kMaxClaimStringBytes);
+    return rc ? rc->text(t) : std::string(t);
+  };
+
+  CatToken token;
+  Children pairs(item);
+  const size_t map_size = pairs.count();
+  if (map_size == 0) {
+    return token;
+  }
+  if (rc) token.present_claim_keys = std::exchange(rc->keys, {});
+  token.present_claim_keys.reserve(map_size);  // one allocation per token
+
+  for (size_t i = 0; i < map_size; i++) {
+    const ItemView key_item = pairs.next();
+    const ItemView value_item = pairs.next();
+
+    int64_t claim_id = 0;
+    if (key_item.isUint() || key_item.isNegint()) {
+      const uint64_t raw = key_item.arg();
+      if (raw > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+        throw InvalidTokenFormatError();
+      }
+      claim_id = key_item.isUint() ? static_cast<int64_t>(raw)
+                                   : -1 - static_cast<int64_t>(raw);
+    } else {
+      throw InvalidTokenFormatError();
+    }
+    if (claim_id == 0) {
+      throw InvalidTokenFormatError();
+    }
+    token.present_claim_keys.push_back(claim_id);
+
+    switch (claim_id) {
+      case CLAIM_ISS:
+        if (!value_item.isText()) {
+          throw InvalidClaimValueError("'iss' must be a text string");
+        }
+        token.core.iss = owned_string(value_item);
+        break;
+
+      case CLAIM_AUD:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'aud' must be an array");
+        }
+        {
+          const size_t array_size = value_item.arg();
+          constexpr size_t MAX_AUDIENCE_COUNT = 100;
+          if (array_size > MAX_AUDIENCE_COUNT) {
+            throw InvalidClaimValueError("Too many audience values");
+          }
+          std::vector<std::string> audiences =
+              rc ? rc->pop(rc->lists) : std::vector<std::string>{};
+          audiences.reserve(array_size);
+          Children el(value_item);
+          for (size_t j = 0; j < array_size; j++) {
+            const ItemView a = el.next();
+            if (!a.isText()) {
+              throw InvalidClaimValueError(
+                  "'aud' array entries must be text strings");
+            }
+            audiences.emplace_back(owned_string(a));
+          }
+          token.core.aud = std::move(audiences);
+        }
+        break;
+
+      case CLAIM_EXP: {
+        int64_t exp_val;
+        if (!decodeNumericDateV(value_item, /*round_up_on_fraction=*/false,
+                                exp_val)) {
+          throw InvalidClaimValueError(
+              "'exp' must be a NumericDate (uint, negint, or non-NaN float in "
+              "int64 range)");
+        }
+        token.core.exp = exp_val;
+        break;
+      }
+
+      case CLAIM_NBF: {
+        int64_t nbf_val;
+        if (!decodeNumericDateV(value_item, /*round_up_on_fraction=*/true,
+                                nbf_val)) {
+          throw InvalidClaimValueError(
+              "'nbf' must be a NumericDate (uint, negint, or non-NaN float in "
+              "int64 range)");
+        }
+        token.core.nbf = nbf_val;
+        break;
+      }
+
+      case CLAIM_CTI:
+        if (!value_item.isBytes()) {
+          throw InvalidClaimValueError("'cti' must be a byte string");
+        }
+        if (rc) {
+          token.core.cti = rc->byteString(
+              bytesViewOf(value_item, "'cti'", internal::kMaxClaimStringBytes));
+        } else {
+          token.core.cti =
+              bytesOf(value_item, "'cti'", internal::kMaxClaimStringBytes);
+        }
+        break;
+
+      case CLAIM_CATREPLAY:
+        if (depth > 0) rejectNested("catreplay");
+        if (!value_item.isUint()) {
+          throw InvalidClaimValueError(
+              "'catreplay' must be an unsigned integer mode");
+        }
+        {
+          const uint64_t mode = value_item.arg();
+          if (mode > std::numeric_limits<uint32_t>::max()) {
+            throw InvalidClaimValueError("'catreplay' mode exceeds uint32");
+          }
+          switch (mode) {
+            case 0:
+            case 1:
+            case 2:
+              token.cat.catreplay = static_cast<CatReplayMode>(mode);
+              break;
+            default:
+              throw InvalidClaimValueError("Unknown 'catreplay' mode");
+          }
+        }
+        break;
+
+      case CLAIM_CATPOR:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catpor' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          if (n < 2 || n > 3) {
+            throw InvalidClaimValueError(
+                "'catpor' array must have 2 or 3 elements");
+          }
+          const auto arr = elementsOf<3>(value_item, n);
+          CatProofOfPossession por;
+          if (!arr[0].isFloat()) {
+            throw InvalidClaimValueError(
+                "'catpor' probability must be a float");
+          }
+          por.probability = arr[0].floatValue();
+          if (!arr[1].isBytes()) {
+            throw InvalidClaimValueError(
+                "'catpor' identifier must be a byte string");
+          }
+          {
+            const auto id = arr[1].bytes();
+            por.identifier.assign(id.begin(), id.end());
+          }
+          if (n == 3) {
+            if (!arr[2].isUint()) {
+              throw InvalidClaimValueError(
+                  "'catpor' expiry must be an unsigned integer");
+            }
+            const uint64_t e = arr[2].arg();
+            if (e >
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+              throw InvalidClaimValueError("'catpor' expiry exceeds int64");
+            }
+            por.expiry = static_cast<int64_t>(e);
+          }
+          if (!por.is_valid()) {
+            throw InvalidClaimValueError(
+                "'catpor' probability out of [0,1] or empty identifier");
+          }
+          token.cat.catpor = std::move(por);
+        }
+        break;
+
+      case CLAIM_CATV:
+        if (!value_item.isUint()) {
+          throw InvalidClaimValueError("'catv' must be an unsigned integer");
+        }
+        {
+          const uint64_t v = value_item.arg();
+          if (v > std::numeric_limits<uint32_t>::max()) {
+            throw InvalidClaimValueError("'catv' exceeds uint32 range");
+          }
+          if (v != 1) {
+            throw InvalidClaimValueError(
+                "'catv' value is not a supported CAT version (only 1)");
+          }
+          token.cat.catv = static_cast<uint32_t>(v);
+        }
+        break;
+
+      case CLAIM_CATU:
+        if (!value_item.isMap()) {
+          throw InvalidClaimValueError("'catu' must be a CBOR map");
+        }
+        {
+          CatUriMatchMap catu;
+          Children u(value_item);
+          const size_t u_size = u.count();
+          if (u_size == 0) {
+            throw InvalidClaimValueError("'catu' must not be empty");
+          }
+          for (size_t k = 0; k < u_size; ++k) {
+            const ItemView lbl = u.next();
+            const ItemView entry = u.next();
+            int64_t label = 0;
+            if (lbl.isUint()) {
+              const uint64_t raw = lbl.arg();
+              if (raw >
+                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                throw InvalidClaimValueError(
+                    "'catu' component label exceeds int64 range");
+              }
+              label = static_cast<int64_t>(raw);
+            } else if (lbl.isNegint()) {
+              const uint64_t mag = lbl.arg();
+              if (mag >
+                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                throw InvalidClaimValueError(
+                    "'catu' negative label exceeds int64 range");
+              }
+              label = -static_cast<int64_t>(mag) - 1;
+            } else {
+              throw InvalidClaimValueError(
+                  "'catu' component label must be an integer");
+            }
+            if (!entry.isMap() || entry.arg() != 1) {
+              throw InvalidClaimValueError(
+                  "'catu' component must be a single-entry match map");
+            }
+            Children mp(entry);
+            const ItemView mkey = mp.next();
+            const ItemView mval = mp.next();
+            if (!mkey.isUint()) {
+              throw InvalidClaimValueError(
+                  "'catu' match type must be an unsigned integer");
+            }
+            const uint64_t type_u = mkey.arg();
+            if (type_u > 6) {
+              throw InvalidClaimValueError("'catu' unknown match type");
+            }
+            UriComponentMatch match;
+            match.type = static_cast<UriMatchType>(type_u);
+            const bool hashed = match.type == UriMatchType::SHA256 ||
+                                match.type == UriMatchType::SHA512_256;
+            if (hashed) {
+              if (!mval.isBytes()) {
+                throw InvalidClaimValueError(
+                    "'catu' hash match value must be a byte string");
+              }
+              match.value =
+                  bytesOf(mval, "'catu' value", internal::kMaxClaimStringBytes);
+            } else {
+              if (!mval.isText()) {
+                throw InvalidClaimValueError(
+                    "'catu' match value must be a text string");
+              }
+              const std::string v = extract_string(mval);
+              match.value.assign(v.begin(), v.end());
+            }
+            catu.components.emplace(label, std::move(match));
+          }
+          token.cat.catu = std::move(catu);
+        }
+        break;
+
+      case CLAIM_CATM:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catm' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_METHODS = 32;
+          if (n == 0) {
+            throw InvalidClaimValueError("'catm' must not be empty");
+          }
+          if (n > MAX_METHODS) {
+            throw InvalidClaimValueError("Too many 'catm' entries");
+          }
+          std::vector<std::string> methods;
+          methods.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView m = el.next();
+            if (!m.isText()) {
+              throw InvalidClaimValueError(
+                  "'catm' entries must be text strings");
+            }
+            methods.emplace_back(extract_string(m));
+          }
+          token.cat.catm = std::move(methods);
+        }
+        break;
+
+      case CLAIM_CATALPN:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catalpn' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_ALPN = 32;
+          if (n == 0) {
+            throw InvalidClaimValueError("'catalpn' must not be empty");
+          }
+          if (n > MAX_ALPN) {
+            throw InvalidClaimValueError("Too many 'catalpn' entries");
+          }
+          std::vector<std::vector<uint8_t>> alpn;
+          alpn.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView a = el.next();
+            if (!a.isBytes()) {
+              throw InvalidClaimValueError(
+                  "'catalpn' entries must be byte strings");
+            }
+            const auto b = a.bytes();
+            alpn.emplace_back(b.begin(), b.end());
+          }
+          token.cat.catalpn = std::move(alpn);
+        }
+        break;
+
+      case CLAIM_CATH:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'cath' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_HDRS = 32;
+          if (n == 0) {
+            throw InvalidClaimValueError("'cath' must not be empty");
+          }
+          if (n > MAX_HDRS) {
+            throw InvalidClaimValueError("Too many 'cath' entries");
+          }
+          CatHostHeaderMatchList cath;
+          cath.entries.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView e = el.next();
+            if (!e.isArray() || e.arg() != 2) {
+              throw InvalidClaimValueError(
+                  "'cath' entry must be [name, [type, value]]");
+            }
+            const auto pair = elementsOf<2>(e, 2);
+            if (!pair[0].isText()) {
+              throw InvalidClaimValueError(
+                  "'cath' header name must be a text string");
+            }
+            if (!pair[1].isArray() || pair[1].arg() != 2) {
+              throw InvalidClaimValueError(
+                  "'cath' match must be [type, value]");
+            }
+            const auto m = elementsOf<2>(pair[1], 2);
+            if (!m[0].isUint()) {
+              throw InvalidClaimValueError("'cath' match type must be uint");
+            }
+            const uint64_t type_u = m[0].arg();
+            if (type_u > 6) {
+              throw InvalidClaimValueError("'cath' unknown match type");
+            }
+            if (!m[1].isBytes()) {
+              throw InvalidClaimValueError(
+                  "'cath' match value must be a byte string");
+            }
+            CatHeaderMatch hm;
+            hm.name = extract_string(pair[0]);
+            hm.match.type = static_cast<UriMatchType>(type_u);
+            const auto mv = m[1].bytes();
+            hm.match.value.assign(mv.begin(), mv.end());
+            cath.entries.push_back(std::move(hm));
+          }
+          token.cat.cath = std::move(cath);
+        }
+        break;
+
+      case CLAIM_CATNIP:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catnip' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_NIPS = 32;
+          if (n == 0) {
+            throw InvalidClaimValueError("'catnip' must not be empty");
+          }
+          if (n > MAX_NIPS) {
+            throw InvalidClaimValueError("Too many 'catnip' entries");
+          }
+          std::vector<CatNipEntry> nips;
+          nips.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            nips.push_back(decodeCatNipEntryV(el.next()));
+          }
+          token.cat.catnip = std::move(nips);
+        }
+        break;
+
+      case CLAIM_CATGEOISO3166:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catgeoiso3166' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_ISO = 250;
+          if (n == 0) {
+            throw InvalidClaimValueError("'catgeoiso3166' must not be empty");
+          }
+          if (n > MAX_ISO) {
+            throw InvalidClaimValueError("Too many 'catgeoiso3166' entries");
+          }
+          std::vector<std::string> codes;
+          codes.reserve(n);
+          auto check_iso_shape = [](const std::string& s) {
+            const size_t len = s.size();
+            if (len == 2) {
+              for (char c : s) {
+                if (c < 'A' || c > 'Z') return false;
+              }
+              return true;
+            }
+            if (len == 3) {
+              bool all_alpha = true;
+              bool all_digit = true;
+              for (char c : s) {
+                if (c < 'A' || c > 'Z') all_alpha = false;
+                if (c < '0' || c > '9') all_digit = false;
+              }
+              return all_alpha || all_digit;
+            }
+            return false;
+          };
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView c = el.next();
+            if (!c.isText()) {
+              throw InvalidClaimValueError(
+                  "'catgeoiso3166' entries must be text strings");
+            }
+            std::string code = extract_string(c);
+            if (!check_iso_shape(code)) {
+              throw InvalidClaimValueError(
+                  "'catgeoiso3166' entry is not a well-formed ISO 3166 code "
+                  "(expected 2 uppercase, 3 uppercase, or 3 digits)");
+            }
+            codes.emplace_back(std::move(code));
+          }
+          token.cat.catgeoiso3166 = std::move(codes);
+        }
+        break;
+
+      case CLAIM_CATGEOCOORD:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catgeocoord' must be an array");
+        }
+        {
+          const size_t zones = value_item.arg();
+          constexpr size_t kMaxGeoZones = 64;
+          if (zones == 0 || zones > kMaxGeoZones) {
+            throw InvalidClaimValueError(
+                "'catgeocoord' zone count out of range");
+          }
+          auto read_number = [](ItemView it) -> double {
+            if (it.isUint()) return static_cast<double>(it.arg());
+            if (it.isNegint()) {
+              return -1.0 - static_cast<double>(it.arg());
+            }
+            if (it.isFloat()) {
+              return it.floatValue();
+            }
+            throw InvalidClaimValueError(
+                "'catgeocoord' values must be numbers");
+          };
+          std::vector<GeoCoordinate> list;
+          list.reserve(zones);
+          Children zs(value_item);
+          for (size_t z = 0; z < zones; ++z) {
+            const ItemView zone = zs.next();
+            if (!zone.isArray() || zone.arg() < 2 || zone.arg() > 3) {
+              throw InvalidClaimValueError(
+                  "'catgeocoord' zone must be [lat, lon, ?radius]");
+            }
+            const auto arr = elementsOf<3>(zone, zone.arg());
+            std::optional<double> radius;
+            if (zone.arg() == 3) radius = read_number(arr[2]);
+            auto coord = GeoCoordinate::createSafe(read_number(arr[0]),
+                                                   read_number(arr[1]), radius);
+            if (!coord.has_value()) {
+              throw InvalidClaimValueError("'catgeocoord' out of range");
+            }
+            list.push_back(*coord);
+          }
+          token.cat.catgeocoord = std::move(list);
+        }
+        break;
+
+      case CLAIM_GEOHASH:
+        if (value_item.isText()) {
+          token.cat.geohash = GeohashClaimValue(extract_string(value_item));
+        } else if (value_item.isArray()) {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_GEOHASH = 32;
+          if (n > MAX_GEOHASH) {
+            throw InvalidClaimValueError("Too many 'geohash' entries");
+          }
+          std::vector<std::string> hashes;
+          hashes.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView h = el.next();
+            if (!h.isText()) {
+              throw InvalidClaimValueError(
+                  "'geohash' array entries must be text strings");
+            }
+            hashes.emplace_back(extract_string(h));
+          }
+          token.cat.geohash = GeohashClaimValue(std::move(hashes));
+        } else {
+          throw InvalidClaimValueError(
+              "'geohash' must be a text string or array of strings");
+        }
+        break;
+
+      case CLAIM_CATGEOALT:
+        if (!value_item.isArray()) {
+          throw InvalidClaimValueError("'catgeoalt' must be an array");
+        }
+        {
+          const size_t n = value_item.arg();
+          if (n < 1 || n > 2) {
+            throw InvalidClaimValueError(
+                "'catgeoalt' must have 1 or 2 elements");
+          }
+          const auto arr = elementsOf<2>(value_item, n);
+          auto read_int32 = [](ItemView it) -> int32_t {
+            if (it.isUint()) {
+              const uint64_t v = it.arg();
+              if (v >
+                  static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                throw InvalidClaimValueError(
+                    "'catgeoalt' int exceeds int32 range");
+              }
+              return static_cast<int32_t>(v);
+            }
+            if (it.isNegint()) {
+              const uint64_t mag = it.arg();
+              if (mag >
+                  static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+                throw InvalidClaimValueError(
+                    "'catgeoalt' negint exceeds int32 range");
+              }
+              return -static_cast<int32_t>(mag) - 1;
+            }
+            throw InvalidClaimValueError(
+                "'catgeoalt' element must be an integer");
+          };
+          GeoAltitude alt;
+          alt.altitude = read_int32(arr[0]);
+          if (n == 2) {
+            alt.deviation = read_int32(arr[1]);
+          }
+          token.cat.catgeoalt = alt;
+        }
+        break;
+
+      case CLAIM_CATTPK:
+        if (!value_item.isBytes()) {
+          throw InvalidClaimValueError("'cattpk' must be a byte string");
+        }
+        token.cat.cattpk =
+            bytesOf(value_item, "'cattpk'", internal::kMaxClaimStringBytes);
+        break;
+
+      case CLAIM_SUB:
+        if (!value_item.isText()) {
+          throw InvalidClaimValueError("'sub' must be a text string");
+        }
+        token.informational.sub = owned_string(value_item);
+        break;
+
+      case CLAIM_IAT: {
+        int64_t iat_val;
+        if (!decodeNumericDateV(value_item, /*round_up_on_fraction=*/false,
+                                iat_val)) {
+          throw InvalidClaimValueError(
+              "'iat' must be a NumericDate (uint, negint, or non-NaN float in "
+              "int64 range)");
+        }
+        token.informational.iat = iat_val;
+        break;
+      }
+
+      case CLAIM_CATIFDATA:
+        if (value_item.isText()) {
+          token.informational.catifdata = CatIfData(extract_string(value_item));
+        } else if (value_item.isArray()) {
+          const size_t n = value_item.arg();
+          constexpr size_t MAX_IFDATA = 32;
+          if (n > MAX_IFDATA) {
+            throw InvalidClaimValueError("Too many 'catifdata' entries");
+          }
+          std::vector<std::string> vals;
+          vals.reserve(n);
+          Children el(value_item);
+          for (size_t j = 0; j < n; ++j) {
+            const ItemView v = el.next();
+            if (!v.isText()) {
+              throw InvalidClaimValueError(
+                  "'catifdata' array entries must be text strings");
+            }
+            vals.emplace_back(extract_string(v));
+          }
+          token.informational.catifdata = CatIfData(std::move(vals));
+        } else {
+          throw InvalidClaimValueError(
+              "'catifdata' must be a text string or array of strings");
+        }
+        break;
+
+      case CLAIM_CNF:
+        if (depth > 0) rejectNested("cnf");
+        if (!value_item.isMap()) {
+          throw InvalidClaimValueError("'cnf' must be a CBOR map");
+        }
+        {
+          CatConfirmation cnf;
+          Children cp(value_item);
+          const size_t cnf_size = cp.count();
+          if (cnf_size == 0) {
+            throw InvalidClaimValueError("'cnf' must not be empty");
+          }
+          auto thumbprint = [](ItemView v, const char* name) {
+            if (!v.isBytes() || v.arg() != 32) {
+              throw InvalidClaimValueError(std::string("'cnf' ") + name +
+                                           " must be a 32-byte SHA-256 value");
+            }
+            const auto d = v.bytes();
+            return std::vector<uint8_t>(d.begin(), d.end());
+          };
+          for (size_t k = 0; k < cnf_size; ++k) {
+            const ItemView lbl = cp.next();
+            const ItemView val = cp.next();
+            if (!lbl.isUint()) {
+              throw InvalidClaimValueError(
+                  "'cnf' carries an unsupported confirmation method");
+            }
+            switch (lbl.arg()) {
+              case cnf_labels::CKT:
+                cnf.ckt = thumbprint(val, "ckt");
+                break;
+              case cnf_labels::JKT:
+                cnf.jkt = thumbprint(val, "jkt");
+                break;
+              case cnf_labels::KID:
+                if (!val.isBytes()) {
+                  throw InvalidClaimValueError(
+                      "'cnf' kid must be a byte string");
+                }
+                cnf.kid = bytesOf(val, "'cnf' kid", 256);
+                break;
+              case cnf_labels::COSE_KEY: {
+                // Rare path: parse through libcbor exactly as the reference
+                // decoder does, then keep the canonical encoding.
+                const auto loaded = loadSubItem(val);
+                const auto key = CosePublicKey::fromItem(loaded.get());
+                cnf.cose_key = key.encode();
+                break;
+              }
+              default:
+                throw InvalidClaimValueError(
+                    "'cnf' carries an unsupported confirmation method");
+            }
+          }
+          token.dpop.cnf = std::move(cnf);
+        }
+        break;
+
+      case CLAIM_CATDPOP:
+        if (depth > 0) rejectNested("catdpop");
+        if (!value_item.isMap()) {
+          throw InvalidClaimValueError("'catdpop' must be a CBOR map");
+        }
+        {
+          constexpr int64_t kCrit = -1;
+          constexpr int64_t kWindow = 0;
+          constexpr int64_t kJti = 1;
+          CatDpopSettings settings;
+          Children dp(value_item);
+          const size_t dp_size = dp.count();
+          for (size_t k = 0; k < dp_size; ++k) {
+            const ItemView key = dp.next();
+            const ItemView val = dp.next();
+            int64_t label = 0;
+            if (!decodeAlgV(key, label)) {
+              throw InvalidClaimValueError("'catdpop' keys must be integers");
+            }
+            if (label == kWindow) {
+              if (!val.isUint() || val.arg() == 0 ||
+                  val.arg() > static_cast<uint64_t>(
+                                  std::numeric_limits<int64_t>::max())) {
+                throw InvalidClaimValueError(
+                    "'catdpop' window must be a positive integer");
+              }
+              settings.window_seconds = static_cast<int64_t>(val.arg());
+            } else if (label == kJti) {
+              if (val.isUint() && val.arg() <= 1) {
+                settings.honor_jti = val.arg() == 1;
+              } else if (val.isBool()) {
+                settings.honor_jti = val.boolValue();
+              } else {
+                throw InvalidClaimValueError("'catdpop' jti must be 0 or 1");
+              }
+            } else if (label == kCrit) {
+              if (!val.isArray() || val.arg() == 0) {
+                throw InvalidClaimValueError(
+                    "'catdpop' crit must be a non-empty array");
+              }
+              std::vector<int64_t> crit;
+              Children c(val);
+              for (size_t ci = 0; ci < c.count(); ++ci) {
+                int64_t ck = 0;
+                if (!decodeAlgV(c.next(), ck) || ck == kCrit || ck == kWindow ||
+                    ck == kJti) {
+                  throw InvalidClaimValueError(
+                      "'catdpop' crit must list extension keys only");
+                }
+                crit.push_back(ck);
+              }
+              settings.crit = std::move(crit);
+            }
+          }
+          if (settings.crit && !settings.crit->empty()) {
+            throw InvalidClaimValueError(
+                "'catdpop' marks an unsupported setting as critical");
+          }
+          token.dpop.catdpop = std::move(settings);
+        }
+        break;
+
+      case CLAIM_CATIF:
+      case CLAIM_CATR:
+        if (!value_item.isMap() && !value_item.isBytes()) {
+          throw InvalidClaimValueError(
+              "'catif'/'catr' must be a CBOR map or byte string");
+        }
+        {
+          // Rare path: store libcbor's re-serialization, exactly as the
+          // reference decoder does (it can differ from the wire bytes, e.g.
+          // for integers in wider heads than needed).
+          const auto loaded = loadSubItem(value_item);
+          unsigned char* buf = nullptr;
+          size_t buf_size = 0;
+          const size_t len =
+              cbor_serialize_alloc(loaded.get(), &buf, &buf_size);
+          if (len == 0) {
+            if (buf) free(buf);
+            throw InvalidCborError("Failed to serialize catif/catr");
+          }
+          CatRequestDirective dir;
+          dir.raw.assign(buf, buf + len);
+          free(buf);
+          if (claim_id == CLAIM_CATIF) {
+            token.request.catif = std::move(dir);
+          } else {
+            token.request.catr = std::move(dir);
+          }
+        }
+        break;
+
+      case CLAIM_MOQT:
+        decodeMoqtClaimV(value_item, token, depth == 0, rc);
+        break;
+
+      case CLAIM_MOQT_REVAL:
+        if (depth > 0) rejectNested("moqt-reval");
+        token.extended.moqt_reval = decodeMoqtRevalV(value_item);
+        break;
+
+      case CLAIM_OR:
+        token.composite.orClaim =
+            decodeCompositeV<CompositeOperator::OR>(value_item, depth);
+        break;
+
+      case CLAIM_NOR:
+        token.composite.norClaim =
+            decodeCompositeV<CompositeOperator::NOR>(value_item, depth);
+        break;
+
+      case CLAIM_AND:
+        token.composite.andClaim =
+            decodeCompositeV<CompositeOperator::AND>(value_item, depth);
+        break;
+
+      default:
+        // Unknown / unregistered claim ids are ignored (CTA-5007-B §4.5).
+        CAT_LOG_DEBUG("Ignoring unregistered CAT claim id: {}", claim_id);
+        token.unrecognized_claim_keys.push_back(claim_id);
+        break;
+    }
+  }
+
+  if (token.dpop.catdpop && !token.dpop.cnf) {
+    throw InvalidClaimValueError("'catdpop' requires a 'cnf' claim");
+  }
+  return token;
+}
 
 }  // namespace
 
-std::vector<uint8_t> Cwt::createCoseHeader() const {
+CatToken decodeClaims(std::span<const uint8_t> cborData) {
+  // One allocation-free strict pass over the payload (definite lengths, no
+  // duplicate keys, only the RFC 9164 catnip tags 52/54, no trailing bytes,
+  // size and depth caps), then the claims are read in place: nothing is
+  // copied except into the decoded token's own fields.
+  internal::validateStrict(cborData, payloadOptions());
+  return decodeClaimSetV(ItemView(cborData), 0);
+}
+
+CatToken decodeClaims(std::span<const uint8_t> cborData,
+                      ClaimBuffers& buffers) {
+  internal::validateStrict(cborData, payloadOptions());
+  return decodeClaimSetV(ItemView(cborData), 0,
+                         internal::TokenRecycler::of(buffers));
+}
+
+std::vector<uint8_t> CoseWriter::createCoseHeader() const {
   try {
     // Create COSE header map manually
     size_t header_fields = 1;  // alg is required
@@ -2356,8 +4087,8 @@ std::vector<uint8_t> Cwt::createCoseHeader() const {
   }
 }
 
-std::vector<uint8_t> Cwt::createCwt(
-    CwtMode mode, const CryptographicAlgorithm& algorithm) const {
+std::vector<uint8_t> CoseWriter::createCwt(
+    CoseMessage mode, const CryptographicAlgorithm& algorithm) const {
   try {
     CAT_LOG_DEBUG("Creating CWT with mode {}", static_cast<int>(mode));
 
@@ -2373,13 +4104,13 @@ std::vector<uint8_t> Cwt::createCwt(
     std::vector<uint8_t> iv;
 
     switch (mode) {
-      case CwtMode::Signed: {
+      case CoseMessage::Sign1: {
         // Use COSE_Sign1 Sig_structure (RFC 8152 §4.4).
         auto signingInput = createCoseSign1Input(coseHeader, payloadBytes);
         signatureBytes = algorithm.sign(signingInput);
         break;
       }
-      case CwtMode::MACed: {
+      case CoseMessage::Mac0: {
         // Use COSE_Mac0 MAC_structure (RFC 8152 §6.3). Previously this path
         // reused the "Signature1" context, which is non-conformant and
         // opens the door to cross-context tag confusion.
@@ -2387,7 +4118,7 @@ std::vector<uint8_t> Cwt::createCwt(
         signatureBytes = algorithm.sign(macInput);
         break;
       }
-      case CwtMode::MultiSigned:
+      case CoseMessage::Sign:
         // For COSE_Sign, signatures should already be added via addSignature()
         if (signatures.empty()) {
           throw CryptoError(
@@ -2395,7 +4126,7 @@ std::vector<uint8_t> Cwt::createCwt(
               "first.");
         }
         break;
-      case CwtMode::Encrypted:
+      case CoseMessage::Encrypt0:
         if (!algorithm.supportsEncryption()) {
           throw CryptoError("Algorithm does not support encryption");
         }
@@ -2424,7 +4155,7 @@ std::vector<uint8_t> Cwt::createCwt(
     // Step 5: Create COSE structure based on mode
     CborItemPtr coseStructure;
 
-    if (mode == CwtMode::MultiSigned) {
+    if (mode == CoseMessage::Sign) {
       // For COSE_Sign: [protected_header, unprotected_header, payload,
       // signatures_array]
       coseStructure = checkedCborItem(cbor_new_definite_array(4));
@@ -2489,7 +4220,7 @@ std::vector<uint8_t> Cwt::createCwt(
         throw InvalidCborError(
             "Failed to add signatures array to COSE_Sign structure");
       }
-    } else if (mode == CwtMode::Encrypted) {
+    } else if (mode == CoseMessage::Encrypt0) {
       // For COSE_Encrypt0: [protected_header, unprotected_header, ciphertext]
       coseStructure = checkedCborItem(cbor_new_definite_array(3));
 
@@ -2564,16 +4295,16 @@ std::vector<uint8_t> Cwt::createCwt(
     {
       uint64_t coseTag = 0;
       switch (mode) {
-        case CwtMode::Signed:
+        case CoseMessage::Sign1:
           coseTag = 18;  // COSE_Sign1
           break;
-        case CwtMode::MACed:
+        case CoseMessage::Mac0:
           coseTag = 17;  // COSE_Mac0
           break;
-        case CwtMode::MultiSigned:
+        case CoseMessage::Sign:
           coseTag = 98;  // COSE_Sign
           break;
-        case CwtMode::Encrypted:
+        case CoseMessage::Encrypt0:
           coseTag = 16;  // COSE_Encrypt0
           break;
       }
@@ -2605,17 +4336,12 @@ std::vector<uint8_t> Cwt::createCwt(
   }
 }
 
-std::string Cwt::createCwtBase64(
-    CwtMode mode, const CryptographicAlgorithm& algorithm) const {
-  auto cwtBytes = createCwt(mode, algorithm);
-  return base64UrlEncode(cwtBytes);
-}
-
-CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes) {
+#ifdef CATAPULT_REFERENCE_DECODERS
+CwtHeader internal::decodeHeaderReference(std::span<const uint8_t> cwtBytes) {
   // Outer COSE envelope: strict loader with tag 16/17/18 whitelisted. The
   // helper enforces size, definite-length, duplicate-key, trailing-bytes,
   // and nesting-depth policy uniformly across every COSE-parse entry
-  // point (see also validateCwt, validateMultiSignedCwt, DpopProof).
+  // point (see also MultiSignedCwtVerifier, DpopProof).
   auto env = catapult::internal::loadStrictCoseEnvelope(
       cwtBytes, singleRecipientEnvelope());
   CborItemPtr coseItem = std::move(env.item);
@@ -2694,341 +4420,23 @@ CwtHeader Cwt::decodeHeader(std::span<const uint8_t> cwtBytes) {
     }
   }
 
-  CwtHeader header(algId);
+  CwtHeader header;
+  header.alg = algId;
   header.kid = std::move(kid);
   header.typ = std::move(typ);
   return header;
 }
+#endif  // CATAPULT_REFERENCE_DECODERS
 
-Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
-                     const CryptographicAlgorithm& algorithm) {
-  try {
-    CAT_LOG_DEBUG("Validating CWT token of {} bytes", cwtBytes.size());
+namespace {
 
-    // Outer COSE envelope: strict loader with the RFC 8152 single-
-    // recipient tags whitelisted. This is the single strict-CBOR
-    // boundary for the outer body — no ad-hoc raw parse remains. If the
-    // producer emitted a tag, it must be 16 (COSE_Encrypt0), 17
-    // (COSE_Mac0), or 18 (COSE_Sign1); anything else is rejected before
-    // we spend any crypto.
-    auto env = catapult::internal::loadStrictCoseEnvelope(
-        cwtBytes, singleRecipientEnvelope());
-    CborItemPtr coseItem = std::move(env.item);
-    std::optional<uint64_t> coseTag = env.tag;
-
-    if (!cbor_isa_array(coseItem.get())) {
-      throw InvalidTokenFormatError();
-    }
-
-    // Step 3: Handle different COSE structures. Wire bytes are kept as spans
-    // into the CBOR DOM so we do not allocate a fresh vector per request just
-    // to hand them to a helper that copies again. Only the AEAD-decrypted
-    // plaintext needs to be owned; everything else lives in `coseItem`.
-    std::span<const uint8_t> protectedHeaderBytes;
-    std::span<const uint8_t> payloadBytes;
-    std::vector<uint8_t> decryptedPayload;
-    bool isMultiSigned = false;
-    std::vector<CoseSignature> validatedSignatures;
-
-    size_t arraySize = cbor_array_size(coseItem.get());
-
-    if (arraySize == 3) {
-      // COSE_Encrypt0: [protected_header, unprotected_header, ciphertext]
-      // If a tag is present it must be 16 (COSE_Encrypt0). RFC 8152 §2:
-      // the tag identifies the message type, so an Encrypt0-shaped body
-      // labelled as Sign1 (18) or Mac0 (17) is not a well-formed COSE
-      // structure and must be rejected before we spend any crypto on it.
-      if (coseTag.has_value() && *coseTag != 16) {
-        throw InvalidTokenFormatError();
-      }
-      if (!algorithm.supportsEncryption()) {
-        throw CryptoError(
-            "Algorithm does not support decryption for COSE_Encrypt0");
-      }
-
-      cbor_item_t** coseArray = cbor_array_handle(coseItem.get());
-      if (!coseArray) {
-        throw InvalidTokenFormatError();
-      }
-
-      // Protected header (bytestring)
-      if (!cbor_isa_bytestring(coseArray[0])) {
-        throw InvalidTokenFormatError();
-      }
-      protectedHeaderBytes =
-          std::span<const uint8_t>(cbor_bytestring_handle(coseArray[0]),
-                                   cbor_bytestring_length(coseArray[0]));
-
-      checkCoseHeaderBuckets(protectedHeaderBytes, coseArray[1]);
-
-      // Extract IV from unprotected header (map)
-
-      std::span<const uint8_t> iv;
-      struct cbor_pair* pairs = cbor_map_handle(coseArray[1]);
-      size_t map_size = cbor_map_size(coseArray[1]);
-
-      for (size_t i = 0; i < map_size; i++) {
-        if (cbor_isa_uint(pairs[i].key) &&
-            cbor_get_int(pairs[i].key) == 5) {  // IV label
-          if (cbor_isa_bytestring(pairs[i].value)) {
-            iv = std::span<const uint8_t>(
-                cbor_bytestring_handle(pairs[i].value),
-                cbor_bytestring_length(pairs[i].value));
-            break;
-          }
-        }
-      }
-
-      if (iv.empty()) {
-        throw InvalidTokenFormatError();
-      }
-
-      // Ciphertext (bytestring)
-      if (!cbor_isa_bytestring(coseArray[2])) {
-        throw InvalidTokenFormatError();
-      }
-      std::span<const uint8_t> ciphertext(cbor_bytestring_handle(coseArray[2]),
-                                          cbor_bytestring_length(coseArray[2]));
-
-      // Decrypt with Enc_structure as AAD to authenticate the protected
-      // header (RFC 8152 §5.3). Producers built after this change will
-      // include the AAD; producers that did not will fail this tag check,
-      // which is the intended outcome — accepting them would silently
-      // drop protected-header authentication.
-      auto encAad = createCoseEncrypt0Aad(protectedHeaderBytes);
-      decryptedPayload = algorithm.decrypt(ciphertext, iv, encAad);
-      payloadBytes = decryptedPayload;
-
-    } else if (arraySize == 4) {
-      cbor_item_t** coseArray = cbor_array_handle(coseItem.get());
-      if (!coseArray) {
-        throw InvalidTokenFormatError();
-      }
-
-      // Protected header (bytestring)
-      if (!cbor_isa_bytestring(coseArray[0])) {
-        throw InvalidTokenFormatError();
-      }
-      protectedHeaderBytes =
-          std::span<const uint8_t>(cbor_bytestring_handle(coseArray[0]),
-                                   cbor_bytestring_length(coseArray[0]));
-      checkCoseHeaderBuckets(protectedHeaderBytes, coseArray[1]);
-
-      // Payload (bytestring)
-      if (!cbor_isa_bytestring(coseArray[2])) {
-        throw InvalidTokenFormatError();
-      }
-      payloadBytes =
-          std::span<const uint8_t>(cbor_bytestring_handle(coseArray[2]),
-                                   cbor_bytestring_length(coseArray[2]));
-
-      // Check if the 4th element is an array (COSE_Sign) or bytestring
-      // (COSE_Sign1)
-      if (cbor_isa_array(coseArray[3])) {
-        // COSE_Sign format — validateCwt only handles COSE_Sign1
-        throw InvalidTokenFormatError();
-      } else if (cbor_isa_bytestring(coseArray[3])) {
-        // COSE_Sign1/COSE_Mac0
-        std::span<const uint8_t> signatureBytes(
-            cbor_bytestring_handle(coseArray[3]),
-            cbor_bytestring_length(coseArray[3]));
-
-        // Route to the correct RFC 8152 structure for the supplied
-        // algorithm: MAC0 for symmetric MAC algs, Sign1 for signatures.
-        // Using the wrong context lets a token authenticated in one mode
-        // pass verification in the other, so this dispatch must match the
-        // encoder's choice exactly.
-        const bool isMac = algorithm.algorithmId() == ALG_HMAC256_256;
-        // If a tag was present, require it to match the structure the
-        // algorithm dispatch selected: Sign1 ↔ 18, Mac0 ↔ 17. Otherwise a
-        // Sign1-shaped body carrying tag 17 would be MAC-verified while
-        // producers labelled it as a signature, which is exactly the
-        // envelope-confusion class the tag is meant to prevent.
-        if (coseTag.has_value()) {
-          if (isMac && *coseTag != 17) {
-            throw InvalidTokenFormatError();
-          }
-          if (!isMac && *coseTag != 18) {
-            throw InvalidTokenFormatError();
-          }
-        }
-        auto verifyInput =
-            isMac ? createCoseMac0Input(protectedHeaderBytes, payloadBytes)
-                  : createCoseSign1Input(protectedHeaderBytes, payloadBytes);
-        bool isValid = algorithm.verify(verifyInput, signatureBytes);
-
-        if (!isValid) {
-          throw SignatureVerificationError(
-              isMac ? "COSE_Mac0 tag verification failed"
-                    : "COSE_Sign1 signature verification failed");
-        }
-      } else {
-        throw InvalidTokenFormatError();
-      }
-    } else {
-      throw InvalidTokenFormatError();
-    }
-
-    // Step 4: Decode payload and create CWT. Do this before releasing
-    // coseItem, since payloadBytes may point into it.
-    auto decodedPayload = decodePayload(payloadBytes);
-
-    // Parse protected header to get algorithm — strict parse rejects
-    // indefinite-length maps, duplicate keys, and trailing bytes.
-    CborItemPtr headerItem;
-    try {
-      headerItem = catapult::internal::loadStrict(
-          protectedHeaderBytes,
-          catapult::internal::StrictCborOptions::signedTokenInput());
-    } catch (const InvalidCborError&) {
-      throw;
-    }
-    if (!headerItem || !cbor_isa_map(headerItem.get())) {
-      throw InvalidCborError("Invalid COSE protected header");
-    }
-
-    // Extract algorithm from header and verify it matches
-    int64_t headerAlgId = 0;
-    struct cbor_pair* headerPairs = cbor_map_handle(headerItem.get());
-    size_t headerMapSize = cbor_map_size(headerItem.get());
-
-    if (headerPairs) {
-      for (size_t i = 0; i < headerMapSize; i++) {
-        if (cbor_isa_uint(headerPairs[i].key) &&
-            cbor_get_int(headerPairs[i].key) == 1) {  // algorithm label
-          if (!decodeAlgCborValue(headerPairs[i].value, headerAlgId)) {
-            throw InvalidTokenFormatError();
-          }
-          break;
-        }
-      }
-    }
-
-    headerItem.reset();
-
-    // Verify algorithm matches to prevent algorithm confusion attacks
-    int64_t algId = algorithm.algorithmId();
-
-    if (headerAlgId == 0) {
-      throw CryptoError("Token missing required algorithm header");
-    }
-
-    if (headerAlgId != algId) {
-      throw CryptoError(
-          "Token algorithm does not match provided verification algorithm");
-    }
-
-    auto isKnownAlgorithm = [](int64_t alg) {
-      return alg == ALG_ES256 || alg == ALG_PS256 || alg == ALG_HMAC256_256 ||
-             alg == ALG_A128GCM || alg == ALG_A192GCM || alg == ALG_A256GCM ||
-             alg == ALG_ChaCha20_Poly1305;
-    };
-    if (!isKnownAlgorithm(headerAlgId)) {
-      throw CryptoError("Unknown algorithm ID in token header");
-    }
-
-    Cwt validatedCwt(algId, decodedPayload);
-
-    if (isMultiSigned) {
-      validatedCwt.signatures = std::move(validatedSignatures);
-    }
-
-    CAT_LOG_DEBUG("CWT validation successful");
-    return validatedCwt;
-
-  } catch (const SignatureVerificationError& e) {
-    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectSignature);
-    CAT_LOG_WARN("CWT signature verification failed: {}", e.what());
-    throw;
-  } catch (const CatError& e) {
-    // Typed errors keep their class so callers can tell a forged token
-    // from a malformed one.
-    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
-    CAT_LOG_DEBUG("CWT validation failed: {}", e.what());
-    throw;
-  } catch (const std::exception& e) {
-    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
-    CAT_LOG_ERROR("CWT validation failed: {}", e.what());
-    throw CryptoError(std::string("CWT validation failed: ") + e.what());
-  }
-}
-
-Cwt Cwt::validateCwtBase64(const std::string& encodedCwt,
-                           const CryptographicAlgorithm& algorithm) {
-  return validateCwtBase64(encodedCwt, algorithm, ParseLimits::defaults());
-}
-
-Cwt Cwt::validateCwtBase64(const std::string& encodedCwt,
-                           const CryptographicAlgorithm& algorithm,
-                           const ParseLimits& limits) {
-  // Refuse a caller configuration that would loosen the compiled ceiling
-  // or disable a check outright. Enforced before we look at input bytes
-  // so a misconfiguration surfaces as a configuration error, not as an
-  // input-format error.
-  validateParseLimits(limits);
-  // CTA-5007-B §4.3.1: reject oversized encoded CATs before spending any
-  // base64 or CBOR allocation on attacker-controlled input.
-  if (encodedCwt.size() > limits.max_encoded_token_bytes) {
-    CAT_LOG_ERROR("Encoded CWT exceeds configured maximum ({} > {})",
-                  encodedCwt.size(), limits.max_encoded_token_bytes);
-    throw InvalidTokenFormatError();
-  }
-  auto cwtBytes = base64UrlDecode(encodedCwt);
-  if (cwtBytes.size() > limits.max_decoded_cbor_bytes) {
-    CAT_LOG_ERROR("Decoded CWT exceeds configured ceiling ({} > {} bytes)",
-                  cwtBytes.size(), limits.max_decoded_cbor_bytes);
-    throw InvalidTokenFormatError();
-  }
-  return validateCwt(cwtBytes, algorithm);
-}
-
-// Resolver-based overloads. Extract routing metadata from the protected
-// header before touching the payload; any resolver failure short-circuits
-// with a MissingKeyError before we spend crypto work on an untrusted key.
-Cwt Cwt::validateCwt(std::span<const uint8_t> cwtBytes,
-                     const KeyResolver& resolver) {
-  const auto header = decodeHeader(cwtBytes);
-  const std::string kid = header.kid.value_or(std::string{});
-  const auto& algorithm = resolver.resolve(kid, header.alg);
-  Cwt cwt = validateCwt(cwtBytes, algorithm);
-  // The key verified the token; now check it may speak for this issuer.
-  std::optional<std::string_view> iss;
-  if (cwt.payload.core.iss) iss = *cwt.payload.core.iss;
-  if (!resolver.allowsIssuer(kid, header.alg, iss)) {
-    throw InvalidIssuerError();
-  }
-  return cwt;
-}
-
-Cwt Cwt::validateCwtBase64(const std::string& encodedCwt,
-                           const KeyResolver& resolver) {
-  return validateCwtBase64(encodedCwt, resolver, ParseLimits::defaults());
-}
-
-Cwt Cwt::validateCwtBase64(const std::string& encodedCwt,
-                           const KeyResolver& resolver,
-                           const ParseLimits& limits) {
-  validateParseLimits(limits);
-  if (encodedCwt.size() > limits.max_encoded_token_bytes) {
-    CAT_LOG_ERROR("Encoded CWT exceeds configured maximum ({} > {})",
-                  encodedCwt.size(), limits.max_encoded_token_bytes);
-    throw InvalidTokenFormatError();
-  }
-  auto cwtBytes = base64UrlDecode(encodedCwt);
-  if (cwtBytes.size() > limits.max_decoded_cbor_bytes) {
-    CAT_LOG_ERROR("Decoded CWT exceeds configured ceiling ({} > {} bytes)",
-                  cwtBytes.size(), limits.max_decoded_cbor_bytes);
-    throw InvalidTokenFormatError();
-  }
-  return validateCwt(cwtBytes, resolver);
-}
-
-Cwt Cwt::validateMultiSignedCwt(
+// COSE_Sign verification. Throws on any rejection; MultiSignedCwtVerifier
+// reports it.
+VerifiedMultiSignedCwt verifyMultiSigned(
     std::span<const uint8_t> cwtBytes,
-    const std::map<int64_t,
-                   std::reference_wrapper<const CryptographicAlgorithm>>&
+    const std::map<int64_t, std::shared_ptr<const CryptographicAlgorithm>>&
         algorithms,
-    MultiSignaturePolicy policy) {
+    MultiSignaturePolicy policy, const internal::StrictCborOptions& envelope) {
   try {
     CAT_LOG_DEBUG("Validating multi-signed CWT token of {} bytes",
                   cwtBytes.size());
@@ -3037,8 +4445,7 @@ Cwt Cwt::validateMultiSignedCwt(
     // through the same strict-CBOR boundary as the single-recipient path:
     // whitelisting only tag 98 keeps a producer from labelling a multi-
     // signed body as Sign1/Mac0/Encrypt0 and vice-versa.
-    auto env = catapult::internal::loadStrictCoseEnvelope(
-        cwtBytes, multiSignedEnvelope());
+    auto env = catapult::internal::loadStrictCoseEnvelope(cwtBytes, envelope);
     CborItemPtr coseItem = std::move(env.item);
 
     if (!cbor_isa_array(coseItem.get())) {
@@ -3047,7 +4454,7 @@ Cwt Cwt::validateMultiSignedCwt(
 
     std::vector<uint8_t> protectedHeaderBytes;
     std::vector<uint8_t> payloadBytes;
-    std::vector<CoseSignature> validatedSignatures;
+    std::vector<int64_t> signers;
 
     size_t arraySize = cbor_array_size(coseItem.get());
 
@@ -3070,7 +4477,7 @@ Cwt Cwt::validateMultiSignedCwt(
     checkCoseHeaderBuckets(protectedHeaderBytes, coseArray[1]);
 
     // Strictly validate the outer protected header before per-signature
-    // work, matching validateCwt's treatment. An empty protected header is
+    // work, as for a single-signer token. An empty protected header is
     // permitted (RFC 8152 §3): a zero-length bytestring means "no
     // protected header", not "malformed CBOR".
     if (!protectedHeaderBytes.empty()) {
@@ -3197,14 +4604,14 @@ Cwt Cwt::validateMultiSignedCwt(
 
       // A verifier registered under the wrong id would verify a signature
       // with a different algorithm than its header declares.
-      if (algIt->second.get().algorithmId() != sigAlgId) {
+      if (algIt->second->algorithmId() != sigAlgId) {
         throw CryptoError("Configured verifier does not match signature " +
                           std::to_string(i) + " algorithm");
       }
 
       auto signingInput = createCoseSignInput(
           protectedHeaderBytes, sigProtectedHeader, {}, payloadBytes);
-      bool isValid = algIt->second.get().verify(signingInput, signatureBytes);
+      bool isValid = algIt->second->verify(signingInput, signatureBytes);
 
       if (!isValid) {
         throw SignatureVerificationError(
@@ -3212,16 +4619,14 @@ Cwt Cwt::validateMultiSignedCwt(
             std::to_string(i));
       }
 
-      validatedSignatures.emplace_back(sigProtectedHeader, signatureBytes,
-                                       sigAlgId);
+      signers.push_back(sigAlgId);
     }
 
     if (policy == MultiSignaturePolicy::RequireAll) {
       for (const auto& [alg, verifier] : algorithms) {
         (void)verifier;
-        const bool signed_by = std::any_of(
-            validatedSignatures.begin(), validatedSignatures.end(),
-            [alg](const CoseSignature& sig) { return sig.algorithmId == alg; });
+        const bool signed_by =
+            std::find(signers.begin(), signers.end(), alg) != signers.end();
         if (!signed_by) {
           throw CryptoError(
               "Multi-signed CWT lacks a required signature for "
@@ -3233,18 +4638,14 @@ Cwt Cwt::validateMultiSignedCwt(
 
     coseItem.reset();
 
-    // Step 4: Decode payload and create CWT
-    auto decodedPayload = decodePayload(payloadBytes);
-
-    int64_t primaryAlgId =
-        validatedSignatures.empty() ? 0 : validatedSignatures[0].algorithmId;
-
-    Cwt validatedCwt(primaryAlgId, decodedPayload);
-    validatedCwt.signatures = std::move(validatedSignatures);
+    // Step 4: Decode the claims.
+    VerifiedMultiSignedCwt verified;
+    verified.claims = decodeClaims(payloadBytes);
+    verified.signers = std::move(signers);
 
     CAT_LOG_DEBUG("Multi-signed CWT validation successful with {} signatures",
-                  validatedCwt.signatures.size());
-    return validatedCwt;
+                  verified.signers.size());
+    return verified;
 
   } catch (const SignatureVerificationError& e) {
     CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectSignature);
@@ -3262,30 +4663,426 @@ Cwt Cwt::validateMultiSignedCwt(
                       e.what());
   }
 }
+}  // namespace
 
-Cwt Cwt::validateMultiSignedCwtBase64(
-    const std::string& encodedCwt,
-    const std::map<int64_t,
-                   std::reference_wrapper<const CryptographicAlgorithm>>&
-        algorithms,
-    MultiSignaturePolicy policy) {
-  // Mirror validateCwtBase64: cap encoded and decoded sizes before any
-  // CBOR allocation on attacker-controlled input.
-  if (encodedCwt.size() > internal::kMaxEncodedTokenBytes) {
-    CAT_LOG_ERROR(
-        "Encoded multi-signed CWT exceeds CTA-5007-B recommended maximum "
-        "({} > {})",
-        encodedCwt.size(), internal::kMaxEncodedTokenBytes);
-    throw InvalidTokenFormatError();
+// ---------------------------------------------------------------------------
+// CwtVerifier and friends
+// ---------------------------------------------------------------------------
+
+std::string_view rejectionToString(CwtRejection r) noexcept {
+  switch (r) {
+    case CwtRejection::TooLarge:
+      return "too_large";
+    case CwtRejection::MalformedBase64:
+      return "malformed_base64";
+    case CwtRejection::MalformedCbor:
+      return "malformed_cbor";
+    case CwtRejection::BadStructure:
+      return "bad_structure";
+    case CwtRejection::BadHeader:
+      return "bad_header";
+    case CwtRejection::MissingAlgorithm:
+      return "missing_algorithm";
+    case CwtRejection::AlgorithmMismatch:
+      return "algorithm_mismatch";
+    case CwtRejection::UnsupportedAlgorithm:
+      return "unsupported_algorithm";
+    case CwtRejection::UnknownKey:
+      return "unknown_key";
+    case CwtRejection::BadSignature:
+      return "bad_signature";
+    case CwtRejection::IssuerNotAllowed:
+      return "issuer_not_allowed";
+    case CwtRejection::BadClaims:
+      return "bad_claims";
   }
-  auto cwtBytes = base64UrlDecode(encodedCwt);
-  if (cwtBytes.size() > internal::kMaxDecodedCborBytes) {
-    CAT_LOG_ERROR(
-        "Decoded multi-signed CWT exceeds internal ceiling ({} > {} bytes)",
-        cwtBytes.size(), internal::kMaxDecodedCborBytes);
-    throw InvalidTokenFormatError();
+  return "unknown";
+}
+
+namespace {
+
+CatErrorCode errorCodeFor(CwtRejection r) {
+  using R = CwtRejection;
+  switch (r) {
+    case R::MalformedBase64:
+      return CatErrorCode::INVALID_BASE64;
+    case R::MalformedCbor:
+      return CatErrorCode::INVALID_CBOR;
+    case R::MissingAlgorithm:
+    case R::AlgorithmMismatch:
+    case R::UnsupportedAlgorithm:
+      return CatErrorCode::UNSUPPORTED_ALGORITHM;
+    case R::UnknownKey:
+      return CatErrorCode::CRYPTO_OPERATION_FAILED;
+    case R::BadSignature:
+      return CatErrorCode::SIGNATURE_VERIFICATION_FAILED;
+    case R::IssuerNotAllowed:
+      return CatErrorCode::INVALID_ISSUER;
+    case R::BadClaims:
+      return CatErrorCode::INVALID_CLAIM_VALUE;
+    default:
+      return CatErrorCode::INVALID_TOKEN_FORMAT;
   }
-  return validateMultiSignedCwt(cwtBytes, algorithms, policy);
+}
+
+}  // namespace
+
+CwtRejectedError::CwtRejectedError(CwtRejection reason)
+    : CatError(errorCodeFor(reason),
+               "CWT rejected: " + std::string(rejectionToString(reason))),
+      reason_(reason) {}
+
+void throwResultError(CwtRejection r) { throw CwtRejectedError(r); }
+
+namespace {
+
+// Envelope options for `limits` over `base`; null when the limits are the
+// defaults, so the common path shares one set and builds nothing.
+std::shared_ptr<const internal::StrictCborOptions> envelopeFor(
+    const ParseLimits& limits, const internal::StrictCborOptions& base) {
+  validateParseLimits(limits);
+  if (limits.max_decoded_cbor_bytes == base.max_bytes &&
+      limits.max_cbor_depth == base.max_depth) {
+    return nullptr;
+  }
+  auto custom = std::make_shared<internal::StrictCborOptions>(base);
+  custom->max_bytes = limits.max_decoded_cbor_bytes;
+  custom->max_depth = limits.max_cbor_depth;
+  return custom;
+}
+
+// CwtVerifier(key): one key for every kid. The algorithm checks in
+// verifyCoseView() and openEncrypt0() still reject a token naming another
+// algorithm.
+class SingleKeyResolver final : public KeyResolver {
+ public:
+  explicit SingleKeyResolver(std::shared_ptr<const CryptographicAlgorithm> key)
+      : key_(std::move(key)) {
+    if (!key_) throw std::invalid_argument("CwtVerifier needs a key");
+  }
+  const CryptographicAlgorithm& resolve(std::string_view,
+                                        int64_t) const override {
+    return *key_;
+  }
+  const CryptographicAlgorithm* find(std::string_view, int64_t) const override {
+    return key_.get();
+  }
+
+ private:
+  std::shared_ptr<const CryptographicAlgorithm> key_;
+};
+
+bool isAeadAlgorithm(int64_t alg) {
+  return alg == ALG_A128GCM || alg == ALG_A192GCM || alg == ALG_A256GCM ||
+         alg == ALG_ChaCha20_Poly1305;
+}
+
+// A COSE_Encrypt0 opened with `key`: algorithm rules before any crypto,
+// then the AEAD tag over the Enc_structure (RFC 9052 §5.3), which binds
+// the protected header to the ciphertext.
+Reject openEncrypt0(const CoseView& v, const CryptographicAlgorithm& key,
+                    std::vector<uint8_t>& plaintext) {
+  using R = CwtRejection;
+  if (v.tag.has_value() && *v.tag != 16) return reject(R::BadStructure);
+  if (v.alg == 0) {
+    return reject(R::MissingAlgorithm,
+                  "Token missing required algorithm header");
+  }
+  if (v.alg != key.algorithmId()) {
+    return reject(
+        R::AlgorithmMismatch,
+        "Token algorithm does not match provided verification algorithm");
+  }
+  if (!isAeadAlgorithm(v.alg) || !key.supportsEncryption()) {
+    return reject(R::UnsupportedAlgorithm,
+                  "COSE_Encrypt0 needs an AEAD algorithm");
+  }
+  // The IV: unprotected label 5, a byte string.
+  std::span<const uint8_t> iv;
+  internal::CborReader u(v.unprot);
+  const size_t n = u.readMapHeader();
+  for (size_t i = 0; i < n && iv.empty(); ++i) {
+    if (u.peekType() != internal::CborType::Uint) {
+      u.skip();  // label
+      u.skip();  // value
+      continue;
+    }
+    if (u.readUint() == 5 && u.peekType() == internal::CborType::Bytes) {
+      iv = u.readBytes();
+    } else {
+      u.skip();
+    }
+  }
+  if (iv.empty()) return reject(R::BadStructure);
+  try {
+    plaintext = key.decrypt(v.payload, iv, createCoseEncrypt0Aad(v.prot));
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception&) {
+    return reject(R::BadSignature, "COSE_Encrypt0 tag verification failed");
+  }
+  return {};
+}
+
+template <typename Outcome>
+Outcome fail(const Reject& r) {
+  if (r.kind == CwtRejection::BadSignature) {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectSignature);
+  } else {
+    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
+  }
+  // Debug, not warning: under a flood of forged tokens, logging each one
+  // would cost more than rejecting it.
+  CAT_LOG_DEBUG("CWT rejected ({}): {}", rejectionToString(r.kind), r.message);
+  return Outcome::error(r.kind);
+}
+
+std::string kidString(std::string_view kid, ClaimBuffers* buffers) {
+  if (buffers) {
+    if (auto* rc = internal::TokenRecycler::of(*buffers)) return rc->text(kid);
+  }
+  return std::string(kid);
+}
+
+}  // namespace
+
+CwtVerifier::CwtVerifier(std::shared_ptr<const KeyResolver> keys,
+                         const ParseLimits& limits)
+    : keys_(std::move(keys)),
+      limits_(limits),
+      envelope_(envelopeFor(limits, singleRecipientEnvelope())) {
+  if (!keys_) throw std::invalid_argument("CwtVerifier needs a KeyResolver");
+}
+
+CwtVerifier::CwtVerifier(std::shared_ptr<const CryptographicAlgorithm> key,
+                         const ParseLimits& limits)
+    : CwtVerifier(std::make_shared<SingleKeyResolver>(std::move(key)), limits) {
+}
+
+CwtVerifier::CwtVerifier(const CwtVerifier&) = default;
+CwtVerifier& CwtVerifier::operator=(const CwtVerifier&) = default;
+CwtVerifier::CwtVerifier(CwtVerifier&&) noexcept = default;
+CwtVerifier& CwtVerifier::operator=(CwtVerifier&&) noexcept = default;
+CwtVerifier::~CwtVerifier() = default;
+
+CwtVerifier::Outcome CwtVerifier::verify(std::span<const uint8_t> token) const {
+  return run(token, nullptr);
+}
+
+CwtVerifier::Outcome CwtVerifier::verify(std::span<const uint8_t> token,
+                                         ClaimBuffers& buffers) const {
+  return run(token, &buffers);
+}
+
+CwtVerifier::Outcome CwtVerifier::verifyBase64(std::string_view token) const {
+  using R = CwtRejection;
+  if (token.size() > limits_.max_encoded_token_bytes) {
+    return fail<Outcome>(reject(R::TooLarge, "encoded token too large"));
+  }
+  std::vector<uint8_t> bytes;
+  try {
+    bytes = base64UrlDecode(token);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception&) {
+    return fail<Outcome>(reject(R::MalformedBase64));
+  }
+  return run(bytes, nullptr);
+}
+
+// Every check that needs no key comes first, then the key by (kid, alg),
+// then one signature, MAC or AEAD operation, and only then the claims.
+CwtVerifier::Outcome CwtVerifier::run(std::span<const uint8_t> token,
+                                      ClaimBuffers* buffers) const {
+  using R = CwtRejection;
+  const auto& envelope = envelope_ ? *envelope_ : singleRecipientEnvelope();
+  if (token.size() > envelope.max_bytes) {
+    return fail<Outcome>(reject(R::TooLarge, "token too large"));
+  }
+  CoseView v;
+  bool encrypt0 = false;
+  if (const auto r = parseSingleCose(token, envelope, v, encrypt0)) {
+    return fail<Outcome>(r);
+  }
+  if (v.alg == 0) {
+    return fail<Outcome>(
+        reject(R::MissingAlgorithm, "Token missing required algorithm header"));
+  }
+  std::optional<std::string_view> kid, typ;
+  if (const auto r = readKidAndTyp(v.prot, kid, typ)) return fail<Outcome>(r);
+  const std::string_view k = kid.value_or(std::string_view{});
+  const CryptographicAlgorithm* key = keys_->find(k, v.alg);
+  if (!key) return fail<Outcome>(reject(R::UnknownKey, "no key for the token"));
+
+  std::vector<uint8_t> plaintext;
+  std::span<const uint8_t> payload = v.payload;
+  if (encrypt0) {
+    if (const auto r = openEncrypt0(v, *key, plaintext)) {
+      return fail<Outcome>(r);
+    }
+    payload = plaintext;
+  } else if (const auto r = verifyCoseView(v, *key)) {
+    return fail<Outcome>(r);
+  }
+
+  VerifiedCwt out;
+  try {
+    out.claims =
+        buffers ? decodeClaims(payload, *buffers) : decodeClaims(payload);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& e) {
+    CAT_LOG_DEBUG("CWT claims do not decode: {}", e.what());
+    return fail<Outcome>(reject(R::BadClaims, "claims do not decode"));
+  }
+  std::optional<std::string_view> iss;
+  if (out.claims.core.iss) iss = *out.claims.core.iss;
+  if (!keys_->allowsIssuer(k, v.alg, iss)) {
+    if (buffers) buffers->recycle(std::move(out.claims));
+    return fail<Outcome>(reject(R::IssuerNotAllowed, "issuer not allowed"));
+  }
+  out.alg = key->algorithmId();
+  if (kid) out.kid = kidString(*kid, buffers);
+  return Outcome(std::move(out));
+}
+
+void ClaimBuffers::recycle(VerifiedCwt&& done) {
+  recycle(std::move(done.claims));
+  if (done.kid) {
+    internal::TokenRecycler::give(pools_->strings, std::move(*done.kid));
+  }
+}
+
+MultiSignedCwtVerifier::MultiSignedCwtVerifier(
+    std::vector<std::shared_ptr<const CryptographicAlgorithm>> keys,
+    MultiSignaturePolicy policy, const ParseLimits& limits)
+    : policy_(policy), limits_(limits) {
+  validateParseLimits(limits);
+  if (keys.empty()) {
+    throw std::invalid_argument("MultiSignedCwtVerifier needs a key");
+  }
+  for (auto& key : keys) {
+    if (!key) throw std::invalid_argument("MultiSignedCwtVerifier: null key");
+    const int64_t alg = key->algorithmId();
+    if (!keys_.emplace(alg, std::move(key)).second) {
+      throw std::invalid_argument(
+          "MultiSignedCwtVerifier: two keys for one algorithm");
+    }
+  }
+}
+
+namespace {
+
+// The kind for an exception the multi-signed path raised.
+CwtRejection classify(const std::exception& e) {
+  using R = CwtRejection;
+  if (dynamic_cast<const InvalidCborError*>(&e)) return R::MalformedCbor;
+  if (dynamic_cast<const InvalidTokenFormatError*>(&e)) return R::BadStructure;
+  if (dynamic_cast<const InvalidClaimValueError*>(&e)) return R::BadHeader;
+  return R::BadSignature;
+}
+
+}  // namespace
+
+MultiSignedCwtVerifier::Outcome MultiSignedCwtVerifier::verify(
+    std::span<const uint8_t> token) const {
+  using R = CwtRejection;
+  const auto custom = envelopeFor(limits_, multiSignedEnvelope());
+  const auto& envelope = custom ? *custom : multiSignedEnvelope();
+  if (token.size() > envelope.max_bytes) {
+    return fail<Outcome>(reject(R::TooLarge, "token too large"));
+  }
+  try {
+    return Outcome(verifyMultiSigned(token, keys_, policy_, envelope));
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception& e) {
+    return Outcome::error(classify(e));
+  }
+}
+
+MultiSignedCwtVerifier::Outcome MultiSignedCwtVerifier::verifyBase64(
+    std::string_view token) const {
+  using R = CwtRejection;
+  if (token.size() > limits_.max_encoded_token_bytes) {
+    return fail<Outcome>(reject(R::TooLarge, "encoded token too large"));
+  }
+  std::vector<uint8_t> bytes;
+  try {
+    bytes = base64UrlDecode(token);
+  } catch (const std::bad_alloc&) {
+    throw;
+  } catch (const std::exception&) {
+    return fail<Outcome>(reject(R::MalformedBase64));
+  }
+  return verify(bytes);
+}
+
+Result<CwtHeader, CwtRejection> peekCwtHeader(std::span<const uint8_t> token,
+                                              const ParseLimits& limits) {
+  using Outcome = Result<CwtHeader, CwtRejection>;
+  using R = CwtRejection;
+  const auto custom = envelopeFor(limits, singleRecipientEnvelope());
+  const auto& envelope = custom ? *custom : singleRecipientEnvelope();
+  if (token.size() > envelope.max_bytes) {
+    return fail<Outcome>(reject(R::TooLarge, "token too large"));
+  }
+  CoseView v;
+  bool encrypt0 = false;
+  if (const auto r = parseSingleCose(token, envelope, v, encrypt0)) {
+    return fail<Outcome>(r);
+  }
+  if (v.alg == 0) {
+    return fail<Outcome>(
+        reject(R::MissingAlgorithm, "Token missing required algorithm header"));
+  }
+  std::optional<std::string_view> kid, typ;
+  if (const auto r = readKidAndTyp(v.prot, kid, typ)) return fail<Outcome>(r);
+  CwtHeader header;
+  header.alg = v.alg;
+  if (kid) header.kid.emplace(*kid);
+  if (typ) header.typ.emplace(*typ);
+  return Outcome(std::move(header));
+}
+
+namespace {
+
+CoseWriter writerFor(const CatToken& claims, const CryptographicAlgorithm& key,
+                     const CwtIssueOptions& options) {
+  return CoseWriter({key.algorithmId(), options.kid, options.typ}, claims);
+}
+
+}  // namespace
+
+std::vector<uint8_t> issueCwt(const CatToken& claims,
+                              const CryptographicAlgorithm& key,
+                              const CwtIssueOptions& options) {
+  const CoseMessage message = key.supportsEncryption() ? CoseMessage::Encrypt0
+                              : key.algorithmId() == ALG_HMAC256_256
+                                  ? CoseMessage::Mac0
+                                  : CoseMessage::Sign1;
+  return writerFor(claims, key, options).createCwt(message, key);
+}
+
+std::string issueCwtBase64(const CatToken& claims,
+                           const CryptographicAlgorithm& key,
+                           const CwtIssueOptions& options) {
+  return base64UrlEncode(issueCwt(claims, key, options));
+}
+
+std::vector<uint8_t> issueMultiSignedCwt(
+    const CatToken& claims,
+    const std::vector<std::reference_wrapper<const CryptographicAlgorithm>>&
+        keys,
+    const CwtIssueOptions& options) {
+  if (keys.empty()) throw CryptoError("issueMultiSignedCwt needs a key");
+  CoseWriter writer = writerFor(claims, keys.front().get(), options);
+  for (const auto& key : keys) writer.addSignature(key.get());
+  return writer.createCwt(CoseMessage::Sign, keys.front().get());
+}
+
+std::vector<uint8_t> encodeClaims(const CatToken& claims) {
+  return CoseWriter({}, claims).encodePayload();
 }
 
 }  // namespace catapult

@@ -15,7 +15,7 @@
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   try {
-    (void)catapult::Cwt::decodePayload(std::span<const uint8_t>(data, size));
+    (void)catapult::decodeClaims(std::span<const uint8_t>(data, size));
   } catch (const catapult::CatError&) {
     // Expected — every semantic failure surfaces as a CatError subclass.
   } catch (const std::exception&) {

@@ -420,10 +420,9 @@ int runToken(Args& args) {
 
   auto algorithm =
       makeTokenAlgorithm(*alg, key_path, secret_format, /*need_private=*/true);
-  Cwt cwt(*alg, token);
-  if (kid) cwt.withKeyId(*kid);
-  CwtMode mode = *alg == ALG_HMAC256_256 ? CwtMode::MACed : CwtMode::Signed;
-  Bytes bytes = cwt.createCwt(mode, *algorithm);
+  CwtIssueOptions options;
+  options.kid = kid;
+  Bytes bytes = issueCwt(token, *algorithm, options);
 
   std::string encoded = encodeBlob(bytes, format);
   if (as_json) {
@@ -436,7 +435,7 @@ int runToken(Args& args) {
             format == BlobFormat::Raw ? "base64" : blobFormatName(format)},
            {"size", bytes.size()},
            {"alg", algName(*alg)},
-           {"envelope", mode == CwtMode::MACed ? "COSE_Mac0" : "COSE_Sign1"},
+           {"envelope", *alg == ALG_HMAC256_256 ? "COSE_Mac0" : "COSE_Sign1"},
            {"claims", claims}};
     if (kid) j["kid"] = *kid;
     if (!out_path.empty()) {

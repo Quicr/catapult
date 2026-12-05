@@ -195,6 +195,10 @@ enum class BinaryMatchType : uint8_t {
   SUFFIX = 2,
 };
 
+namespace internal {
+struct TokenRecycler;  // reuses claim buffers between decodes (cwt.cpp)
+}  // namespace internal
+
 /**
  * @brief One `bin-match`: exact, prefix or suffix over raw bytes.
  */
@@ -245,8 +249,14 @@ class MoqtBinaryMatch {
                          const MoqtBinaryMatch&) = default;
 
  private:
+  friend struct internal::TokenRecycler;
   MoqtBinaryMatch(BinaryMatchType t, MoqtBytes b)
       : type_(t), pattern_(b.begin(), b.end()) {}
+  /// Takes `storage` for the pattern, reusing its capacity.
+  MoqtBinaryMatch(BinaryMatchType t, MoqtBytes b, std::vector<uint8_t> storage)
+      : type_(t), pattern_(std::move(storage)) {
+    pattern_.assign(b.begin(), b.end());
+  }
   BinaryMatchType type_;
   std::vector<uint8_t> pattern_;
 };
@@ -300,6 +310,7 @@ class MoqtNamespaceMatch {
                          const MoqtNamespaceMatch&) = default;
 
  private:
+  friend struct internal::TokenRecycler;
   std::vector<MoqtBinaryMatch> fields_;
   bool exact_length_;
 };
@@ -406,6 +417,7 @@ class MoqtScope {
   }
 
  private:
+  friend struct internal::TokenRecycler;
   std::vector<uint64_t> actions_;
   std::optional<MoqtNamespaceMatch> namespace_;
   std::optional<MoqtBinaryMatch> track_;
@@ -469,6 +481,7 @@ class MoqtClaims {
   }
 
  private:
+  friend struct internal::TokenRecycler;
   std::vector<MoqtScope> scopes_;
   bool unrecognized_ = false;
 };

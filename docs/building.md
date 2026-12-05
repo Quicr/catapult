@@ -62,6 +62,7 @@ sanitizers`, `just fuzz`, `just bench` and `just docs`.
 | `CATAPULT_ENABLE_WERROR` | OFF | Treat compiler warnings as errors |
 | `CATAPULT_ENABLE_LTO` | OFF | Link-time optimization for library targets |
 | `CATAPULT_ENABLE_FUZZERS` | OFF | Build libFuzzer harnesses (Clang only) |
+| `CATAPULT_REFERENCE_DECODERS` | ON top-level, OFF as a subproject | The libcbor reference decoders the differential tests and `fuzz_claims_decoder` compare against; turn OFF for a smaller installed library |
 
 ## Docker
 

@@ -21,6 +21,22 @@ option(CATAPULT_ENABLE_WERROR "Treat compiler warnings as errors in library and 
 option(CATAPULT_ENABLE_LTO "Enable interprocedural optimization (LTO) for library targets" OFF)
 option(CATAPULT_ENABLE_FUZZERS "Build libFuzzer harnesses (requires Clang and -fsanitize=fuzzer)" OFF)
 option(CATAPULT_INSTALL "Generate install and package-config targets" ON)
+# The libcbor claim and header decoders the zero-copy ones replaced, kept as
+# the reference that tests/claims_decoder_diff.cpp and fuzz_claims_decoder
+# compare against. Needed only for those; on by default when catapult is
+# the top-level project (its tests are built), off as a subproject.
+if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+    set(_catapult_reference_default ON)
+else()
+    set(_catapult_reference_default OFF)
+endif()
+option(CATAPULT_REFERENCE_DECODERS
+    "Compile the libcbor reference decoders used by the differential tests"
+    ${_catapult_reference_default})
+if(CATAPULT_ENABLE_FUZZERS AND NOT CATAPULT_REFERENCE_DECODERS)
+    message(STATUS "CATAPULT_ENABLE_FUZZERS turns on CATAPULT_REFERENCE_DECODERS")
+    set(CATAPULT_REFERENCE_DECODERS ON CACHE BOOL "" FORCE)
+endif()
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -77,6 +93,7 @@ endif()
 # Create library
 set(CATAPULT_SOURCES
     src/base64.cpp
+    src/cbor_reader.cpp
     src/claims.cpp
     src/composite.cpp
     src/crypto.cpp
@@ -91,6 +108,7 @@ set(CATAPULT_SOURCES
     src/cose_key.cpp
     src/parse_limits.cpp
     src/policy_cache.cpp
+    src/verified_token_cache.cpp
     src/reference_policies.cpp
     src/request_restrictions.cpp
     src/replay_store.cpp
@@ -115,6 +133,9 @@ endif()
 # does not exist in the consumer's build tree because cbor is vendored, not
 # installed — and `find_package(catapult)` would fail.
 add_library(catapult STATIC ${CATAPULT_SOURCES} $<TARGET_OBJECTS:cbor>)
+if(CATAPULT_REFERENCE_DECODERS)
+    target_compile_definitions(catapult PRIVATE CATAPULT_REFERENCE_DECODERS)
+endif()
 
 # Link libraries.
 #
@@ -443,8 +464,13 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
         tests/moqt_relay_flow.cpp
         tests/hardening.cpp
         tests/key_material.cpp
+        tests/cbor_reader.cpp
+        tests/move_semantics.cpp
         tests/parse_limits.cpp
         tests/policy_cache.cpp
+        tests/verified_token_cache.cpp
+        tests/cwt_verifier.cpp
+        tests/claim_buffers.cpp
         tests/reference_policies.cpp
         tests/replay_store.cpp
         tests/revalidation_callback.cpp
@@ -464,6 +490,9 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
                                           tests/test_vectors_c4m_latest.cpp)
     endif()
 
+    if(CATAPULT_REFERENCE_DECODERS)
+        list(APPEND CATAPULT_TEST_SOURCES tests/claims_decoder_diff.cpp)
+    endif()
     add_executable(catapult_tests ${CATAPULT_TEST_SOURCES})
 
     target_link_libraries(catapult_tests

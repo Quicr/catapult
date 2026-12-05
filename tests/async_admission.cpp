@@ -28,6 +28,7 @@
 #include "catapult/token.hpp"
 #include "catapult/usage_state.hpp"
 #include "catapult/validator.hpp"
+#include "test_support.hpp"
 
 using namespace catapult;
 using Clock = std::chrono::system_clock;
@@ -143,8 +144,8 @@ struct Bound {
     auto ckt = client.ckt();
     cnf.ckt = std::vector<uint8_t>(ckt.begin(), ckt.end());
     t.dpop.cnf = cnf;
-    token_bytes = Cwt(ALG_HMAC256_256, t).createCwt(CwtMode::MACed, issuer_key);
-    decoded = Cwt::validateCwt(token_bytes, issuer_key).payload;
+    token_bytes = issueCwt(t, issuer_key);
+    decoded = CwtVerifier(test::borrow(issuer_key)).verify(token_bytes)->claims;
   }
   std::vector<uint8_t> proof(const Req& r) const {
     return client.createProof(r.view(), token_bytes);

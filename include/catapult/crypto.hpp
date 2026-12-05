@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <concepts>
 #include <cstdlib>
 #include <cstring>
@@ -150,6 +151,18 @@ class CryptographicAlgorithm {
   }
 
   /**
+   * @brief Verify a signature over the concatenation of `parts`, without
+   *        joining them in a heap buffer.
+   *
+   * Used for COSE Sig_structure / MAC_structure input, whose pieces are
+   * views into the received token.
+   */
+  bool verifyParts(std::span<const std::span<const uint8_t>> parts,
+                   std::span<const uint8_t> signature) const {
+    return verifyPartsImpl(parts, signature);
+  }
+
+  /**
    * @brief Encrypt data with the algorithm
    * @param data Data to encrypt
    * @param iv Initialization vector (for AEAD algorithms)
@@ -225,6 +238,10 @@ class CryptographicAlgorithm {
       std::span<const uint8_t> data) const = 0;
   virtual bool verifyImpl(std::span<const uint8_t> data,
                           std::span<const uint8_t> signature) const = 0;
+  /// Default: gather `parts` into a stack buffer (heap only above 4 KiB)
+  /// and call `verifyImpl`. Streaming algorithms override it.
+  virtual bool verifyPartsImpl(std::span<const std::span<const uint8_t>> parts,
+                               std::span<const uint8_t> signature) const;
   virtual std::vector<uint8_t> encryptImpl(std::span<const uint8_t> data,
                                            std::span<const uint8_t> iv,
                                            std::span<const uint8_t> aad) const;
@@ -236,30 +253,35 @@ class CryptographicAlgorithm {
 /**
  * @brief HMAC-SHA256 algorithm implementation with secure memory handling
  */
+struct HmacCtxPool;
+
 class HmacSha256Algorithm : public CryptographicAlgorithm {
  private:
-  SecureVector<uint8_t> key_;  ///< HMAC key with secure allocator
+  /// The key (in secure memory) and OpenSSL MAC contexts keyed with it,
+  /// reused across calls. Shared by copies; freed with the last of them.
+  std::shared_ptr<HmacCtxPool> pool_;
+  void initPool(SecureVector<uint8_t> key);
 
  public:
   /**
    * @brief Construct with existing key
    * @param key HMAC key bytes
    */
-  explicit HmacSha256Algorithm(const std::vector<uint8_t>& key)
-      : key_(key.begin(), key.end()) {
+  explicit HmacSha256Algorithm(const std::vector<uint8_t>& key) {
     if (!crypto_constants::is_valid_hmac_key_size(key.size())) {
       throw CryptoError("Invalid HMAC key size");
     }
+    initPool(SecureVector<uint8_t>(key.begin(), key.end()));
   }
 
   /**
    * @brief Construct with secure key vector
    */
-  explicit HmacSha256Algorithm(SecureVector<uint8_t> key)
-      : key_(std::move(key)) {
-    if (!crypto_constants::is_valid_hmac_key_size(key_.size())) {
+  explicit HmacSha256Algorithm(SecureVector<uint8_t> key) {
+    if (!crypto_constants::is_valid_hmac_key_size(key.size())) {
       throw CryptoError("Invalid HMAC key size");
     }
+    initPool(std::move(key));
   }
 
   /**
@@ -271,6 +293,8 @@ class HmacSha256Algorithm : public CryptographicAlgorithm {
   std::vector<uint8_t> signImpl(std::span<const uint8_t> data) const override;
   bool verifyImpl(std::span<const uint8_t> data,
                   std::span<const uint8_t> signature) const override;
+  bool verifyPartsImpl(std::span<const std::span<const uint8_t>> parts,
+                       std::span<const uint8_t> signature) const override;
   int64_t algorithmId() const override;
 
   /**
@@ -349,6 +373,8 @@ class Es256Algorithm : public CryptographicAlgorithm {
   std::vector<uint8_t> signImpl(std::span<const uint8_t> data) const override;
   bool verifyImpl(std::span<const uint8_t> data,
                   std::span<const uint8_t> signature) const override;
+  bool verifyPartsImpl(std::span<const std::span<const uint8_t>> parts,
+                       std::span<const uint8_t> signature) const override;
   int64_t algorithmId() const override;
 };
 
@@ -429,6 +455,8 @@ class Ps256Algorithm : public CryptographicAlgorithm {
   std::vector<uint8_t> signImpl(std::span<const uint8_t> data) const override;
   bool verifyImpl(std::span<const uint8_t> data,
                   std::span<const uint8_t> signature) const override;
+  bool verifyPartsImpl(std::span<const std::span<const uint8_t>> parts,
+                       std::span<const uint8_t> signature) const override;
   int64_t algorithmId() const override;
 };
 
@@ -505,6 +533,14 @@ std::vector<uint8_t> createJwtSigningInput(const std::vector<uint8_t>& header,
  * @return Hash bytes
  */
 std::vector<uint8_t> hashSha256(const std::vector<uint8_t>& data);
+
+/**
+ * @brief SHA-256 of `data` into `out`, without allocating: a per-thread
+ *        digest context is reused across calls.
+ * @throws CryptoError if OpenSSL fails
+ */
+void hashSha256Into(std::span<const uint8_t> data,
+                    std::array<uint8_t, 32>& out);
 
 /**
  * @brief Compute SHA-512/256 (SHA-512 truncated to the first 256 bits per

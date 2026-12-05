@@ -1,14 +1,25 @@
 # CWT API Usage Guide
 
-This document provides examples for using the CWT (CBOR Web Token) API with CAT tokens for different cryptographic operations: MAC, Encrypt, Single Signature, and Multi Signature.
+How to issue and verify CAT tokens as CWTs (RFC 8392) with `catapult/cwt.hpp`.
+The API has one way to do each thing:
+
+| To | Use | Returns |
+|----|-----|---------|
+| Issue a token | `issueCwt(claims, key, {.kid = ...})` | CWT bytes; the COSE message follows from the key |
+| Verify a token | `CwtVerifier(keys, limits).verify(bytes)` | `Result<VerifiedCwt, CwtRejection>`; never throws on a bad token |
+| Verify each token once | `VerifiedTokenCache(verifier).verify(bytes)` | `Result<shared_ptr<const VerifiedCwt>, CwtRejection>` |
+| Multi-signed (COSE_Sign) | `issueMultiSignedCwt` / `MultiSignedCwtVerifier` | as above |
+| Read a header unverified | `peekCwtHeader(bytes)` | `Result<CwtHeader, CwtRejection>`, for tools only |
+| Encode / decode claims | `encodeClaims` / `decodeClaims` | bytes / `CatToken`; throws, verifies nothing |
 
 ## Table of Contents
 
 - [Token Creation](#token-creation)
-- [MAC Operations](#mac-operations)
-- [Encryption Operations](#encryption-operations)
-- [Single Signature Operations](#single-signature-operations)
+- [Issuing](#issuing)
+- [Verifying](#verifying)
+- [The relay hot path](#the-relay-hot-path)
 - [Multi Signature Operations](#multi-signature-operations)
+- [Tools and diagnostics](#tools-and-diagnostics)
 
 ## Token Creation
 
@@ -72,167 +83,34 @@ auto catToken = CatToken::builder()
     .build();
 ```
 
-## MAC Operations
+## Issuing
 
-Message Authentication Code (MAC) operations use HMAC-SHA256 to ensure message integrity and authenticity.
+`issueCwt` protects the claims with a key. The key decides the COSE message,
+so a token can never be issued in a mode its key does not support:
 
-### Basic MAC Example
+| Key | Message | Tag |
+|-----|---------|-----|
+| `HmacSha256Algorithm` | COSE_Mac0 | 17 |
+| `Es256Algorithm`, `Ps256Algorithm` | COSE_Sign1 | 18 |
+| `AesGcmAlgorithm`, `ChaCha20Poly1305Algorithm` | COSE_Encrypt0 | 16 |
 
 ```cpp
-#include "catapult/cwt.hpp"
 #include "catapult/crypto.hpp"
-#include "catapult/token.hpp"
+#include "catapult/cwt.hpp"
 
 using namespace catapult;
 
-// Create a CAT token using builder pattern
-using namespace std::chrono_literals;
-auto token = CatToken::builder()
-    .issuer("example-issuer")
-    .audience("audience1")
-    .expiresIn(2h)
-    .version(1)
-    .build();
-
-// Generate secure HMAC key
-auto hmacKey = HmacSha256Algorithm::generateSecureKey();
-HmacSha256Algorithm hmacAlgo(hmacKey);
-
-// Create and sign CWT with MAC using builder pattern
-std::string macCwt = Cwt(ALG_HMAC256_256, token)
-    .withKeyId("mac-key-001")
-    .createCwtBase64(CwtMode::MACed, hmacAlgo);
-std::cout << "MAC CWT: " << macCwt << std::endl;
-
-// Verify MAC
-try {
-    auto verifiedCwt = Cwt::validateCwtBase64(macCwt, hmacAlgo);
-    std::cout << "MAC verification successful!" << std::endl;
-    std::cout << "Issuer: " << verifiedCwt.payload.core.iss.value_or("none") << std::endl;
-} catch (const CryptoError& e) {
-    std::cerr << "MAC verification failed: " << e.what() << std::endl;
-}
-```
-
-### Multiple MAC Keys Example
-
-```cpp
-// For scenarios requiring multiple MAC keys (different authorities)
-auto key1 = HmacSha256Algorithm::generateSecureKey();
-auto key2 = HmacSha256Algorithm::generateSecureKey();
-
-HmacSha256Algorithm hmacAlgo1(key1);
-HmacSha256Algorithm hmacAlgo2(key2);
-
-// Create separate CWTs with different keys
-std::string macCwt1 = cwt.createCwtBase64(CwtMode::MACed, hmacAlgo1);
-std::string macCwt2 = cwt.createCwtBase64(CwtMode::MACed, hmacAlgo2);
-
-// Verify with appropriate keys
-auto verified1 = Cwt::validateCwtBase64(macCwt1, hmacAlgo1);
-auto verified2 = Cwt::validateCwtBase64(macCwt2, hmacAlgo2);
-```
-
-## Encryption Operations
-
-Encryption operations use AEAD (Authenticated Encryption with Associated Data) algorithms like AES-GCM.
-
-### AES-GCM Encryption Example
-
-```cpp
-#include "catapult/cwt.hpp"
-#include "catapult/crypto.hpp"
-
-using namespace catapult;
-
-// Create CAT token (same as above)
-CatToken token;
-// ... populate token fields ...
-
-// Generate AES-256-GCM key and IV
-auto aesKey = AesGcmAlgorithm::generateSecureKey(32); // 256-bit key
-auto iv = AesGcmAlgorithm::generateIV();
-
-AesGcmAlgorithm aesAlgo(aesKey, ALG_A256GCM);
-
-// Create and encrypt CWT using builder pattern
-std::string encryptedCwt = Cwt(ALG_A256GCM, token)
-    .withKeyId("aes-key-001")
-    .createCwtBase64(CwtMode::Encrypted, aesAlgo);
-std::cout << "Encrypted CWT: " << encryptedCwt << std::endl;
-
-// Decrypt
-try {
-    auto decryptedCwt = Cwt::validateCwtBase64(encryptedCwt, aesAlgo);
-    std::cout << "Decryption successful!" << std::endl;
-    std::cout << "Issuer: " << decryptedCwt.payload.core.iss.value_or("none") << std::endl;
-} catch (const CryptoError& e) {
-    std::cerr << "Decryption failed: " << e.what() << std::endl;
-}
-```
-
-
-### ChaCha20-Poly1305 Encryption
-
-```cpp
-// Generate ChaCha20 key and nonce
-auto chachaKey = ChaCha20Poly1305Algorithm::generateSecureKey();
-auto nonce = ChaCha20Poly1305Algorithm::generateNonce();
-
-ChaCha20Poly1305Algorithm chachaAlgo(chachaKey);
-
-// Create and encrypt CWT using builder pattern
-std::string encryptedCwt = Cwt(ALG_ChaCha20_Poly1305, token)
-    .createCwtBase64(CwtMode::Encrypted, chachaAlgo);
-
-// Decrypt
-auto decryptedCwt = Cwt::validateCwtBase64(encryptedCwt, chachaAlgo);
-```
-
-## Single Signature Operations
-
-Single signature operations use COSE_Sign1 format. Supported signing
-algorithms today are ECDSA on P-256 with SHA-256 (`ES256`, COSE alg `-7`)
-and RSASSA-PSS with SHA-256 (`PS256`, COSE alg `-37`, 32-byte salt).
-EdDSA / RS256 are not yet implemented.
-
-### ES256 (ECDSA) Single Signature
-
-```cpp
-#include "catapult/cwt.hpp"
-#include "catapult/crypto.hpp"
-
-using namespace catapult;
-
-// Create CAT token
-CatToken token;
-// ... populate token fields ...
-
-// Generate ES256 key pair
 auto [privateKey, publicKey] = Es256Algorithm::generateSecureKeyPair();
+Es256Algorithm signer(privateKey, publicKey);
 
-// For signing (requires private key)
-Es256Algorithm signAlgo(privateKey, publicKey);
-
-// Create and sign CWT using builder pattern
-std::string signedCwt = Cwt(ALG_ES256, token)
-    .withKeyId("es256-key-001")
-    .createCwtBase64(CwtMode::Signed, signAlgo);
-std::cout << "Signed CWT: " << signedCwt << std::endl;
-
-// For verification (public key only)
-Es256Algorithm verifyAlgo(publicKey);
-
-try {
-    auto verifiedCwt = Cwt::validateCwtBase64(signedCwt, verifyAlgo);
-    std::cout << "Signature verification successful!" << std::endl;
-    std::cout << "Issuer: " << verifiedCwt.payload.core.iss.value_or("none") << std::endl;
-} catch (const CryptoError& e) {
-    std::cerr << "Signature verification failed: " << e.what() << std::endl;
-}
+std::vector<uint8_t> token = issueCwt(claims, signer, {.kid = "es256-key-001"});
+std::string encoded = issueCwtBase64(claims, signer, {.kid = "es256-key-001"});
 ```
 
-### PS256 (RSASSA-PSS) Single Signature
+`CwtIssueOptions` sets the protected header: `kid`, and `typ`, which
+defaults to `"CAT"` (set it to `std::nullopt` to leave it out).
+
+### PS256 (RSASSA-PSS)
 
 PS256 is the RSASSA-PSS form of RSA signatures (RFC 8230, RFC 7518 §3.5)
 with SHA-256 for both the message digest and the MGF1 digest, and the
@@ -244,110 +122,128 @@ message with the same key will differ, and both will verify. The
 on-wire form of the signature is `modulus/8` bytes (256 for a 2048-bit
 key); no DER/raw transcoding is performed by the signer or verifier.
 
-```cpp
-#include "catapult/cwt.hpp"
-#include "catapult/crypto.hpp"
-
-using namespace catapult;
-
-CatToken token;
-// ... populate token fields ...
-
-// Generate a 2048-bit RSA key pair for PS256.
-auto [privateKey, publicKey] = Ps256Algorithm::generateSecureKeyPair();
-
-// For signing (requires private key).
-Ps256Algorithm signAlgo(privateKey, publicKey);
-
-std::string signedCwt = Cwt(ALG_PS256, token)
-    .withKeyId("ps256-key-001")
-    .createCwtBase64(CwtMode::Signed, signAlgo);
-
-// For verification (public key only).
-Ps256Algorithm verifyAlgo(publicKey);
-
-try {
-    auto verifiedCwt = Cwt::validateCwtBase64(signedCwt, verifyAlgo);
-    std::cout << "PS256 verification successful!" << std::endl;
-} catch (const CryptoError& e) {
-    std::cerr << "PS256 verification failed: " << e.what() << std::endl;
-}
-```
-
+Signing algorithms today are ES256 (COSE alg `-7`) and PS256 (`-37`).
 DPoP proofs (draft-ietf-moq-c4m) are COSE_Sign1 CWTs signed with ES256,
 ES384 or EdDSA; PS256 proofs are accepted only when added to
 `DpopValidatorConfig::allowed_algorithms`. See
 `examples/moqt_dpop_example.cpp` (`--alg=ES256|ES384|EdDSA` or `--all`).
 
-## Multi Signature Operations
+## Verifying
 
-Multi signature operations use COSE_Sign format to support multiple signatures with potentially different algorithms.
-
-### Basic Multi Signature Example
+Build a `CwtVerifier` once, at start-up, and share it: `verify()` is const
+and thread-safe as long as the key resolver is.
 
 ```cpp
-#include "catapult/cwt.hpp"
-#include "catapult/crypto.hpp"
-#include <map>
+// A key set, routed by the token's protected (kid, alg).
+auto keys = std::make_shared<StaticKeyResolver>();
+keys->add("es256-key-001", ALG_ES256, std::make_shared<Es256Algorithm>(publicKey),
+          /*issuers=*/{"auth.example.com"});
+const CwtVerifier verifier(keys);
 
-using namespace catapult;
+// Or a single key, used whatever kid a token carries.
+const CwtVerifier single(std::make_shared<Es256Algorithm>(publicKey));
 
-// Create CAT token
-CatToken token;
-// ... populate token fields ...
-
-// Create different algorithms
-auto [es256PrivKey, es256PubKey] = Es256Algorithm::generateSecureKeyPair();
-auto [es256bPrivKey, es256bPubKey] = Es256Algorithm::generateSecureKeyPair();
-auto hmacKey = HmacSha256Algorithm::generateSecureKey();
-
-Es256Algorithm es256Algo(es256PrivKey, es256PubKey);
-Es256Algorithm es256bAlgo(es256bPrivKey, es256bPubKey);
-HmacSha256Algorithm hmacAlgo(hmacKey);
-
-// Create multi-signed CWT using builder pattern
-std::string multiSignedCwt = Cwt(ALG_ES256, token)
-    .withKeyId("multi-authority-key")
-    .addSignature(es256Algo)    // PKI authority
-    .addSignature(es256bAlgo)   // Secondary authority
-    .addSignature(hmacAlgo)     // Internal authority
-    .createCwtBase64(CwtMode::MultiSigned, es256Algo);
-std::cout << "Multi-signed CWT: " << multiSignedCwt << std::endl;
+auto cwt = verifier.verify(token);           // or verifyBase64(encoded)
+if (!cwt) {
+  log("rejected: {}", rejectionToString(cwt.error()));   // e.g. "bad_signature"
+  return;
+}
+std::cout << cwt->claims.core.iss.value_or("none") << " via " << cwt->kid.value_or("-");
 ```
 
-### Multi Signature Verification
+`verify()` reports every rejection as a `CwtRejection` and throws only
+`std::bad_alloc` (and whatever your `KeyResolver` throws). Checks run
+cheapest first, so a forged or malformed token costs as little as possible:
+size, strict CBOR, COSE structure and header rules, then the key by
+(`kid`, `alg`), then one signature, MAC or AEAD operation, then the claims,
+then `KeyResolver::allowsIssuer`.
+
+| `CwtRejection` | Meaning |
+|----------------|---------|
+| `TooLarge` | over the `ParseLimits` byte limits |
+| `MalformedBase64` | `verifyBase64()`: not base64url |
+| `MalformedCbor` | not strict CBOR, or nested too deep |
+| `BadStructure` | not a COSE message catapult accepts |
+| `BadHeader` | breaks a COSE header rule (RFC 9052 §3), e.g. `crit` |
+| `MissingAlgorithm` | no protected `alg` |
+| `AlgorithmMismatch` | `alg` is not the key's algorithm |
+| `UnsupportedAlgorithm` | `alg` is not one catapult verifies |
+| `UnknownKey` | no key for the token's (`kid`, `alg`) |
+| `BadSignature` | signature, MAC or AEAD tag did not verify |
+| `IssuerNotAllowed` | the key may not sign for the token's `iss` |
+| `BadClaims` | the verified claims do not decode |
+
+Callers that prefer exceptions write `verifier.verify(token).value()`, which
+throws `CwtRejectedError` (a `CatError`; `reason()` gives the kind).
+
+Verification covers the token's bytes. Claims that depend on the request or
+the clock (`exp`, `nbf`, scopes, DPoP, replay) are checked by
+`CatTokenValidator` against `cwt->claims`, on every request.
+
+### Parse limits
+
+A verifier is bound to one `ParseLimits`, checked when it is built: limits
+above the ceilings in `parse_limits.hpp` throw `InvalidParseLimitsError`
+from the constructor, a configuration error rather than a per-token one.
+Pass tighter limits when the transport already caps token size.
+
+## The relay hot path
 
 ```cpp
-// Create algorithm map for verification
-std::map<int64_t, std::reference_wrapper<const CryptographicAlgorithm>> algorithmMap;
+// Start-up.
+const CwtVerifier verifier(keys);
+VerifiedTokenCache cache(verifier);   // verify each token once per session
 
-// Use verification-only algorithms (public keys only). Note that a single
-// algorithmMap entry per algorithm id is used; per-signature key lookup for
-// same-alg-different-key deployments happens via a KeyResolver — see
-// examples/cat_cwt_per_signature_example.cpp.
-Es256Algorithm es256VerifyAlgo(es256PubKey);
+// Per MOQT action.
+auto cwt = cache.verify(token_bytes);
+if (!cwt) return deny(rejectionToString(cwt.error()));
+validator.validate((*cwt)->claims, context);   // exp, scope, DPoP, replay
+```
 
-algorithmMap.emplace(ALG_ES256, std::cref(es256VerifyAlgo));
-algorithmMap.emplace(ALG_HMAC256_256, std::cref(hmacAlgo));
+A cache hit costs a SHA-256 and a lookup and allocates nothing. Without the
+cache, `verify(bytes, buffers)` decodes into recycled `ClaimBuffers`, so a
+token shaped like the previous one decodes without allocating:
 
-// Validate with per-signature algorithms
-try {
-    auto validatedCwt = Cwt::validateMultiSignedCwtBase64(multiSignedCwt, algorithmMap);
-    std::cout << "Multi-signature validation successful!" << std::endl;
-    std::cout << "Validated " << validatedCwt.signatures.size() << " signatures" << std::endl;
-    
-    // Display signature details
-    for (size_t i = 0; i < validatedCwt.signatures.size(); ++i) {
-        std::cout << "Signature " << i << " algorithm ID: " 
-                  << validatedCwt.signatures[i].algorithmId << std::endl;
-    }
-} catch (const CryptoError& e) {
-    std::cerr << "Multi-signature validation failed: " << e.what() << std::endl;
+```cpp
+thread_local ClaimBuffers buffers;
+auto cwt = verifier.verify(token_bytes, buffers);
+if (!cwt) return deny(rejectionToString(cwt.error()));
+// ... authorize with cwt->claims ...
+buffers.recycle(std::move(cwt).value());
+```
+
+## Multi Signature Operations
+
+COSE_Sign carries one signature per key, each under its own algorithm.
+
+```cpp
+auto [esPriv, esPub] = Es256Algorithm::generateSecureKeyPair();
+auto [psPriv, psPub] = Ps256Algorithm::generateSecureKeyPair();
+Es256Algorithm es256(esPriv, esPub);
+Ps256Algorithm ps256(psPriv, psPub);
+
+auto token = issueMultiSignedCwt(claims, {es256, ps256}, {.kid = "multi"});
+
+// One verification key per algorithm.
+const MultiSignedCwtVerifier verifier(
+    {std::make_shared<Es256Algorithm>(esPub), std::make_shared<Ps256Algorithm>(psPub)},
+    MultiSignaturePolicy::RequireAll);   // or RequireAny
+
+auto cwt = verifier.verify(token);
+if (cwt) {
+  for (int64_t alg : cwt->signers) std::cout << "signed with " << alg << "\n";
 }
 ```
 
+`RequireAll` rejects a token that lacks a signature from any configured key;
+`RequireAny` needs at least one, and every signature present must verify.
 
+## Tools and diagnostics
 
+`peekCwtHeader(bytes)` reads `alg`, `kid` and `typ` without verifying
+anything, by the same parse the verifier runs. Use it to show which key a
+token asks for; never to decide anything. `decodeClaims(bytes)` decodes a
+claims set without verifying it, and throws on malformed input; tools use it
+for `--decode-only`. See `tools/c4m_validate.cpp`.
 
-
-For more examples, see the `examples/` directory in the repository.
+For complete programs, see the `examples/` directory.

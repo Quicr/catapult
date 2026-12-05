@@ -129,7 +129,7 @@ inline constexpr const char* kAdmissionRejectUsage =
 inline constexpr const char* kAdmissionRejectOther =
     "catapult.admission.reject.other";
 
-// `Cwt::validateCwt*` outcomes before claim validation. A rise in
+// `CwtVerifier` outcomes before claim validation. A rise in
 // `signature` is a forgery or key-rotation signal; `format` is malformed
 // input.
 inline constexpr const char* kCwtRejectSignature =

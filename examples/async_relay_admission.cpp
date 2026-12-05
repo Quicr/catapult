@@ -271,7 +271,8 @@ class KvUsageStore final : public AsyncUsageStateHook {
 
 int main() {
   // Issuer and client setup (normally separate processes).
-  HmacSha256Algorithm issuer_key(std::vector<uint8_t>(32, 7));
+  auto issuer_key =
+      std::make_shared<HmacSha256Algorithm>(std::vector<uint8_t>(32, 7));
   DpopProofSigner client = DpopProofSigner::generate();
 
   CatToken t;
@@ -290,8 +291,7 @@ int main() {
   auto ckt = client.ckt();
   cnf.ckt = std::vector<uint8_t>(ckt.begin(), ckt.end());
   t.dpop.cnf = cnf;
-  const auto token_bytes =
-      Cwt(ALG_HMAC256_256, t).createCwt(CwtMode::MACed, issuer_key);
+  const auto token_bytes = issueCwt(t, *issuer_key);
 
   // Relay startup: the async stores are what the fleet gate checks.
   auto kv = std::make_shared<RemoteKv>();
@@ -302,6 +302,7 @@ int main() {
   profile.async_usage = std::make_shared<KvUsageStore>(kv);
   profile.min_revalidation = 30s;
   const auto validator = CatTokenValidator::forMoqtRelay(profile);
+  const CwtVerifier verifier(issuer_key);
 
   EventLoop loop;
   int pending = 0;
@@ -330,9 +331,15 @@ int main() {
     ++pending;
     loop.post([&, label, p] {
       // The signature check runs here, on the loop thread.
-      CatToken decoded = Cwt::validateCwt(token_bytes, issuer_key).payload;
+      auto cwt = verifier.verify(token_bytes);
+      if (!cwt) {
+        std::cout << label << ": rejected, " << rejectionToString(cwt.error())
+                  << "\n";
+        --pending;
+        return;
+      }
       validator.admitAsync(
-          std::move(decoded), contextFor(p),
+          std::move(cwt->claims), contextFor(p),
           [&, label](Result<ValidatedCatToken, CatErrorCode> r) {
             auto shared = std::make_shared<decltype(r)>(std::move(r));
             loop.post([&, label, shared] {

@@ -9,7 +9,7 @@ deployment and to detect regressions.
 Each iteration runs the full library admission sequence for one
 authorization request:
 
-1. `Cwt::validateCwt` — CBOR parse + issuer signature verify
+1. `CwtVerifier::verify` — CBOR parse + issuer signature verify
 2. `DpopProofSigner::createProof` (client side) — a fresh
    draft-ietf-moq-c4m COSE_Sign1 proof for each request
 3. `CatTokenValidator::intoValidated` with a shared

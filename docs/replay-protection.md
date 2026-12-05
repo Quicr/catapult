@@ -108,6 +108,7 @@ has no rollback.
 | Backend throws | DPoP: `ReplayStoreExhausted`; usage: admission aborts |
 | `isRevoked()` cannot reach its backend | Must answer `true` |
 | `PolicyCache` hit | Still runs DPoP and `cti` admission (FC-6) |
+| `VerifiedTokenCache` hit | Skips only signature verification and decode; every claim check, DPoP and `catreplay` admission still run |
 | Async store completes with `StoreExhausted`, throws, or completes twice | Rejected; the second completion is ignored |
 | Async store never completes | Request stays pending: adapters must enforce a deadline (§4.5) |
 | Validator has async stores, caller uses synchronous `validate()` on a DPoP / `catreplay` token | Rejected (`MissingRequiredClaimError`); never falls back to a local store |
@@ -136,6 +137,7 @@ The guarantee is only as wide as the store behind it. Each store reports
 | `connection_id` | Relay | Per connection | Per connection, by design |
 | Per-key DPoP rate limiter | `DpopProofValidator` | Per process | **Still per process** |
 | Parsed-key cache | `DpopProofValidator` | Per process | Per process (no security role) |
+| Verified tokens (`VerifiedTokenCache`) | Relay | Per process | Per process; call `clear()` after removing or rotating a key |
 | Clock | Host | Per host | Per host; keep NTP in sync |
 
 ### 4.2 Single relay (`Deployment::SingleRelay`)
@@ -578,9 +580,13 @@ std::optional<ValidatedCatToken> Relay::admit(const Connection& conn,
   ctx.connection_id    = conn.id;               // relay counter, e.g. "42"
   ctx.client_ip        = conn.peer_ip;
   ctx.request_time     = std::chrono::system_clock::now();
+  auto cwt = issuer_.verify(conn.token_bytes);  // a CwtVerifier
+  if (!cwt) {
+    log_.info("reject: {}", rejectionToString(cwt.error()));
+    return std::nullopt;
+  }
   try {
-    Cwt cwt = Cwt::validateCwt(conn.token_bytes, issuer_keys_);
-    return validator_.intoValidated(std::move(cwt.payload), ctx);
+    return validator_.intoValidated(std::move(cwt->claims), ctx);
   } catch (const ReplayAttackError&) {
     // DPoP replay, catreplay replay/revoked, or a store that could not answer.
     metrics_.inc("catapult.admission.reject.replay");
@@ -599,14 +605,10 @@ On an event loop, the same admission without blocking the loop thread
 ```cpp
 void Relay::admitAsync(ConnectionPtr conn, MoqtMessage msg) {
   PolicyContext ctx = contextFor(*conn, msg);           // as above
-  CatToken token;
-  try {
-    token = Cwt::validateCwt(conn->token_bytes, issuer_keys_).payload;
-  } catch (const CatError& e) {
-    return conn->reject(msg, e.errorCode());
-  }
+  auto cwt = issuer_.verify(conn->token_bytes);
+  if (!cwt) return conn->reject(msg, cwt.error());
   // Checks run now, on the loop; only the store writes are asynchronous.
-  validator_.admitAsync(std::move(token), ctx,
+  validator_.admitAsync(std::move(cwt->claims), ctx,
       [loop = loop_, conn, msg](Result<ValidatedCatToken, CatErrorCode> r) {
         auto res = std::make_shared<decltype(r)>(std::move(r));
         loop->post([conn, msg, res] {                   // back on the loop

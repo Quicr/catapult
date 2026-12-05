@@ -74,7 +74,7 @@ Claims:
 
 A rejected token prints `INVALID` with the stage that failed and the error,
 for example `Stage: signature` and
-`Error: SignatureVerificationError: COSE_Sign1 signature verification failed`.
+`Error: CwtRejectedError: CWT rejected: bad_signature`.
 
 ## c4m_generate
 

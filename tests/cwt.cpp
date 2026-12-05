@@ -3,6 +3,8 @@
 #include <cbor.h>
 #include <doctest/doctest.h>
 
+#include <memory>
+
 #include "catapult/crypto.hpp"
 
 using namespace catapult;
@@ -41,57 +43,63 @@ auto createTestToken() {
 
 TEST_CASE("CwtConstruction") {
   auto token = createTestToken();
-  Cwt cwt(ALG_ES256, token);
+  auto key = std::make_shared<Es256Algorithm>();
+  auto bytes = issueCwt(token, *key);
 
-  CHECK(cwt.header.alg == ALG_ES256);
-  CHECK(cwt.header.typ == "CAT");
-  CHECK_FALSE(cwt.header.kid.has_value());
-  CHECK(cwt.payload.core.iss == token.core.iss);
-  CHECK(cwt.payload.cat.catv == token.cat.catv);
+  auto header = peekCwtHeader(bytes);
+  REQUIRE(header);
+  CHECK(header->alg == ALG_ES256);
+  CHECK(header->typ == "CAT");
+  CHECK_FALSE(header->kid.has_value());
+
+  auto cwt = CwtVerifier(key).verify(bytes);
+  REQUIRE(cwt);
+  CHECK(cwt->claims.core.iss == token.core.iss);
+  CHECK(cwt->claims.cat.catv == token.cat.catv);
 }
 
 TEST_CASE("CwtWithKeyId") {
   auto token = createTestToken();
-  Cwt cwt(ALG_HMAC256_256, token);
-  cwt.withKeyId("test-key-id");
+  HmacSha256Algorithm key(std::vector<uint8_t>(32, 0x42));
+  auto bytes = issueCwt(token, key, {.kid = "test-key-id"});
 
-  CHECK(cwt.header.kid == "test-key-id");
+  auto header = peekCwtHeader(bytes);
+  REQUIRE(header);
+  CHECK(header->kid == "test-key-id");
 }
 
 TEST_CASE("CwtHeaderTypes") {
-  CwtHeader header1(ALG_HMAC256_256);
-  CHECK(header1.alg == ALG_HMAC256_256);
-  CHECK(header1.typ == "CAT");
-  CHECK_FALSE(header1.kid.has_value());
+  // Issued tokens carry typ "CAT" unless told otherwise; a header read
+  // back holds only what the token carries.
+  const CwtIssueOptions options;
+  CHECK(options.typ == "CAT");
+  CHECK_FALSE(options.kid.has_value());
 
-  CwtHeader header2(ALG_ES256);
-  CHECK(header2.alg == ALG_ES256);
-  CHECK(header2.typ == "CAT");
+  const CwtHeader header;
+  CHECK(header.alg == 0);
+  CHECK_FALSE(header.kid.has_value());
+  CHECK_FALSE(header.typ.has_value());
 }
 
 TEST_CASE("PayloadEncoding") {
   auto token = createTestToken();
-  Cwt cwt(ALG_HMAC256_256, token);
-
   REQUIRE_NOTHROW({
-    auto encoded = cwt.encodePayload();
+    auto encoded = encodeClaims(token);
     CHECK_FALSE(encoded.empty());
   });
 
   CatToken emptyToken;
-  Cwt emptyCwt(ALG_ES256, emptyToken);
   REQUIRE_NOTHROW({
-    auto emptyEncoded = emptyCwt.encodePayload();
+    auto emptyEncoded = encodeClaims(emptyToken);
     CHECK_FALSE(emptyEncoded.empty());
   });
 }
 
 TEST_CASE("PayloadDecoding") {
   auto token = createTestToken();
-  Cwt cwt(ALG_HMAC256_256, token);
 
-  auto encoded = cwt.encodePayload();
-  auto decoded = Cwt::decodePayload(encoded);
+  auto encoded = encodeClaims(token);
+  auto decoded = decodeClaims(encoded);
 
   CHECK(decoded.core.iss == token.core.iss);
   CHECK(decoded.core.aud == token.core.aud);
@@ -103,9 +111,8 @@ TEST_CASE("PayloadDecoding") {
   CHECK(decoded.cat.geohash->asString() == "gcpvj");
 
   CatToken emptyToken;
-  Cwt emptyCwt(ALG_ES256, emptyToken);
-  auto emptyEncoded = emptyCwt.encodePayload();
-  auto emptyDecoded = Cwt::decodePayload(emptyEncoded);
+  auto emptyEncoded = encodeClaims(emptyToken);
+  auto emptyDecoded = decodeClaims(emptyEncoded);
 
   CHECK_FALSE(emptyDecoded.core.iss.has_value());
   CHECK_FALSE(emptyDecoded.core.aud.has_value());
@@ -115,12 +122,12 @@ TEST_CASE("PayloadDecoding") {
 
 TEST_CASE("PayloadDecodingInvalidCbor") {
   std::vector<uint8_t> invalidData = {0xFF, 0xFF, 0xFF};
-  CHECK_THROWS_AS(Cwt::decodePayload(invalidData), InvalidCborError);
+  CHECK_THROWS_AS(decodeClaims(invalidData), InvalidCborError);
 }
 
 TEST_CASE("PayloadDecodingNonMapCbor") {
   std::vector<uint8_t> arrayData = {0x83, 0x01, 0x02, 0x03};
-  CHECK_THROWS_AS(Cwt::decodePayload(arrayData), InvalidTokenFormatError);
+  CHECK_THROWS_AS(decodeClaims(arrayData), InvalidTokenFormatError);
 }
 
 TEST_CASE("RoundtripEncodingDecoding") {
@@ -135,14 +142,11 @@ TEST_CASE("RoundtripEncodingDecoding") {
                            .withReplayProtection(CatReplayMode::RejectOnReplay)
                            .withProofOfPossession(makePor());
 
-  Cwt cwt(ALG_ES256, originalToken);
+  auto encoded1 = encodeClaims(originalToken);
+  auto decoded1 = decodeClaims(encoded1);
 
-  auto encoded1 = cwt.encodePayload();
-  auto decoded1 = Cwt::decodePayload(encoded1);
-
-  Cwt cwt2(ALG_ES256, decoded1);
-  auto encoded2 = cwt2.encodePayload();
-  auto decoded2 = Cwt::decodePayload(encoded2);
+  auto encoded2 = encodeClaims(decoded1);
+  auto decoded2 = decodeClaims(encoded2);
 
   CHECK(decoded1.core.iss == decoded2.core.iss);
   CHECK(decoded1.core.aud == decoded2.core.aud);
@@ -153,8 +157,7 @@ TEST_CASE("RoundtripEncodingDecoding") {
 
 TEST_CASE("PayloadValidation") {
   auto token = createTestToken();
-  Cwt cwt(ALG_HMAC256_256, token);
-  auto encoded = cwt.encodePayload();
+  auto encoded = encodeClaims(token);
 
   struct cbor_load_result result;
   cbor_item_t* item = cbor_load(encoded.data(), encoded.size(), &result);
@@ -229,9 +232,8 @@ TEST_CASE("PayloadValidation") {
 // semantics for that version.
 TEST_CASE("CatvRejectsUnsupportedVersion") {
   auto token = CatToken().withIssuer("https://test.com").withVersion(2);
-  Cwt cwt(ALG_HMAC256_256, token);
-  auto encoded = cwt.encodePayload();
-  CHECK_THROWS_AS(Cwt::decodePayload(encoded), InvalidClaimValueError);
+  auto encoded = encodeClaims(token);
+  CHECK_THROWS_AS(decodeClaims(encoded), InvalidClaimValueError);
 }
 
 // C-01: catgeoiso3166 wire shape (alpha-2 / alpha-3 / numeric-3). Reject any
@@ -241,18 +243,17 @@ TEST_CASE("CatgeoIso3166RejectsMalformedCodes") {
   auto make = [](std::vector<std::string> codes) {
     auto token = CatToken().withIssuer("https://test.com").withVersion(1);
     token.cat.catgeoiso3166 = std::move(codes);
-    Cwt cwt(ALG_HMAC256_256, token);
-    return cwt.encodePayload();
+    return encodeClaims(token);
   };
 
   // Lowercase alpha-2 — rejected.
-  CHECK_THROWS_AS(Cwt::decodePayload(make({"us"})), InvalidClaimValueError);
+  CHECK_THROWS_AS(decodeClaims(make({"us"})), InvalidClaimValueError);
   // Length 4 — rejected.
-  CHECK_THROWS_AS(Cwt::decodePayload(make({"USAA"})), InvalidClaimValueError);
+  CHECK_THROWS_AS(decodeClaims(make({"USAA"})), InvalidClaimValueError);
   // Digits with alpha in a 3-char code — rejected.
-  CHECK_THROWS_AS(Cwt::decodePayload(make({"U1S"})), InvalidClaimValueError);
+  CHECK_THROWS_AS(decodeClaims(make({"U1S"})), InvalidClaimValueError);
   // Well-formed shapes accepted.
-  REQUIRE_NOTHROW(Cwt::decodePayload(make({"US", "USA", "840"})));
+  REQUIRE_NOTHROW(decodeClaims(make({"US", "USA", "840"})));
 }
 
 // C-01: cnf.jkt is a 32-byte SHA-256 JWK thumbprint (RFC 7638). A shorter or
@@ -264,18 +265,15 @@ TEST_CASE("CnfJktMustBe32Bytes") {
     CatConfirmation cnf;
     cnf.jkt = std::move(jkt);
     token.dpop.cnf = cnf;
-    Cwt cwt(ALG_HMAC256_256, token);
-    return cwt.encodePayload();
+    return encodeClaims(token);
   };
 
   std::vector<uint8_t> short_jkt(20, 0xAA);
-  CHECK_THROWS_AS(Cwt::decodePayload(make(short_jkt)),
-                  InvalidClaimValueError);
+  CHECK_THROWS_AS(decodeClaims(make(short_jkt)), InvalidClaimValueError);
   std::vector<uint8_t> long_jkt(48, 0xAA);
-  CHECK_THROWS_AS(Cwt::decodePayload(make(long_jkt)),
-                  InvalidClaimValueError);
+  CHECK_THROWS_AS(decodeClaims(make(long_jkt)), InvalidClaimValueError);
   std::vector<uint8_t> good_jkt(32, 0xAA);
-  REQUIRE_NOTHROW(Cwt::decodePayload(make(good_jkt)));
+  REQUIRE_NOTHROW(decodeClaims(make(good_jkt)));
 }
 
 // C-01: catdpop is a CBOR map with integer labels 0 (window_seconds, uint)
@@ -293,9 +291,8 @@ TEST_CASE("CatdpopFailsClosedOnMalformedSubfields") {
     CatConfirmation cnf;
     cnf.ckt = std::vector<uint8_t>(32, 0x11);
     token.dpop.cnf = cnf;
-    Cwt cwt(ALG_HMAC256_256, token);
-    auto encoded = cwt.encodePayload();
-    auto decoded = Cwt::decodePayload(encoded);
+    auto encoded = encodeClaims(token);
+    auto decoded = decodeClaims(encoded);
     REQUIRE(decoded.dpop.catdpop.has_value());
     CHECK(decoded.dpop.catdpop->window_seconds == 60);
     CHECK(decoded.dpop.catdpop->honor_jti == true);
@@ -312,17 +309,17 @@ TEST_CASE("CatdpopFailsClosedOnMalformedSubfields") {
     //     18 3c        uint 60
     std::vector<uint8_t> payload = {0xa1, 0x19, 0x01, 0x41, 0xa1, 0x63,
                                     'b',  'a',  'd',  0x18, 0x3c};
-    CHECK_THROWS_AS(Cwt::decodePayload(payload), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(payload), InvalidClaimValueError);
   }
 
   // catdpop jti must be 0 or 1 (draft vectors use uints, not bools).
   {
     // { 321: { 1: 2 } }
     std::vector<uint8_t> payload = {0xa1, 0x19, 0x01, 0x41, 0xa1, 0x01, 0x02};
-    CHECK_THROWS_AS(Cwt::decodePayload(payload), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(payload), InvalidClaimValueError);
     // { 321: { 1: "1" } }
     std::vector<uint8_t> text = {0xa1, 0x19, 0x01, 0x41, 0xa1, 0x01, 0x61, '1'};
-    CHECK_THROWS_AS(Cwt::decodePayload(text), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(text), InvalidClaimValueError);
   }
   {
     // { 8: {5: ckt}, 321: {0: 60, 1: 1} }: `1: 1` is the draft's encoding
@@ -332,18 +329,18 @@ TEST_CASE("CatdpopFailsClosedOnMalformedSubfields") {
     for (uint8_t b : {0x19, 0x01, 0x41, 0xa2, 0x00, 0x18, 0x3c, 0x01, 0x01}) {
       payload.push_back(b);
     }
-    auto token = Cwt::decodePayload(payload);
+    auto token = decodeClaims(payload);
     REQUIRE(token.dpop.catdpop.has_value());
     CHECK(token.dpop.catdpop->honor_jti == true);
 
     // Same without cnf, without a window, or with an unknown setting.
     std::vector<uint8_t> no_cnf = {0xa1, 0x19, 0x01, 0x41, 0xa2,
                                    0x00, 0x18, 0x3c, 0x01, 0x01};
-    CHECK_THROWS_AS(Cwt::decodePayload(no_cnf), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(no_cnf), InvalidClaimValueError);
     std::vector<uint8_t> no_window = {0xa1, 0x19, 0x01, 0x41, 0xa1, 0x01, 0x01};
-    CHECK_THROWS_AS(Cwt::decodePayload(no_window), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(no_window), InvalidClaimValueError);
     std::vector<uint8_t> unknown = {0xa1, 0x19, 0x01, 0x41, 0xa2,
                                     0x00, 0x18, 0x3c, 0x07, 0x01};
-    CHECK_THROWS_AS(Cwt::decodePayload(unknown), InvalidClaimValueError);
+    CHECK_THROWS_AS(decodeClaims(unknown), InvalidClaimValueError);
   }
 }

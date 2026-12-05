@@ -126,7 +126,7 @@ CatTokenValidator validator;                          // for multi-relay fleets
 validator.withDpopValidator(dpop);
 
 // per action
-auto cwt = Cwt::validateCwt(token_bytes, issuer_key);
+auto cwt = issuer.verify(token_bytes).value();  // issuer: a CwtVerifier
 PolicyContext ctx;
 ctx.presented_token  = token_bytes;
 ctx.dpop_proof_bytes = proof;
@@ -134,7 +134,7 @@ ctx.moqt_action      = moqt_actions::SUBSCRIBE;
 ctx.moqt_namespace   = ns.view();
 ctx.moqt_track       = moqtBytes(track);
 ctx.connection_id    = conn_id;
-auto validated = validator.intoValidated(cwt.payload, ctx);
+auto validated = validator.intoValidated(std::move(cwt.claims), ctx);
 ```
 
 ## Validation order

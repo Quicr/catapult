@@ -9,6 +9,8 @@
 #include "catapult/moqt_claims.hpp"
 #include "catapult/dpop.hpp"
 #include <chrono>
+#include <memory>
+#include <optional>
 #include <vector>
 #include <numeric>
 
@@ -42,12 +44,10 @@ struct TestFixture {
         base_token.extended.setMoqtClaims(std::move(moqt));
 
         HmacSha256Algorithm hmac(hmac_key);
-        Cwt hmac_cwt(ALG_HMAC256_256, base_token);
-        hmac_token = hmac_cwt.createCwtBase64(CwtMode::MACed, hmac);
+        hmac_token = issueCwtBase64(base_token, hmac);
 
         Es256Algorithm es256(es256_private, es256_public);
-        Cwt es256_cwt(ALG_ES256, base_token);
-        es256_token = es256_cwt.createCwtBase64(CwtMode::Signed, es256);
+        es256_token = issueCwtBase64(base_token, es256);
     }
 };
 
@@ -55,7 +55,8 @@ struct TestFixture {
 
 TEST_CASE("HMAC token validation throughput", "[performance][hmac]") {
     TestFixture fixture;
-    HmacSha256Algorithm hmac(fixture.hmac_key);
+    const CwtVerifier verifier(
+        std::make_shared<HmacSha256Algorithm>(fixture.hmac_key));
 
     constexpr size_t iterations = 100000;
     size_t successful = 0;
@@ -63,12 +64,9 @@ TEST_CASE("HMAC token validation throughput", "[performance][hmac]") {
     auto start = std::chrono::high_resolution_clock::now();
 
     for (size_t i = 0; i < iterations; ++i) {
-        try {
-            auto validated = Cwt::validateCwtBase64(fixture.hmac_token, hmac);
-            if (validated.payload.core.iss.has_value()) {
-                ++successful;
-            }
-        } catch (...) {
+        auto validated = verifier.verifyBase64(fixture.hmac_token);
+        if (validated && validated->claims.core.iss.has_value()) {
+            ++successful;
         }
     }
 
@@ -87,7 +85,8 @@ TEST_CASE("HMAC token validation throughput", "[performance][hmac]") {
 
 TEST_CASE("ES256 token validation throughput", "[performance][es256]") {
     TestFixture fixture;
-    Es256Algorithm verifier(fixture.es256_public);
+    const CwtVerifier verifier(
+        std::make_shared<Es256Algorithm>(fixture.es256_public));
 
     constexpr size_t iterations = 10000;  // Fewer iterations for asymmetric
     size_t successful = 0;
@@ -95,12 +94,9 @@ TEST_CASE("ES256 token validation throughput", "[performance][es256]") {
     auto start = std::chrono::high_resolution_clock::now();
 
     for (size_t i = 0; i < iterations; ++i) {
-        try {
-            auto validated = Cwt::validateCwtBase64(fixture.es256_token, verifier);
-            if (validated.payload.core.iss.has_value()) {
-                ++successful;
-            }
-        } catch (...) {
+        auto validated = verifier.verifyBase64(fixture.es256_token);
+        if (validated && validated->claims.core.iss.has_value()) {
+            ++successful;
         }
     }
 
@@ -245,8 +241,7 @@ TEST_CASE("Token creation throughput", "[performance][creation]") {
             .expiresIn(std::chrono::hours{1})
             .build();
 
-        Cwt cwt(ALG_ES256, token);
-        auto encoded = cwt.createCwtBase64(CwtMode::Signed, signer);
+        auto encoded = issueCwtBase64(token, signer);
         if (!encoded.empty()) {
             ++created;
         }
@@ -267,17 +262,15 @@ TEST_CASE("Token creation throughput", "[performance][creation]") {
 namespace {
 
 struct E2eSetup {
-    std::vector<uint8_t> auth_pub;
-    std::unique_ptr<Es256Algorithm> auth_verifier;
+    std::optional<CwtVerifier> verifier;
     DpopProofSigner client = DpopProofSigner::generate(ALG_ES256);
     std::vector<uint8_t> token_bytes;
     DpopRequest req;
 
     E2eSetup() {
         auto [priv, pub] = Es256Algorithm::generateSecureKeyPair();
-        auth_pub = pub;
         Es256Algorithm signer(priv, pub);
-        auth_verifier = std::make_unique<Es256Algorithm>(auth_pub);
+        verifier.emplace(std::make_shared<Es256Algorithm>(pub));
 
         auto token = CatToken::builder()
             .issuer("auth.example.com")
@@ -290,8 +283,7 @@ struct E2eSetup {
         token.dpop.cnf = std::move(cnf);
         token.withMoqtScope(std::vector<int>{moqt_actions::PUBLISH},
                             MoqtNamespaceMatch::exactly({"ns"}));
-        Cwt cwt(ALG_ES256, token);
-        token_bytes = cwt.createCwt(CwtMode::Signed, signer);
+        token_bytes = issueCwt(token, signer);
     }
 
     PolicyContext ctx(const std::vector<uint8_t>& proof) const {
@@ -326,8 +318,8 @@ TEST_CASE("End-to-end relay validation throughput", "[performance][e2e]") {
     auto start = std::chrono::high_resolution_clock::now();
     for (size_t i = 0; i < iterations; ++i) {
         // Full relay path: issuer signature, claims, DPoP, scopes.
-        auto cwt = Cwt::validateCwt(e.token_bytes, *e.auth_verifier);
-        if (validator.tryValidate(cwt.payload, e.ctx(proofs[i])) ==
+        auto cwt = e.verifier->verify(e.token_bytes);
+        if (cwt && validator.tryValidate(cwt->claims, e.ctx(proofs[i])) ==
             CatErrorCode::SUCCESS) {
             ++authorized;
         }
@@ -347,7 +339,7 @@ TEST_CASE("End-to-end relay validation with token cache", "[performance][e2e][ca
     auto dpop = std::make_shared<DpopProofValidator>(unlimited);
     CatTokenValidator validator;
     validator.withDpopValidator(dpop);
-    auto cached = Cwt::validateCwt(e.token_bytes, *e.auth_verifier);
+    auto cached = e.verifier->verify(e.token_bytes).value();
 
     constexpr size_t iterations = 20000;
     std::vector<std::vector<uint8_t>> proofs;
@@ -359,7 +351,7 @@ TEST_CASE("End-to-end relay validation with token cache", "[performance][e2e][ca
     size_t authorized = 0;
     auto start = std::chrono::high_resolution_clock::now();
     for (size_t i = 0; i < iterations; ++i) {
-        if (validator.tryValidate(cached.payload, e.ctx(proofs[i])) ==
+        if (validator.tryValidate(cached.claims, e.ctx(proofs[i])) ==
             CatErrorCode::SUCCESS) {
             ++authorized;
         }

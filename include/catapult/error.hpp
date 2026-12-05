@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <variant>
 
 namespace catapult {
@@ -336,11 +337,31 @@ class SystemCallError : public CatError {
 };
 
 /**
- * @brief Result type for better error handling without exceptions
- * Inspired by Rust's Result and C++23's std::expected
+ * @brief Throw the exception that stands for a Result's error `e`: `e`
+ *        itself when it is an exception, a CatError for a CatErrorCode,
+ *        and otherwise whatever `throwResultError(e)`, found by
+ *        argument-dependent lookup, throws.
+ */
+template <typename E>
+[[noreturn]] void raiseResultError(const E& e) {
+  if constexpr (std::is_base_of_v<std::exception, E>) {
+    throw e;
+  } else if constexpr (std::is_same_v<E, CatErrorCode>) {
+    throw CatError(e);
+  } else {
+    throwResultError(e);
+  }
+}
+
+/**
+ * @brief A value or the error that stopped it, without exceptions.
+ *
+ * Inspired by Rust's Result and C++23's std::expected. `value()`, `*` and
+ * `->` are checked: on an error they throw (see raiseResultError), so a
+ * caller that prefers exceptions writes `f().value()`.
  */
 template <typename T, typename E = CatError>
-class Result {
+class [[nodiscard]] Result {
  public:
   // Constructors
   Result(const T& value) : data_(value) {}
@@ -359,25 +380,25 @@ class Result {
 
   // Value access (throws if error)
   const T& value() const& {
-    if (isError()) {
-      throw std::get<E>(data_);
-    }
+    if (isError()) raiseResultError(std::get<E>(data_));
     return std::get<T>(data_);
   }
 
   T& value() & {
-    if (isError()) {
-      throw std::get<E>(data_);
-    }
+    if (isError()) raiseResultError(std::get<E>(data_));
     return std::get<T>(data_);
   }
 
   T&& value() && {
-    if (isError()) {
-      throw std::get<E>(data_);
-    }
+    if (isError()) raiseResultError(std::get<E>(data_));
     return std::move(std::get<T>(data_));
   }
+
+  const T& operator*() const& { return value(); }
+  T& operator*() & { return value(); }
+  T&& operator*() && { return std::move(*this).value(); }
+  const T* operator->() const { return &value(); }
+  T* operator->() { return &value(); }
 
   // Safe value access
   const T& valueOr(const T& defaultValue) const& noexcept {

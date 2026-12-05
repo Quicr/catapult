@@ -11,7 +11,7 @@
  *   - every iteration picks a random flow, generates a fresh DPoP
  *     proof (fresh `cti` so replay tracking exercises insertion, not the
  *     replay-hit fast path), and runs the full admission sequence:
- *     `Cwt::validateCwt` → `CatTokenValidator::intoValidated` (which
+ *     `CwtVerifier::verify` → `CatTokenValidator::intoValidated` (which
  *     verifies the proof, checks the MOQT scope and commits the proof
  *     `cti` to the replay store)
  *   - a small fraction of iterations (`--replay-pct`) intentionally
@@ -262,8 +262,8 @@ int main(int argc, char** argv) {
 
   auto [issuer_priv, issuer_pub] = Es256Algorithm::generateSecureKeyPair();
   Es256Algorithm issuer_signer(issuer_priv, issuer_pub);
-  auto issuer_verifier =
-      std::make_shared<Es256Algorithm>(issuer_pub);  // used by every worker
+  const CwtVerifier issuer_verifier(
+      std::make_shared<Es256Algorithm>(issuer_pub));  // used by every worker
 
   std::fprintf(stderr, "load_harness: setting up %d flows...\n", cfg.flows);
 
@@ -298,8 +298,7 @@ int main(int argc, char** argv) {
             // PUBLISH any track in namespace ("live").
             token.withMoqtActions<moqt_actions::PUBLISH>(
                 MoqtNamespaceMatch::exactly({"live"}));
-            Cwt cwt(ALG_ES256, token);
-            return cwt.createCwt(CwtMode::Signed, issuer_signer);
+            return issueCwt(token, issuer_signer);
           };
 
           f.cwt_bytes = build_token(1h);
@@ -392,10 +391,10 @@ int main(int argc, char** argv) {
         auto op_start = std::chrono::steady_clock::now();
         bool allowed = false;
         int reject_class = 0;  // 0=other,1=sig,2=expired,3=replay
-        try {
-          Cwt cwt = Cwt::validateCwt(
-              std::span<const uint8_t>(cwt_bytes.data(), cwt_bytes.size()),
-              *issuer_verifier);
+        auto cwt = issuer_verifier.verify(cwt_bytes);
+        if (!cwt) {
+          reject_class = cwt.error() == CwtRejection::BadSignature ? 1 : 0;
+        } else try {
           PolicyContext pctx;
           pctx.presented_token = std::span<const uint8_t>(cwt_bytes);
           pctx.dpop_proof_bytes = std::span<const uint8_t>(proof);
@@ -405,11 +404,9 @@ int main(int argc, char** argv) {
           // Verifies the DPoP proof, checks the MOQT scope, then commits
           // the proof `cti` to the shared replay store.
           auto validated =
-              cat_validator.intoValidated(std::move(cwt.payload), pctx);
+              cat_validator.intoValidated(std::move(cwt->claims), pctx);
           (void)validated;
           allowed = true;
-        } catch (const SignatureVerificationError&) {
-          reject_class = 1;
         } catch (const TokenExpiredError&) {
           reject_class = 2;
         } catch (const ReplayAttackError&) {

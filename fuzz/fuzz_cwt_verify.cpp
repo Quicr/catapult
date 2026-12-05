@@ -1,0 +1,66 @@
+// Fuzz target: CwtVerifier on attacker bytes. verify() must report every
+// rejection without throwing (an escaping exception is a crash). A verifier
+// holding one key and one routing by (kid, alg) to that key must agree on
+// every token the resolver can route, and a verify through recycled
+// ClaimBuffers must give the same claims. Seeds named mac_*.bin are MACed
+// with kFuzzKey, so mutations of them reach the claims as well.
+
+#include <cstdint>
+#include <cstdlib>
+#include <exception>
+#include <memory>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "catapult/crypto.hpp"
+#include "catapult/cwt.hpp"
+#include "catapult/key_resolver.hpp"
+
+using namespace catapult;
+
+namespace {
+
+const std::vector<uint8_t> kFuzzKey(32, 0x2b);
+
+struct Verifiers {
+  CwtVerifier oneKey{std::make_shared<HmacSha256Algorithm>(kFuzzKey)};
+  CwtVerifier byKid{[] {
+    auto keys = std::make_shared<StaticKeyResolver>();
+    keys->add("k1", ALG_HMAC256_256,
+              std::make_shared<HmacSha256Algorithm>(kFuzzKey));
+    keys->add("", ALG_HMAC256_256,
+              std::make_shared<HmacSha256Algorithm>(kFuzzKey));
+    return keys;
+  }()};
+  ClaimBuffers buffers;
+};
+
+// Some decodable claims do not re-encode; both sides must agree on that.
+std::optional<std::vector<uint8_t>> encoded(const CatToken& claims) {
+  try {
+    return encodeClaims(claims);
+  } catch (const std::exception&) {
+    return std::nullopt;
+  }
+}
+
+}  // namespace
+
+extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
+  static Verifiers v;
+  const std::span<const uint8_t> in(data, size);
+
+  const auto one = v.oneKey.verify(in);
+  const auto routed = v.byKid.verify(in);
+  if (routed && !one) std::abort();
+  if (one && (!one->kid || *one->kid == "k1") && !routed) std::abort();
+
+  auto recycled = v.byKid.verify(in, v.buffers);
+  if (recycled.isSuccess() != routed.isSuccess()) std::abort();
+  if (recycled) {
+    if (encoded(recycled->claims) != encoded(routed->claims)) std::abort();
+    v.buffers.recycle(std::move(recycled).value());
+  }
+  return 0;
+}

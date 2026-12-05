@@ -39,8 +39,7 @@ struct AuthorizationResult {
  *                    is computed over these bytes)
  * @param proof_bytes DPoP proof that accompanied the MOQT message
  * @param request     action / namespace / track taken from the MOQT message
- * @param verifier    Algorithm with issuer's public key for signature
- *                    verification
+ * @param verifier    CwtVerifier holding the issuer's public key
  * @param validator   Configured CatTokenValidator (expected issuers,
  *                    audiences, DPoP validator)
  * @return AuthorizationResult with an immutable ValidatedCatToken on success
@@ -48,14 +47,20 @@ struct AuthorizationResult {
 AuthorizationResult authorize_moqt(std::span<const uint8_t> cwt_bytes,
                                    std::span<const uint8_t> proof_bytes,
                                    const MoqtRequest& request,
-                                   const CryptographicAlgorithm& verifier,
+                                   const CwtVerifier& verifier,
                                    const CatTokenValidator& validator) {
   AuthorizationResult result;
 
-  try {
-    // Validate signature and deserialize directly from raw CBOR bytes
-    Cwt cwt = Cwt::validateCwt(cwt_bytes, verifier);
+  // Verify the signature and decode the claims from the raw CBOR bytes. A
+  // bad token is reported as a CwtRejection, not thrown.
+  auto cwt = verifier.verify(cwt_bytes);
+  if (!cwt) {
+    result.reason =
+        "CWT rejected: " + std::string(rejectionToString(cwt.error()));
+    return result;
+  }
 
+  try {
     PolicyContext ctx;
     ctx.presented_token = cwt_bytes;
     ctx.dpop_proof_bytes = proof_bytes;
@@ -65,15 +70,9 @@ AuthorizationResult authorize_moqt(std::span<const uint8_t> cwt_bytes,
 
     // Consume the parsed CatToken into a ValidatedCatToken; on failure
     // intoValidated throws and no ValidatedCatToken is produced.
-    result.token.emplace(validator.intoValidated(std::move(cwt.payload), ctx));
+    result.token.emplace(validator.intoValidated(std::move(cwt->claims), ctx));
     result.authorized = true;
     result.reason = "All validations passed";
-  } catch (const SignatureVerificationError& e) {
-    result.reason = std::string("CWT signature invalid: ") + e.what();
-  } catch (const InvalidTokenFormatError& e) {
-    result.reason = std::string("Invalid CWT format: ") + e.what();
-  } catch (const CryptoError& e) {
-    result.reason = std::string("CWT validation failed: ") + e.what();
   } catch (const DpopValidationError& e) {
     result.reason = std::string("DPoP proof rejected: ") + e.what();
   } catch (const CatError& e) {
@@ -96,7 +95,9 @@ int main() {
   auto [issuer_private, issuer_public] =
       Es256Algorithm::generateSecureKeyPair();
   Es256Algorithm issuer_signer(issuer_private, issuer_public);
-  Es256Algorithm issuer_verifier(issuer_public);  // Relay only has public key
+  // The relay only has the public key.
+  const CwtVerifier issuer_verifier(
+      std::make_shared<Es256Algorithm>(issuer_public));
 
   // Client's DPoP key pair
   const DpopProofSigner client_keys = DpopProofSigner::generate(ALG_ES256);
@@ -125,9 +126,7 @@ int main() {
   // ========================================
 
   std::cout << "Step 1: Auth server serializes token to CWT\n";
-  Cwt cwt(ALG_ES256, token);
-  std::vector<uint8_t> cwt_bytes =
-      cwt.createCwt(CwtMode::Signed, issuer_signer);
+  std::vector<uint8_t> cwt_bytes = issueCwt(token, issuer_signer);
   std::cout << "  CWT size: " << cwt_bytes.size() << " bytes\n\n";
 
   // ========================================

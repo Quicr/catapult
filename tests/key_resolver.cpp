@@ -75,33 +75,28 @@ TEST_SUITE("StaticKeyResolver") {
   }
 }
 
-TEST_SUITE("Cwt::validateCwt with KeyResolver") {
+TEST_SUITE("CwtVerifier with KeyResolver") {
   TEST_CASE("Round-trip through a StaticKeyResolver succeeds") {
     auto hmac = makeHmac(0x33);
-    Cwt cwt(ALG_HMAC256_256, makeToken());
-    cwt.withKeyId("kid-round-trip");
-    auto bytes = cwt.createCwt(CwtMode::MACed, *hmac);
+    auto bytes = issueCwt(makeToken(), *hmac, {.kid = "kid-round-trip"});
 
-    StaticKeyResolver resolver;
-    resolver.add("kid-round-trip", ALG_HMAC256_256, hmac);
+    auto resolver = std::make_shared<StaticKeyResolver>();
+    resolver->add("kid-round-trip", ALG_HMAC256_256, hmac);
 
-    auto validated = Cwt::validateCwt(bytes, resolver);
-    // Payload survives round-trip; header.kid on the returned Cwt is a
-    // library implementation detail (currently not propagated), but the
-    // signature verified against the resolver-provided key, which is the
-    // property under test.
-    CHECK(validated.payload.core.iss.value_or("") == "issuer");
+    auto validated = CwtVerifier(resolver).verify(bytes);
+    REQUIRE(validated);
+    CHECK(validated->claims.core.iss.value_or("") == "issuer");
+    CHECK(validated->kid == "kid-round-trip");
   }
 
   TEST_CASE("Resolver miss fails the whole validation") {
     auto hmac = makeHmac(0x44);
-    Cwt cwt(ALG_HMAC256_256, makeToken());
-    cwt.withKeyId("kid-A");
-    auto bytes = cwt.createCwt(CwtMode::MACed, *hmac);
+    auto bytes = issueCwt(makeToken(), *hmac, {.kid = "kid-A"});
 
-    StaticKeyResolver resolver;
-    resolver.add("kid-B", ALG_HMAC256_256, hmac);
+    auto resolver = std::make_shared<StaticKeyResolver>();
+    resolver->add("kid-B", ALG_HMAC256_256, hmac);
 
-    CHECK_THROWS_AS(Cwt::validateCwt(bytes, resolver), MissingKeyError);
+    CHECK(CwtVerifier(resolver).verify(bytes).error() ==
+          CwtRejection::UnknownKey);
   }
 }

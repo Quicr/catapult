@@ -38,7 +38,7 @@ int main() {
     token.withConfirmation(std::move(cnf));
     token.withMoqtActions<moqt_actions::PUBLISH>(
         MoqtNamespaceMatch::exactly({"example.com", "my-stream"}));
-    received_token = Cwt(ALG_ES256, token).createCwt(CwtMode::Signed, issuer);
+    received_token = issueCwt(token, issuer);
   }
   std::cout << "Received token from auth server (" << received_token.size()
             << " bytes)\n\n";

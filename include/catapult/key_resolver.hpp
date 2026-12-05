@@ -2,7 +2,7 @@
  * @file key_resolver.hpp
  * @brief Pluggable verification-key lookup for CWT / DPoP validation.
  *
- * `Cwt::validateCwt()` takes a fully-resolved `CryptographicAlgorithm` today
+ * `CwtVerifier` routes each token to a key through a `KeyResolver`,
  * because catapult itself does not know which key material to trust — that
  * decision belongs to the deployment (a relay may resolve keys from a
  * hosted JWKS URL, a signed feed, a local file, or a preprovisioned map).
@@ -103,9 +103,25 @@ class KeyResolver {
                                                 int64_t alg) const = 0;
 
   /**
+   * @brief resolve() without throwing: nullptr when no key matches.
+   *
+   * Used by `CwtVerifier`, so that a token naming an unknown key
+   * is rejected without an exception. The default calls resolve() and
+   * catches; resolvers that see many unknown kids should override it.
+   */
+  virtual const CryptographicAlgorithm* find(std::string_view kid,
+                                             int64_t alg) const {
+    try {
+      return &resolve(kid, alg);
+    } catch (const CatError&) {
+      return nullptr;
+    }
+  }
+
+  /**
    * @brief May the key registered for (kid, alg) sign tokens for `iss`?
    *
-   * Called by `Cwt::validateCwt(bytes, resolver)` after the signature has
+   * Called by `CwtVerifier::verify()` after the signature has
    * verified. In a key set shared by several issuers, binding each key to
    * its issuer stops one tenant's key from minting tokens that claim to come
    * from another. The default allows any issuer.
@@ -168,6 +184,8 @@ class StaticKeyResolver final : public KeyResolver {
 
   const CryptographicAlgorithm& resolve(std::string_view kid,
                                         int64_t alg) const override;
+  const CryptographicAlgorithm* find(std::string_view kid,
+                                     int64_t alg) const override;
   bool allowsIssuer(std::string_view kid, int64_t alg,
                     std::optional<std::string_view> iss) const override;
 
