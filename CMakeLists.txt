@@ -98,6 +98,7 @@ set(CATAPULT_SOURCES
     src/composite.cpp
     src/crypto.cpp
     src/cwt.cpp
+    src/cwt_encode.cpp
     src/dpop.cpp
     src/error.cpp
     src/key_resolver.cpp
@@ -137,6 +138,7 @@ add_library(catapult STATIC ${CATAPULT_SOURCES} $<TARGET_OBJECTS:cbor>)
 if(CATAPULT_REFERENCE_DECODERS)
     target_compile_definitions(catapult PRIVATE CATAPULT_REFERENCE_DECODERS)
     target_sources(catapult PRIVATE src/reference/dpop_reference.cpp)
+    target_sources(catapult PRIVATE src/reference/claims_encoder_reference.cpp)
 endif()
 # CosePublicKey::fromItem stays out of the installed API; only the library's
 # own sources (src/cwt.cpp, until it moves to internal::decodeCoseKey) see it.
@@ -497,7 +499,8 @@ if(CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
 
     if(CATAPULT_REFERENCE_DECODERS)
         list(APPEND CATAPULT_TEST_SOURCES tests/claims_decoder_diff.cpp
-                                          tests/dpop_parse_diff.cpp)
+                                          tests/dpop_parse_diff.cpp
+                                          tests/claims_encoder_diff.cpp)
     endif()
     add_executable(catapult_tests ${CATAPULT_TEST_SOURCES})
 
