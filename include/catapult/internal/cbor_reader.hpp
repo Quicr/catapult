@@ -7,8 +7,9 @@
  *  1. `validateStrict()` checks the whole input against `StrictCborOptions`
  *     (well-formedness, definite lengths, depth, tags, duplicate keys,
  *     simple values, NaN / negative zero, and the optional encoding rules)
- *     in one walk, without allocating. It accepts exactly what `loadStrict()`
- *     accepts; the differential fuzzer `fuzz_cbor_reader` holds it to that.
+ *     in one walk, without allocating. It accepts exactly what the libcbor
+ *     reference loader `loadStrict()` accepts; the differential fuzzer
+ *     `fuzz_cbor_reader` holds it to that.
  *  2. `CborReader` then reads the validated bytes. Byte and text strings
  *     are views into the input, so nothing is copied or allocated.
  *
@@ -23,7 +24,7 @@
 #include <span>
 #include <string_view>
 
-#include "catapult/internal/strict_cbor.hpp"
+#include "catapult/internal/cbor_options.hpp"
 
 namespace catapult::internal {
 
