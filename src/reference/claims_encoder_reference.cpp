@@ -29,6 +29,17 @@ namespace catapult::internal {
 
 namespace {
 
+// libcbor copies with memcpy, which must not be passed a null pointer even
+// for zero bytes; an empty std::string or vector may hand it one.
+cbor_item_t* buildText(const char* data, size_t length) {
+  return cbor_build_stringn(length == 0 ? "" : data, length);
+}
+
+cbor_item_t* buildBytes(const uint8_t* data, size_t length) {
+  static const uint8_t kNone = 0;
+  return cbor_build_bytestring(length == 0 ? &kNone : data, length);
+}
+
 // COSE alg IDs are drawn from the IANA COSE Algorithms registry, which uses
 // small positive/negative integers. Reject anything outside a conservative
 // range so an attacker cannot smuggle a value whose CBOR round-trip would
@@ -69,7 +80,7 @@ class SigStructureBuilder {
   }
 
   void addString(CborItemPtr& array, const std::string& value) {
-    auto item = checkedCborItem(cbor_build_stringn(value.data(), value.size()));
+    auto item = checkedCborItem(buildText(value.data(), value.size()));
     if (!item || !cbor_array_push(array.get(), item.get())) {
       throw InvalidCborError("Failed to add string to Sig_structure");
     }
@@ -287,7 +298,7 @@ class CborMapBuilder {
 
   void addClaimImpl(int64_t claim_id, const std::string& value) {
     auto key = cbor_build_uint64_owned(claim_id);
-    auto val = checkedCborItem(cbor_build_stringn(value.data(), value.size()));
+    auto val = checkedCborItem(buildText(value.data(), value.size()));
     addPair(std::move(key), std::move(val));
   }
 
@@ -296,8 +307,7 @@ class CborMapBuilder {
     auto array = checkedCborItem(cbor_new_definite_array(values.size()));
 
     for (const auto& val : values) {
-      auto str_item =
-          checkedCborItem(cbor_build_stringn(val.data(), val.size()));
+      auto str_item = checkedCborItem(buildText(val.data(), val.size()));
       if (!cbor_array_push(array.get(), str_item.get())) {
         throw InvalidCborError("Failed to add string to array");
       }
@@ -413,14 +423,14 @@ class CborMapBuilder {
     auto key = cbor_build_uint64_owned(claim_id);
     if (gh.isString()) {
       auto val = checkedCborItem(
-          cbor_build_stringn(gh.asString().data(), gh.asString().size()));
+          buildText(gh.asString().data(), gh.asString().size()));
       addPair(std::move(key), std::move(val));
       return;
     }
     const auto& arr_val = gh.asArray();
     auto arr = cbor_new_definite_array_owned(arr_val.size());
     for (const auto& s : arr_val) {
-      auto item = checkedCborItem(cbor_build_stringn(s.data(), s.size()));
+      auto item = checkedCborItem(buildText(s.data(), s.size()));
       if (!cbor_array_push(arr.get(), item.get())) {
         throw InvalidCborError("Failed to push geohash entry");
       }
@@ -537,9 +547,9 @@ class CborMapBuilder {
         val =
             cbor_build_bytestring_owned(match.value.data(), match.value.size());
       } else {
-        val = checkedCborItem(cbor_build_stringn(
-            reinterpret_cast<const char*>(match.value.data()),
-            match.value.size()));
+        val = checkedCborItem(
+            buildText(reinterpret_cast<const char*>(match.value.data()),
+                      match.value.size()));
       }
       addPairToMap(entry.get(), std::move(ty), std::move(val));
       addPairToMap(m.get(), std::move(lbl_key), std::move(entry));
@@ -567,8 +577,7 @@ class CborMapBuilder {
     auto arr = cbor_new_definite_array_owned(cath.entries.size());
     for (const auto& e : cath.entries) {
       auto pair = cbor_new_definite_array_owned(2);
-      auto name =
-          checkedCborItem(cbor_build_stringn(e.name.data(), e.name.size()));
+      auto name = checkedCborItem(buildText(e.name.data(), e.name.size()));
       if (!cbor_array_push(pair.get(), name.get())) {
         throw InvalidCborError("Failed to push cath header name");
       }
@@ -676,15 +685,15 @@ class CborMapBuilder {
   void addClaimImpl(int64_t claim_id, const CatIfData& v) {
     auto key = cbor_build_uint64_owned(claim_id);
     if (v.isString()) {
-      auto val = checkedCborItem(
-          cbor_build_stringn(v.asString().data(), v.asString().size()));
+      auto val =
+          checkedCborItem(buildText(v.asString().data(), v.asString().size()));
       addPair(std::move(key), std::move(val));
       return;
     }
     const auto& arr_val = v.asArray();
     auto arr = cbor_new_definite_array_owned(arr_val.size());
     for (const auto& s : arr_val) {
-      auto item = checkedCborItem(cbor_build_stringn(s.data(), s.size()));
+      auto item = checkedCborItem(buildText(s.data(), s.size()));
       if (!cbor_array_push(arr.get(), item.get())) {
         throw InvalidCborError("Failed to push catifdata entry");
       }
@@ -1107,8 +1116,8 @@ std::vector<uint8_t> CoseWriter::createCoseHeader() const {
     // Add key ID if present (label 4)
     if (header.kid.has_value()) {
       auto kid_key = checkedCborItem(cbor_build_uint8(4));
-      auto kid_val = checkedCborItem(
-          cbor_build_stringn(header.kid->data(), header.kid->size()));
+      auto kid_val =
+          checkedCborItem(buildText(header.kid->data(), header.kid->size()));
 
       struct cbor_pair kid_pair = {kid_key.get(), kid_val.get()};
       if (!cbor_map_add(headerMap.get(), kid_pair)) {
@@ -1119,8 +1128,8 @@ std::vector<uint8_t> CoseWriter::createCoseHeader() const {
     // Add content type if present (label 16)
     if (header.typ.has_value()) {
       auto typ_key = checkedCborItem(cbor_build_uint8(16));
-      auto typ_val = checkedCborItem(
-          cbor_build_stringn(header.typ->data(), header.typ->size()));
+      auto typ_val =
+          checkedCborItem(buildText(header.typ->data(), header.typ->size()));
 
       struct cbor_pair typ_pair = {typ_key.get(), typ_val.get()};
       if (!cbor_map_add(headerMap.get(), typ_pair)) {
@@ -1223,8 +1232,8 @@ std::vector<uint8_t> CoseWriter::createCwt(
       coseStructure = checkedCborItem(cbor_new_definite_array(4));
 
       // Add protected header (encoded as bstr)
-      auto protectedHeader = checkedCborItem(
-          cbor_build_bytestring(coseHeader.data(), coseHeader.size()));
+      auto protectedHeader =
+          checkedCborItem(buildBytes(coseHeader.data(), coseHeader.size()));
       if (!cbor_array_push(coseStructure.get(), protectedHeader.get())) {
         throw InvalidCborError(
             "Failed to add protected header to COSE_Sign structure");
@@ -1238,8 +1247,8 @@ std::vector<uint8_t> CoseWriter::createCwt(
       }
 
       // Add payload (encoded as bstr)
-      auto payloadBstr = checkedCborItem(
-          cbor_build_bytestring(payloadBytes.data(), payloadBytes.size()));
+      auto payloadBstr =
+          checkedCborItem(buildBytes(payloadBytes.data(), payloadBytes.size()));
       if (!cbor_array_push(coseStructure.get(), payloadBstr.get())) {
         throw InvalidCborError("Failed to add payload to COSE_Sign structure");
       }
@@ -1252,8 +1261,8 @@ std::vector<uint8_t> CoseWriter::createCwt(
         auto sigStructure = checkedCborItem(cbor_new_definite_array(3));
 
         // Add signature protected header
-        auto sigProtectedHeader = checkedCborItem(cbor_build_bytestring(
-            sig.protectedHeader.data(), sig.protectedHeader.size()));
+        auto sigProtectedHeader = checkedCborItem(
+            buildBytes(sig.protectedHeader.data(), sig.protectedHeader.size()));
         if (!cbor_array_push(sigStructure.get(), sigProtectedHeader.get())) {
           throw InvalidCborError("Failed to add signature protected header");
         }
@@ -1266,7 +1275,7 @@ std::vector<uint8_t> CoseWriter::createCwt(
 
         // Add signature bytes
         auto sigBytes = checkedCborItem(
-            cbor_build_bytestring(sig.signature.data(), sig.signature.size()));
+            buildBytes(sig.signature.data(), sig.signature.size()));
         if (!cbor_array_push(sigStructure.get(), sigBytes.get())) {
           throw InvalidCborError("Failed to add signature bytes");
         }
@@ -1287,8 +1296,8 @@ std::vector<uint8_t> CoseWriter::createCwt(
       coseStructure = checkedCborItem(cbor_new_definite_array(3));
 
       // Add protected header (encoded as bstr)
-      auto protectedHeader = checkedCborItem(
-          cbor_build_bytestring(coseHeader.data(), coseHeader.size()));
+      auto protectedHeader =
+          checkedCborItem(buildBytes(coseHeader.data(), coseHeader.size()));
       if (!cbor_array_push(coseStructure.get(), protectedHeader.get())) {
         throw InvalidCborError(
             "Failed to add protected header to COSE_Encrypt0 structure");
@@ -1298,7 +1307,7 @@ std::vector<uint8_t> CoseWriter::createCwt(
       auto unprotectedHeader = checkedCborItem(cbor_new_definite_map(1));
       auto ivKey =
           checkedCborItem(cbor_build_uint8(5));  // COSE header label for IV
-      auto ivVal = checkedCborItem(cbor_build_bytestring(iv.data(), iv.size()));
+      auto ivVal = checkedCborItem(buildBytes(iv.data(), iv.size()));
       struct cbor_pair iv_pair = {ivKey.get(), ivVal.get()};
       if (!cbor_map_add(unprotectedHeader.get(), iv_pair)) {
         throw InvalidCborError("Failed to add IV to unprotected header");
@@ -1310,8 +1319,8 @@ std::vector<uint8_t> CoseWriter::createCwt(
       }
 
       // Add encrypted payload (encoded as bstr)
-      auto ciphertextBstr = checkedCborItem(cbor_build_bytestring(
-          encryptedPayload.data(), encryptedPayload.size()));
+      auto ciphertextBstr = checkedCborItem(
+          buildBytes(encryptedPayload.data(), encryptedPayload.size()));
       if (!cbor_array_push(coseStructure.get(), ciphertextBstr.get())) {
         throw InvalidCborError(
             "Failed to add ciphertext to COSE_Encrypt0 structure");
@@ -1322,8 +1331,8 @@ std::vector<uint8_t> CoseWriter::createCwt(
       coseStructure = checkedCborItem(cbor_new_definite_array(4));
 
       // Add protected header (encoded as bstr)
-      auto protectedHeader = checkedCborItem(
-          cbor_build_bytestring(coseHeader.data(), coseHeader.size()));
+      auto protectedHeader =
+          checkedCborItem(buildBytes(coseHeader.data(), coseHeader.size()));
       if (!cbor_array_push(coseStructure.get(), protectedHeader.get())) {
         throw InvalidCborError(
             "Failed to add protected header to COSE structure");
@@ -1337,15 +1346,15 @@ std::vector<uint8_t> CoseWriter::createCwt(
       }
 
       // Add payload (encoded as bstr)
-      auto payloadBstr = checkedCborItem(
-          cbor_build_bytestring(payloadBytes.data(), payloadBytes.size()));
+      auto payloadBstr =
+          checkedCborItem(buildBytes(payloadBytes.data(), payloadBytes.size()));
       if (!cbor_array_push(coseStructure.get(), payloadBstr.get())) {
         throw InvalidCborError("Failed to add payload to COSE structure");
       }
 
       // Add signature (encoded as bstr)
       auto signatureBstr = checkedCborItem(
-          cbor_build_bytestring(signatureBytes.data(), signatureBytes.size()));
+          buildBytes(signatureBytes.data(), signatureBytes.size()));
       if (!cbor_array_push(coseStructure.get(), signatureBstr.get())) {
         throw InvalidCborError("Failed to add signature to COSE structure");
       }
