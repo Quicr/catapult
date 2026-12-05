@@ -99,8 +99,38 @@ struct CwtHeader {
  */
 struct VerifiedCwt {
   CatToken claims;
-  int64_t alg = 0;                 ///< algorithm of the key that verified it
-  std::optional<std::string> kid;  ///< protected `kid`, when present
+  int64_t alg = 0;  ///< algorithm of the key that verified it
+  /// The token's `kid` when it carries one; otherwise, when the key was
+  /// found by `CwtVerifyOptions::try_keys_without_kid`, that key's kid.
+  std::optional<std::string> kid;
+};
+
+/**
+ * @brief How a CwtVerifier treats a token, beyond the keys.
+ *
+ * @code
+ *   // A relay that only takes C4M tokens, some issued without a kid:
+ *   const CwtVerifier verifier(keys, {.expected_typ = "CAT",
+ *                                     .try_keys_without_kid = true});
+ * @endcode
+ */
+struct CwtVerifyOptions {
+  ParseLimits limits = ParseLimits::defaults();
+
+  /// When set, a token whose `typ` (label 16) is not this text is rejected
+  /// as BadHeader: a different text, a non-text value, or `typ` in the
+  /// unprotected header. Explicit typing (RFC 8725 §3.11) stops another
+  /// kind of COSE object, such as a DPoP proof, being taken for a token.
+  std::optional<std::string> expected_typ;
+
+  /// With `expected_typ`, also reject a token that has no `typ`.
+  bool require_typ = false;
+
+  /// A token without a `kid`, for which the resolver has no kid-less key,
+  /// is tried against each key `KeyResolver::candidates()` lists for its
+  /// `alg`, in order, until one verifies. Off by default: a forged
+  /// kid-less token then costs one verification per candidate key.
+  bool try_keys_without_kid = false;
 };
 
 /**
@@ -131,11 +161,15 @@ class CwtVerifier {
   /// @throws std::invalid_argument if `keys` is null
   explicit CwtVerifier(std::shared_ptr<const KeyResolver> keys,
                        const ParseLimits& limits = ParseLimits::defaults());
+  CwtVerifier(std::shared_ptr<const KeyResolver> keys,
+              CwtVerifyOptions options);
 
   /// A verifier with one key, used whatever `kid` a token carries. The
   /// token's `alg` must still be the key's.
   explicit CwtVerifier(std::shared_ptr<const CryptographicAlgorithm> key,
                        const ParseLimits& limits = ParseLimits::defaults());
+  CwtVerifier(std::shared_ptr<const CryptographicAlgorithm> key,
+              CwtVerifyOptions options);
 
   CwtVerifier(const CwtVerifier&);
   CwtVerifier& operator=(const CwtVerifier&);
@@ -155,13 +189,14 @@ class CwtVerifier {
   /// against `ParseLimits::max_encoded_token_bytes` before decoding.
   Outcome verifyBase64(std::string_view token) const;
 
-  const ParseLimits& limits() const noexcept { return limits_; }
+  const ParseLimits& limits() const noexcept { return options_.limits; }
+  const CwtVerifyOptions& options() const noexcept { return options_; }
 
  private:
   Outcome run(std::span<const uint8_t> token, ClaimBuffers* buffers) const;
 
   std::shared_ptr<const KeyResolver> keys_;
-  ParseLimits limits_;
+  CwtVerifyOptions options_;
   // Envelope options for non-default limits; null for the defaults.
   std::shared_ptr<const internal::StrictCborOptions> envelope_;
 };
@@ -223,7 +258,7 @@ Result<CwtHeader, CwtRejection> peekCwtHeader(
 
 /// Protected-header fields of an issued CWT.
 struct CwtIssueOptions {
-  std::optional<std::string> kid;          ///< `kid` (label 4)
+  std::optional<std::string> kid;          ///< `kid` (label 4), as a bstr
   std::optional<std::string> typ = "CAT";  ///< `typ` (label 16)
 };
 

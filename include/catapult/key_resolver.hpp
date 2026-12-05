@@ -41,6 +41,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -133,6 +134,25 @@ class KeyResolver {
     (void)iss;
     return true;
   }
+
+  /// A key a token without a `kid` may be tried against.
+  struct Candidate {
+    std::string_view kid;  ///< the kid the key is registered under
+    const CryptographicAlgorithm* key;
+  };
+
+  /**
+   * @brief The keys for `alg` that a token without a `kid` may be tried
+   *        against, in a fixed order. Used only by a CwtVerifier built
+   *        with `CwtVerifyOptions::try_keys_without_kid`.
+   *
+   * The views must stay valid while the resolver is unchanged. Default:
+   * none.
+   */
+  virtual std::span<const Candidate> candidates(int64_t alg) const {
+    (void)alg;
+    return {};
+  }
 };
 
 /**
@@ -188,6 +208,14 @@ class StaticKeyResolver final : public KeyResolver {
                                      int64_t alg) const override;
   bool allowsIssuer(std::string_view kid, int64_t alg,
                     std::optional<std::string_view> iss) const override;
+  /// Every key registered for `alg`, in the order added.
+  std::span<const Candidate> candidates(int64_t alg) const override;
+
+  StaticKeyResolver() = default;
+  StaticKeyResolver(const StaticKeyResolver& other);
+  StaticKeyResolver& operator=(const StaticKeyResolver& other);
+  StaticKeyResolver(StaticKeyResolver&&) noexcept = default;
+  StaticKeyResolver& operator=(StaticKeyResolver&&) noexcept = default;
 
   /**
    * @brief Number of registered (kid, alg) entries.
@@ -221,6 +249,11 @@ class StaticKeyResolver final : public KeyResolver {
     std::vector<std::string> issuers;  ///< empty: any issuer
   };
   std::unordered_map<Key, Entry, KeyHash> entries_;
+  /// Registration order, for candidates().
+  std::vector<Key> order_;
+  /// Views into entries_, per algorithm; rebuilt by reindex().
+  std::unordered_map<int64_t, std::vector<Candidate>> byAlg_;
+  void reindex();
 };
 
 }  // namespace catapult

@@ -277,6 +277,15 @@ built (`InvalidParseLimitsError`), not on the first token.
 `Result<std::shared_ptr<const VerifiedCwt>, CwtRejection>`. The libcbor
 RAII types (`CborItemPtr`, `CborBufferPtr`) are no longer public.
 
+On the wire, `issueCwt` now writes `kid` as a byte string, as RFC 9052
+§3.1 defines it (2.0 wrote text). 3.0 verifiers accept either form;
+moqx relays from before their catapult switch accept only the byte
+string. A 3.0 verifier also routes on a `kid` in the unprotected
+header and accepts an outer CWT tag (61) around the COSE tag.
+`CwtVerifyOptions` adds `expected_typ` / `require_typ` (explicit typing)
+and `try_keys_without_kid` (trial verification for issuers that omit
+`kid`, over `KeyResolver::candidates()`).
+
 ## 4. Behaviour changes that still compile
 
 | Change | Effect |

@@ -689,8 +689,9 @@ std::vector<uint8_t> CoseWriter::createCoseHeader() const {
     w.integer(1);  // alg
     writeAlg(w, header.alg);
     if (header.kid.has_value()) {
-      w.integer(4);  // kid
-      w.text(*header.kid);
+      w.integer(4);  // kid: a bstr (RFC 9052 §3.1)
+      w.bytes({reinterpret_cast<const uint8_t*>(header.kid->data()),
+               header.kid->size()});
     }
     if (header.typ.has_value()) {
       w.integer(16);  // content type

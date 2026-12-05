@@ -107,8 +107,9 @@ std::vector<uint8_t> token = issueCwt(claims, signer, {.kid = "es256-key-001"});
 std::string encoded = issueCwtBase64(claims, signer, {.kid = "es256-key-001"});
 ```
 
-`CwtIssueOptions` sets the protected header: `kid`, and `typ`, which
-defaults to `"CAT"` (set it to `std::nullopt` to leave it out).
+`CwtIssueOptions` sets the protected header: `kid`, written as a byte
+string (RFC 9052 §3.1), and `typ`, which defaults to `"CAT"` (set it to
+`std::nullopt` to leave it out).
 
 ### PS256 (RSASSA-PSS)
 
@@ -134,7 +135,8 @@ Build a `CwtVerifier` once, at start-up, and share it: `verify()` is const
 and thread-safe as long as the key resolver is.
 
 ```cpp
-// A key set, routed by the token's protected (kid, alg).
+// A key set, routed by the token's (kid, alg). kid is read from the
+// protected header, or from the unprotected one when the protected has none.
 auto keys = std::make_shared<StaticKeyResolver>();
 keys->add("es256-key-001", ALG_ES256, std::make_shared<Es256Algorithm>(publicKey),
           /*issuers=*/{"auth.example.com"});
@@ -150,6 +152,30 @@ if (!cwt) {
 }
 std::cout << cwt->claims.core.iss.value_or("none") << " via " << cwt->kid.value_or("-");
 ```
+
+A token may carry the CWT tag (61) around its COSE tag (RFC 8392 §6):
+`61(17([...]))` verifies like `17([...])`; a CWT tag alone does not.
+
+`CwtVerifyOptions` adds checks beyond the keys:
+
+```cpp
+const CwtVerifier relay(keys, {
+    .limits = ParseLimits::defaults(),
+    .expected_typ = "CAT",           // typ, when present, must be "CAT"
+    .require_typ = false,            // true: typ must be present too
+    .try_keys_without_kid = true,    // kid-less tokens: try each key of the alg
+});
+```
+
+- `expected_typ` rejects, as `BadHeader`, a token whose `typ` is another
+  text, not text, or outside the protected header. It keeps another COSE
+  object, such as a DPoP proof (`dpop-proof+cwt`), from passing as a token.
+- `try_keys_without_kid` serves issuers that leave `kid` out. A kid-less
+  token for which the resolver has no kid-less key is tried against
+  `KeyResolver::candidates(alg)` in order, and the first key that verifies
+  wins; `VerifiedCwt::kid` then names it. Each candidate costs one
+  verification on a forged token, so keep key sets for kid-less issuers
+  small. A token that names an unknown kid is still `UnknownKey`.
 
 `verify()` reports every rejection as a `CwtRejection` and throws only
 `std::bad_alloc` (and whatever your `KeyResolver` throws). Checks run
