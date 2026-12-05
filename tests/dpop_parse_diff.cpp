@@ -384,7 +384,9 @@ TEST_SUITE("DPoP parse differential") {
     const auto& c = corpus();
     size_t n = 0, failures = 0;
     accepted_proofs = 0;
-    for (int round = 0; round < 1700; ++round) {
+    // Sized to stay cheap under the sanitizers; fuzz_dpop_parse_diff runs
+    // the same comparison at volume in CI.
+    for (int round = 0; round < 250; ++round) {
       for (const auto& p : c.proofs) {
         failures += !proofAgrees(mutate(p, rng));
         ++n;
@@ -412,7 +414,7 @@ TEST_SUITE("DPoP parse differential") {
       if (failures > 10) break;
     }
     MESSAGE(n << " mutated proofs, " << accepted_proofs << " accepted");
-    CHECK(n >= 100000);
+    CHECK(n >= 15000);
     CHECK(failures == 0);
   }
 
@@ -420,7 +422,7 @@ TEST_SUITE("DPoP parse differential") {
     std::mt19937 rng(0xc05e);
     const auto& c = corpus();
     size_t n = 0, failures = 0;
-    for (int round = 0; round < 2500 && failures <= 10; ++round) {
+    for (int round = 0; round < 400 && failures <= 10; ++round) {
       for (const auto& k : c.keys) {
         const Bytes key = mutate(k, rng);
         failures += !keyAgrees(key);
@@ -432,7 +434,7 @@ TEST_SUITE("DPoP parse differential") {
       }
     }
     MESSAGE(n << " mutated keys");
-    CHECK(n >= 20000);
+    CHECK(n >= 3200);
     CHECK(failures == 0);
   }
 }

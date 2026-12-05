@@ -957,7 +957,8 @@ TEST_SUITE("Claim encoder differential") {
   TEST_CASE("Embedded raw catdpop maps and COSE_Keys") {
     std::mt19937_64 rng(808);
     int accepted = 0;
-    for (int i = 0; i < 20000; ++i) {
+    // fuzz_claims_decoder covers the volume in CI.
+    for (int i = 0; i < 3000; ++i) {
       CatToken t;
       if (i % 2) {
         CatDpopSettings d;
@@ -992,8 +993,8 @@ TEST_SUITE("Claim encoder differential") {
       } catch (const std::exception&) {
       }
     }
-    MESSAGE(accepted << " of 20000 accepted");
-    CHECK(accepted > 2000);
+    MESSAGE(accepted << " of 3000 accepted");
+    CHECK(accepted > 300);
   }
 
   TEST_CASE("Issued MAC0 and deterministic Sign1 / COSE_Sign tokens match") {
