@@ -171,8 +171,11 @@ jobs:
         #      uid/gid metadata.
         #   4. `gzip -n` strips gzip's own timestamp/name from the header,
         #      which is otherwise a per-run source of variance.
+        #   5. The tarball is written outside the tree it archives; inside,
+        #      tar would read the file it is writing.
         NAME="catapult-${VERSION}"
-        TARBALL="${NAME}.tar.gz"
+        mkdir -p "${RUNNER_TEMP}/dist"
+        TARBALL="${RUNNER_TEMP}/dist/${NAME}.tar.gz"
         tar --exclude-vcs \
             --exclude='./build*' \
             --exclude='./tmp' \
@@ -186,6 +189,7 @@ jobs:
             -cf - . | gzip -n -9 > "${TARBALL}"
         DIGEST=$(sha256sum "${TARBALL}" | awk '{print $1}')
         echo "tarball=${TARBALL}" >> "$GITHUB_OUTPUT"
+        echo "file=${NAME}.tar.gz" >> "$GITHUB_OUTPUT"
         echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
         echo "Produced ${TARBALL} sha256:${DIGEST}"
 
@@ -201,7 +205,7 @@ jobs:
       run: |
         set -euo pipefail
         NAME="catapult-${VERSION}"
-        TARBALL2="${NAME}.tar.gz.2"
+        TARBALL2="${RUNNER_TEMP}/dist/${NAME}.tar.gz.2"
         tar --exclude-vcs \
             --exclude='./build*' \
             --exclude='./tmp' \
@@ -290,7 +294,7 @@ jobs:
         body: |
           ## Source artefacts
 
-          - `${{ steps.pack.outputs.tarball }}` — reproducible source tarball
+          - `${{ steps.pack.outputs.file }}` — reproducible source tarball
             with all vendored submodules
             (`sha256:${{ steps.pack.outputs.digest }}`, tag-locked mtime)
           - `*.sig` / `*.pem` — sigstore keyless signature + Fulcio cert,
