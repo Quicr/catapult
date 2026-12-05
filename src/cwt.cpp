@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <concepts>
 #include <limits>
 #include <new>
@@ -293,9 +294,11 @@ bool protectedHas(std::span<const uint8_t> prot, const HeaderLabel& label) {
 }
 
 // RFC 9052 §3 header rules (see checkCoseHeaderBuckets) on views, plus the
-// protected `alg` (0 when absent).
+// protected `alg` (0 when absent). With `readAlg` false the alg value is
+// not read, as for a COSE_Sign body, which carries none of its own.
 Reject checkHeadersZeroCopy(std::span<const uint8_t> prot,
-                            std::span<const uint8_t> unprot, int64_t& alg) {
+                            std::span<const uint8_t> unprot, int64_t& alg,
+                            bool readAlg = true) {
   using R = CwtRejection;
   constexpr const char* kCrit =
       "COSE 'crit' header parameter names an unsupported extension";
@@ -314,7 +317,7 @@ Reject checkHeadersZeroCopy(std::span<const uint8_t> prot,
     for (size_t i = 0; i < n; ++i) {
       if (!readHeaderLabel(r, l)) return reject(R::BadStructure);
       if (l.is_int && l.number == 2) return reject(R::BadHeader, kCrit);
-      if (l.is_int && l.number == 1) {
+      if (l.is_int && l.number == 1 && readAlg) {
         if (!readCoseInt(r, alg)) return reject(R::BadStructure);
         continue;
       }
@@ -3152,10 +3155,91 @@ const internal::StrictCborOptions& payloadOptions() {
   return o;
 }
 
-// A sub-item as a libcbor tree, for the two rare claims whose stored form
-// is defined by libcbor (catif/catr raw re-serialization, COSE_Key parsing).
+// A sub-item as a libcbor tree, for the COSE_Key in `cnf`.
 CborItemPtr loadSubItem(ItemView v) {
   return internal::loadStrict(v.raw(), payloadOptions());
+}
+
+// One head of validated CBOR: major type, additional info, argument and
+// the bytes the head takes. Bounds are checked all the same.
+struct RawHead {
+  uint8_t major;
+  uint8_t info;
+  uint64_t arg;
+  size_t size;
+};
+
+RawHead rawHeadAt(std::span<const uint8_t> in, size_t at) {
+  if (at >= in.size()) throw InvalidCborError("truncated CBOR item");
+  RawHead h{static_cast<uint8_t>(in[at] >> 5),
+            static_cast<uint8_t>(in[at] & 0x1f), 0, 1};
+  if (h.info < 24) {
+    h.arg = h.info;
+    return h;
+  }
+  if (h.info > 27) throw InvalidCborError("indefinite or reserved CBOR head");
+  const size_t n = size_t{1} << (h.info - 24);
+  if (in.size() - at - 1 < n) throw InvalidCborError("truncated CBOR head");
+  for (size_t i = 0; i < n; ++i) h.arg = (h.arg << 8) | in[at + 1 + i];
+  h.size = 1 + n;
+  return h;
+}
+
+void appendBytes(std::vector<uint8_t>& out, std::span<const uint8_t> b) {
+  out.insert(out.end(), b.begin(), b.end());
+}
+
+void appendHead(std::vector<uint8_t>& out, uint8_t major, uint64_t arg) {
+  uint8_t buf[9];
+  size_t n = 0;
+  putCborHead(major, arg, buf, n);
+  out.insert(out.end(), buf, buf + n);
+}
+
+// Copies one validated item as catif / catr have always been stored: every
+// length and tag head in its shortest form, and an integer whose value fits
+// its initial byte moved there; integers in wider heads keep their width,
+// as do floats. (The rules libcbor's re-serialization of a loaded item
+// follows; stored bytes must not change.) Returns the offset after the item.
+size_t copyNormalized(std::span<const uint8_t> in, size_t at,
+                      std::vector<uint8_t>& out, size_t depth = 0) {
+  if (depth > internal::kMaxCborDepth) {
+    throw InvalidCborError("CBOR nested too deeply");
+  }
+  const RawHead h = rawHeadAt(in, at);
+  const size_t start = at;
+  at += h.size;
+  switch (h.major) {
+    case 0:  // unsigned integer
+    case 1:  // negative integer
+      if (h.info == 24 && h.arg < 24) {
+        appendHead(out, h.major, h.arg);
+      } else {
+        appendBytes(out, in.subspan(start, at - start));
+      }
+      return at;
+    case 2:  // byte string
+    case 3:  // text string
+      if (h.arg > in.size() - at) throw InvalidCborError("truncated string");
+      appendHead(out, h.major, h.arg);
+      appendBytes(out, in.subspan(at, static_cast<size_t>(h.arg)));
+      return at + static_cast<size_t>(h.arg);
+    case 4:  // array
+    case 5: {  // map
+      appendHead(out, h.major, h.arg);
+      const uint64_t items = h.major == 4 ? h.arg : 2 * h.arg;
+      for (uint64_t i = 0; i < items; ++i) {
+        at = copyNormalized(in, at, out, depth + 1);
+      }
+      return at;
+    }
+    case 6:  // tag
+      appendHead(out, h.major, h.arg);
+      return copyNormalized(in, at, out, depth + 1);
+    default:  // floats and simple values keep their encoding
+      appendBytes(out, in.subspan(start, at - start));
+      return at;
+  }
 }
 
 CatToken decodeClaimSetV(ItemView item, size_t depth,
@@ -3946,21 +4030,12 @@ CatToken decodeClaimSetV(ItemView item, size_t depth,
               "'catif'/'catr' must be a CBOR map or byte string");
         }
         {
-          // Rare path: store libcbor's re-serialization, exactly as the
-          // reference decoder does (it can differ from the wire bytes, e.g.
-          // for integers in wider heads than needed).
-          const auto loaded = loadSubItem(value_item);
-          unsigned char* buf = nullptr;
-          size_t buf_size = 0;
-          const size_t len =
-              cbor_serialize_alloc(loaded.get(), &buf, &buf_size);
-          if (len == 0) {
-            if (buf) free(buf);
-            throw InvalidCborError("Failed to serialize catif/catr");
-          }
+          const auto raw = value_item.raw();
           CatRequestDirective dir;
-          dir.raw.assign(buf, buf + len);
-          free(buf);
+          dir.raw.reserve(raw.size());
+          if (copyNormalized(raw, 0, dir.raw) != raw.size()) {
+            throw InvalidCborError("catif/catr item has trailing bytes");
+          }
           if (claim_id == CLAIM_CATIF) {
             token.request.catif = std::move(dir);
           } else {
@@ -4430,239 +4505,128 @@ CwtHeader internal::decodeHeaderReference(std::span<const uint8_t> cwtBytes) {
 
 namespace {
 
-// COSE_Sign verification. Throws on any rejection; MultiSignedCwtVerifier
-// reports it.
-VerifiedMultiSignedCwt verifyMultiSigned(
-    std::span<const uint8_t> cwtBytes,
-    const std::map<int64_t, std::shared_ptr<const CryptographicAlgorithm>>&
-        algorithms,
-    MultiSignaturePolicy policy, const internal::StrictCborOptions& envelope) {
-  try {
-    CAT_LOG_DEBUG("Validating multi-signed CWT token of {} bytes",
-                  cwtBytes.size());
+constexpr size_t kMaxSignatures = 100;
 
-    // Outer envelope for COSE_Sign (RFC 8152 §4.1) is tag 98. Route this
-    // through the same strict-CBOR boundary as the single-recipient path:
-    // whitelisting only tag 98 keeps a producer from labelling a multi-
-    // signed body as Sign1/Mac0/Encrypt0 and vice-versa.
-    auto env = catapult::internal::loadStrictCoseEnvelope(cwtBytes, envelope);
-    CborItemPtr coseItem = std::move(env.item);
+// The Sig_structure of one COSE_Sign signature (RFC 9052 §4.4),
+// ["Signature", body_protected, sign_protected, h'', payload], as pieces
+// over the token: verified without assembling it.
+struct CoseSignToBeSigned {
+  std::array<uint8_t, 24> head{};
+  std::array<uint8_t, 9> mid{};
+  std::array<uint8_t, 10> tail{};
+  std::array<std::span<const uint8_t>, 6> parts;
 
-    if (!cbor_isa_array(coseItem.get())) {
-      throw InvalidTokenFormatError();
-    }
-
-    std::vector<uint8_t> protectedHeaderBytes;
-    std::vector<uint8_t> payloadBytes;
-    std::vector<int64_t> signers;
-
-    size_t arraySize = cbor_array_size(coseItem.get());
-
-    if (arraySize != 4) {
-      throw InvalidTokenFormatError();
-    }
-
-    cbor_item_t** coseArray = cbor_array_handle(coseItem.get());
-    if (!coseArray) {
-      throw InvalidTokenFormatError();
-    }
-
-    if (!cbor_isa_bytestring(coseArray[0])) {
-      throw InvalidTokenFormatError();
-    }
-    protectedHeaderBytes =
-        std::vector<uint8_t>(cbor_bytestring_handle(coseArray[0]),
-                             cbor_bytestring_handle(coseArray[0]) +
-                                 cbor_bytestring_length(coseArray[0]));
-    checkCoseHeaderBuckets(protectedHeaderBytes, coseArray[1]);
-
-    // Strictly validate the outer protected header before per-signature
-    // work, as for a single-signer token. An empty protected header is
-    // permitted (RFC 8152 §3): a zero-length bytestring means "no
-    // protected header", not "malformed CBOR".
-    if (!protectedHeaderBytes.empty()) {
-      try {
-        CborItemPtr outerHeaderItem = catapult::internal::loadStrict(
-            std::span<const uint8_t>(protectedHeaderBytes.data(),
-                                     protectedHeaderBytes.size()),
-            catapult::internal::StrictCborOptions::signedTokenInput());
-        if (!outerHeaderItem || !cbor_isa_map(outerHeaderItem.get())) {
-          throw InvalidTokenFormatError();
-        }
-      } catch (const InvalidCborError&) {
-        throw InvalidTokenFormatError();
-      }
-    }
-
-    if (!cbor_isa_bytestring(coseArray[2])) {
-      throw InvalidTokenFormatError();
-    }
-    payloadBytes =
-        std::vector<uint8_t>(cbor_bytestring_handle(coseArray[2]),
-                             cbor_bytestring_handle(coseArray[2]) +
-                                 cbor_bytestring_length(coseArray[2]));
-
-    if (!cbor_isa_array(coseArray[3])) {
-      throw InvalidTokenFormatError();
-    }
-
-    cbor_item_t** signaturesArray = cbor_array_handle(coseArray[3]);
-    size_t signaturesCount = cbor_array_size(coseArray[3]);
-
-    if (!signaturesArray) {
-      throw InvalidTokenFormatError();
-    }
-
-    constexpr size_t MAX_SIGNATURES = 100;
-    if (signaturesCount > MAX_SIGNATURES) {
-      throw InvalidClaimValueError("Too many signatures");
-    }
-    // RFC 8152 §4.1: a COSE_Sign body MUST carry at least one signature
-    // (the CDDL requires `+ COSE_Signature`, i.e. one-or-more). An empty
-    // signatures array leaves the payload unauthenticated but wrapped in
-    // a legitimate-looking Sign envelope; treat it as a malformed proof
-    // so a hostile producer cannot smuggle unsigned claims through the
-    // multi-signature path.
-    if (signaturesCount == 0) {
-      throw InvalidTokenFormatError();
-    }
-
-    for (size_t i = 0; i < signaturesCount; i++) {
-      if (!cbor_isa_array(signaturesArray[i]) ||
-          cbor_array_size(signaturesArray[i]) != 3) {
-        throw InvalidTokenFormatError();
-      }
-
-      cbor_item_t** signatureStructure = cbor_array_handle(signaturesArray[i]);
-      if (!signatureStructure) {
-        throw InvalidTokenFormatError();
-      }
-
-      if (!cbor_isa_bytestring(signatureStructure[0])) {
-        throw InvalidTokenFormatError();
-      }
-      std::vector<uint8_t> sigProtectedHeader(
-          cbor_bytestring_handle(signatureStructure[0]),
-          cbor_bytestring_handle(signatureStructure[0]) +
-              cbor_bytestring_length(signatureStructure[0]));
-      checkCoseHeaderBuckets(sigProtectedHeader, signatureStructure[1]);
-
-      if (!cbor_isa_bytestring(signatureStructure[2])) {
-        throw InvalidTokenFormatError();
-      }
-      std::vector<uint8_t> signatureBytes(
-          cbor_bytestring_handle(signatureStructure[2]),
-          cbor_bytestring_handle(signatureStructure[2]) +
-              cbor_bytestring_length(signatureStructure[2]));
-
-      int64_t sigAlgId = 0;
-      bool algFound = false;
-
-      if (!sigProtectedHeader.empty()) {
-        // Per-signature protected header: strict parse.
-        CborItemPtr sigHeaderItem;
-        try {
-          sigHeaderItem = catapult::internal::loadStrict(
-              std::span<const uint8_t>(sigProtectedHeader.data(),
-                                       sigProtectedHeader.size()),
-              catapult::internal::StrictCborOptions::signedTokenInput());
-        } catch (const InvalidCborError&) {
-          throw InvalidTokenFormatError();
-        }
-        if (sigHeaderItem && cbor_isa_map(sigHeaderItem.get())) {
-          struct cbor_pair* pairs = cbor_map_handle(sigHeaderItem.get());
-          size_t mapSize = cbor_map_size(sigHeaderItem.get());
-
-          if (!pairs) {
-            throw InvalidTokenFormatError();
-          }
-
-          for (size_t j = 0; j < mapSize; j++) {
-            if (cbor_isa_uint(pairs[j].key) &&
-                cbor_get_int(pairs[j].key) == 1) {
-              if (!decodeAlgCborValue(pairs[j].value, sigAlgId)) {
-                throw InvalidTokenFormatError();
-              }
-              algFound = true;
-              break;
-            }
-          }
-        }
-      }
-
-      if (!algFound) {
-        throw CryptoError("Algorithm ID not found in signature " +
-                          std::to_string(i) + " protected header");
-      }
-
-      auto algIt = algorithms.find(sigAlgId);
-      if (algIt == algorithms.end()) {
-        throw CryptoError("No algorithm provided for signature " +
-                          std::to_string(i) + " with algorithm ID " +
-                          std::to_string(sigAlgId));
-      }
-
-      // A verifier registered under the wrong id would verify a signature
-      // with a different algorithm than its header declares.
-      if (algIt->second->algorithmId() != sigAlgId) {
-        throw CryptoError("Configured verifier does not match signature " +
-                          std::to_string(i) + " algorithm");
-      }
-
-      auto signingInput = createCoseSignInput(
-          protectedHeaderBytes, sigProtectedHeader, {}, payloadBytes);
-      bool isValid = algIt->second->verify(signingInput, signatureBytes);
-
-      if (!isValid) {
-        throw SignatureVerificationError(
-            "Multi-signed CWT signature verification failed for signature " +
-            std::to_string(i));
-      }
-
-      signers.push_back(sigAlgId);
-    }
-
-    if (policy == MultiSignaturePolicy::RequireAll) {
-      for (const auto& [alg, verifier] : algorithms) {
-        (void)verifier;
-        const bool signed_by =
-            std::find(signers.begin(), signers.end(), alg) != signers.end();
-        if (!signed_by) {
-          throw CryptoError(
-              "Multi-signed CWT lacks a required signature for "
-              "algorithm " +
-              std::to_string(alg));
-        }
-      }
-    }
-
-    coseItem.reset();
-
-    // Step 4: Decode the claims.
-    VerifiedMultiSignedCwt verified;
-    verified.claims = decodeClaims(payloadBytes);
-    verified.signers = std::move(signers);
-
-    CAT_LOG_DEBUG("Multi-signed CWT validation successful with {} signatures",
-                  verified.signers.size());
-    return verified;
-
-  } catch (const SignatureVerificationError& e) {
-    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectSignature);
-    CAT_LOG_WARN("Multi-signed CWT signature verification failed: {}",
-                 e.what());
-    throw;
-  } catch (const CatError& e) {
-    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
-    CAT_LOG_DEBUG("Multi-signed CWT validation failed: {}", e.what());
-    throw;
-  } catch (const std::exception& e) {
-    CAT_METRIC_INC(::catapult::metrics::names::kCwtRejectFormat);
-    CAT_LOG_ERROR("Multi-signed CWT validation failed: {}", e.what());
-    throw CryptoError(std::string("Multi-signed CWT validation failed: ") +
-                      e.what());
+  CoseSignToBeSigned(std::span<const uint8_t> body,
+                     std::span<const uint8_t> sign,
+                     std::span<const uint8_t> payload) {
+    constexpr std::string_view kContext = "Signature";
+    size_t h = 0;
+    putCborHead(4, 5, head.data(), h);  // array(5)
+    putCborHead(3, kContext.size(), head.data(), h);
+    std::memcpy(head.data() + h, kContext.data(), kContext.size());
+    h += kContext.size();
+    putCborHead(2, body.size(), head.data(), h);
+    size_t m = 0;
+    putCborHead(2, sign.size(), mid.data(), m);
+    size_t t = 0;
+    putCborHead(2, 0, tail.data(), t);  // external_aad: h''
+    putCborHead(2, payload.size(), tail.data(), t);
+    parts = {std::span<const uint8_t>(head.data(), h),
+             body,
+             std::span<const uint8_t>(mid.data(), m),
+             sign,
+             std::span<const uint8_t>(tail.data(), t),
+             payload};
   }
+};
+
+// COSE_Sign verified in place: strict validation, then views into the
+// token. Fills `payload` (a view) and `signers` (the algorithm of each
+// verified signature). Every key-free check runs before any crypto.
+Reject verifyCoseSign(
+    std::span<const uint8_t> token,
+    const std::map<int64_t, std::shared_ptr<const CryptographicAlgorithm>>&
+        keys,
+    MultiSignaturePolicy policy, const internal::StrictCborOptions& envelope,
+    std::span<const uint8_t>& payload, std::vector<int64_t>& signers) {
+  using R = CwtRejection;
+  if (const char* why = internal::checkStrict(token, envelope)) {
+    return reject(R::MalformedCbor, why);
+  }
+  internal::CborReader r(token);
+  if (r.peekType() == internal::CborType::Tag) {
+    (void)r.readTag();  // the envelope options allow tag 98 only
+  }
+  if (r.peekType() != internal::CborType::Array || r.readArrayHeader() != 4 ||
+      r.peekType() != internal::CborType::Bytes) {
+    return reject(R::BadStructure);
+  }
+  const auto body = r.readBytes();
+  if (r.peekType() != internal::CborType::Map) return reject(R::BadStructure);
+  const auto bodyUnprot = r.readRawItem();
+  // The body carries no algorithm of its own; its header rules still hold.
+  int64_t ignored = 0;
+  if (const auto bad = checkHeadersZeroCopy(body, bodyUnprot, ignored,
+                                            /*readAlg=*/false)) {
+    return bad;
+  }
+  if (r.peekType() != internal::CborType::Bytes) {
+    return reject(R::BadStructure);
+  }
+  payload = r.readBytes();
+  if (r.peekType() != internal::CborType::Array) {
+    return reject(R::BadStructure);
+  }
+  const size_t count = r.readArrayHeader();
+  // RFC 9052 §4.1: one or more signatures; none would leave the payload
+  // unauthenticated inside an envelope that looks signed.
+  if (count == 0 || count > kMaxSignatures) return reject(R::BadStructure);
+
+  signers.clear();
+  signers.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    if (r.peekType() != internal::CborType::Array ||
+        r.readArrayHeader() != 3 ||
+        r.peekType() != internal::CborType::Bytes) {
+      return reject(R::BadStructure);
+    }
+    const auto sign = r.readBytes();
+    if (r.peekType() != internal::CborType::Map) {
+      return reject(R::BadStructure);
+    }
+    const auto signUnprot = r.readRawItem();
+    if (r.peekType() != internal::CborType::Bytes) {
+      return reject(R::BadStructure);
+    }
+    const auto signature = r.readBytes();
+    int64_t alg = 0;
+    if (const auto bad = checkHeadersZeroCopy(sign, signUnprot, alg)) {
+      return bad;
+    }
+    if (alg == 0) {
+      return reject(R::MissingAlgorithm, "signature without an algorithm");
+    }
+    const auto key = keys.find(alg);
+    if (key == keys.end()) {
+      return reject(R::UnknownKey, "no key for a signature's algorithm");
+    }
+    const CoseSignToBeSigned tbs(body, sign, payload);
+    if (!key->second->verifyParts(tbs.parts, signature)) {
+      return reject(R::BadSignature, "COSE_Sign signature verification failed");
+    }
+    signers.push_back(alg);
+  }
+  if (policy == MultiSignaturePolicy::RequireAll) {
+    for (const auto& [alg, key] : keys) {
+      (void)key;
+      if (std::find(signers.begin(), signers.end(), alg) == signers.end()) {
+        return reject(R::BadSignature, "a required signer did not sign");
+      }
+    }
+  }
+  return {};
 }
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -4956,8 +4920,9 @@ void ClaimBuffers::recycle(VerifiedCwt&& done) {
 MultiSignedCwtVerifier::MultiSignedCwtVerifier(
     std::vector<std::shared_ptr<const CryptographicAlgorithm>> keys,
     MultiSignaturePolicy policy, const ParseLimits& limits)
-    : policy_(policy), limits_(limits) {
-  validateParseLimits(limits);
+    : policy_(policy),
+      limits_(limits),
+      envelope_(envelopeFor(limits, multiSignedEnvelope())) {
   if (keys.empty()) {
     throw std::invalid_argument("MultiSignedCwtVerifier needs a key");
   }
@@ -4971,34 +4936,28 @@ MultiSignedCwtVerifier::MultiSignedCwtVerifier(
   }
 }
 
-namespace {
-
-// The kind for an exception the multi-signed path raised.
-CwtRejection classify(const std::exception& e) {
-  using R = CwtRejection;
-  if (dynamic_cast<const InvalidCborError*>(&e)) return R::MalformedCbor;
-  if (dynamic_cast<const InvalidTokenFormatError*>(&e)) return R::BadStructure;
-  if (dynamic_cast<const InvalidClaimValueError*>(&e)) return R::BadHeader;
-  return R::BadSignature;
-}
-
-}  // namespace
-
 MultiSignedCwtVerifier::Outcome MultiSignedCwtVerifier::verify(
     std::span<const uint8_t> token) const {
   using R = CwtRejection;
-  const auto custom = envelopeFor(limits_, multiSignedEnvelope());
-  const auto& envelope = custom ? *custom : multiSignedEnvelope();
+  const auto& envelope = envelope_ ? *envelope_ : multiSignedEnvelope();
   if (token.size() > envelope.max_bytes) {
     return fail<Outcome>(reject(R::TooLarge, "token too large"));
   }
+  std::span<const uint8_t> payload;
+  VerifiedMultiSignedCwt out;
+  if (const auto r = verifyCoseSign(token, keys_, policy_, envelope, payload,
+                                    out.signers)) {
+    return fail<Outcome>(r);
+  }
   try {
-    return Outcome(verifyMultiSigned(token, keys_, policy_, envelope));
+    out.claims = decodeClaims(payload);
   } catch (const std::bad_alloc&) {
     throw;
   } catch (const std::exception& e) {
-    return Outcome::error(classify(e));
+    CAT_LOG_DEBUG("COSE_Sign claims do not decode: {}", e.what());
+    return fail<Outcome>(reject(R::BadClaims, "claims do not decode"));
   }
+  return Outcome(std::move(out));
 }
 
 MultiSignedCwtVerifier::Outcome MultiSignedCwtVerifier::verifyBase64(

@@ -858,7 +858,7 @@ TEST_SUITE("Multi-signature policy") {
     for (auto policy :
          {MultiSignaturePolicy::RequireAll, MultiSignaturePolicy::RequireAny}) {
       CHECK(MultiSignedCwtVerifier({hmac}, policy).verifyBase64(wire).error() ==
-            CwtRejection::BadSignature);
+            CwtRejection::UnknownKey);
     }
   }
 }

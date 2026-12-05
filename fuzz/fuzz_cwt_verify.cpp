@@ -1,5 +1,6 @@
-// Fuzz target: CwtVerifier on attacker bytes. verify() must report every
-// rejection without throwing (an escaping exception is a crash). A verifier
+// Fuzz target: CwtVerifier and MultiSignedCwtVerifier on attacker bytes.
+// verify() must report every rejection without throwing (an escaping
+// exception is a crash). A verifier
 // holding one key and one routing by (kid, alg) to that key must agree on
 // every token the resolver can route, and a verify through recycled
 // ClaimBuffers must give the same claims. Seeds named mac_*.bin are MACed
@@ -33,6 +34,9 @@ struct Verifiers {
               std::make_shared<HmacSha256Algorithm>(kFuzzKey));
     return keys;
   }()};
+  MultiSignedCwtVerifier multi{{std::make_shared<HmacSha256Algorithm>(kFuzzKey),
+                                std::make_shared<Es256Algorithm>()},
+                               MultiSignaturePolicy::RequireAny};
   ClaimBuffers buffers;
 };
 
@@ -50,6 +54,8 @@ std::optional<std::vector<uint8_t>> encoded(const CatToken& claims) {
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
   static Verifiers v;
   const std::span<const uint8_t> in(data, size);
+
+  (void)v.multi.verify(in);
 
   const auto one = v.oneKey.verify(in);
   const auto routed = v.byKid.verify(in);
