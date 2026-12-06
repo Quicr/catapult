@@ -68,6 +68,11 @@ void printUsage(const char* prog) {
       << "  --track NAME         Track name\n"
       << "  Without --action the scope check is skipped (reported as a\n"
       << "  warning).\n"
+      << "  --draft-namespace-matching\n"
+      << "                       Match namespace actions on the namespace\n"
+      << "                       alone, as the draft does, instead of\n"
+      << "                       refusing them under track-restricted\n"
+      << "                       scopes (reported as a warning)\n"
       << "\n"
       << "DPoP (tokens bound with cnf):\n"
       << "  --proof FILE         DPoP proof sent with the request\n"
@@ -330,6 +335,7 @@ int main(int argc, char* argv[]) {
   std::optional<std::string> proof_path;
   BlobFormat proof_format = BlobFormat::Auto;
   bool skip_dpop = false;
+  bool draft_namespace_matching = false;
   bool as_json = false;
   bool quiet = false;
 
@@ -385,6 +391,8 @@ int main(int argc, char* argv[]) {
         proof_format = parseBlobFormat(args.value(a));
       } else if (a == "--skip-dpop") {
         skip_dpop = true;
+      } else if (a == "--draft-namespace-matching") {
+        draft_namespace_matching = true;
       } else if (a == "--json") {
         as_json = true;
       } else if (a == "--quiet" || a == "-q") {
@@ -562,6 +570,12 @@ int main(int argc, char* argv[]) {
       report.warnings.push_back("audience not checked (no --aud)");
     }
     if (skew) validator.withClockSkewTolerance(*skew);
+    if (draft_namespace_matching) {
+      validator.withStrictNamespaceActions(false);
+      report.warnings.push_back(
+          "namespace actions matched on the namespace alone "
+          "(--draft-namespace-matching)");
+    }
     report.checks.push_back("exp / nbf / moqt-reval");
     // One-shot run: an in-memory store is enough for catreplay.
     validator.withUsageStateHook(std::make_shared<InMemoryUsageState>());
