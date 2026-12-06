@@ -283,6 +283,16 @@ TEST_SUITE("Zero-copy claim decoder") {
     CHECK(decodeClaims(unsorted).dpop.cnf->cose_key == key.encode());
   }
 
+  TEST_CASE("Both decoders read a single-string aud as a one-entry list") {
+    // RFC 8392 section 3.1.3: aud is a StringOrURI; CAT also allows an array.
+    const Bytes single = fromHex("a1036772656c61792d61");  // {3: "relay-a"}
+    CHECK(agree(single));
+    CHECK(decodeClaims(single).core.aud == std::vector<std::string>{"relay-a"});
+    const Bytes number = fromHex("a10301");  // {3: 1}
+    CHECK(agree(number));
+    CHECK_THROWS_AS((void)decodeClaims(number), InvalidClaimValueError);
+  }
+
   TEST_CASE("Agrees on the fuzz_claims_decoder seed corpus") {
     const auto corpus = fuzzCorpus();
     // The tracked, named seeds (hash-named libFuzzer output is git-ignored).
