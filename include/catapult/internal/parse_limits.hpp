@@ -94,7 +94,12 @@ inline constexpr std::size_t kMaxClaimStringBytes = 65536;
  * that leaving them alone keeps the library on the standards baseline.
  */
 struct ParseLimits {
+  /// Base64url text, checked by `CwtVerifier::verifyBase64` before decoding.
   std::size_t max_encoded_token_bytes = kMaxEncodedTokenBytes;
+  /// CBOR bytes, applied to the whole COSE message (envelope, claims and
+  /// signature): the decoded base64 input, or raw bytes passed to
+  /// `CwtVerifier::verify`. For a token carried as raw CBOR, as in an MOQT
+  /// AUTHORIZATION TOKEN, this is the size limit.
   std::size_t max_decoded_cbor_bytes = kMaxDecodedCborBytes;
   std::size_t max_cbor_depth = kMaxCborDepth;
   std::size_t max_uri_length = kMaxUriLength;

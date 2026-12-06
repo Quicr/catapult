@@ -202,8 +202,11 @@ TEST_SUITE("draft-ietf-moq-c4m latest: Appendix A") {
         }
         MoqtTrackNamespace ns(std::move(fields));
         const std::string track = t["track"];
-        const bool got = token.extended.moqt->isAuthorized(action, ns.view(),
-                                                           moqtBytes(track));
+        // The draft's own matching, which is namespace-only for namespace
+        // actions (catapult's default is stricter).
+        const bool got = token.extended.moqt->isAuthorized(
+            action, ns.view(), moqtBytes(track),
+            /*strict_namespace_actions=*/false);
         if (id == "moqt_admin_wildcard" && action == 0) {
           // This vector predates the action renumbering (it still lists
           // ClientSetup = 0). 0 is not an action in the current table, so

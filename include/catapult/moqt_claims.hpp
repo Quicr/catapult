@@ -369,20 +369,23 @@ class MoqtScope {
    * actions check both. A dimension the action addresses but the caller did
    * not supply fails closed.
    *
+   * Namespace-scoped actions reach every track in the namespace, and
+   * SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS name a namespace *prefix* that
+   * reaches longer namespaces. So by default (`strict_namespace_actions`)
+   * a scope that restricts the track name never authorizes a
+   * namespace-scoped action, and a scope that pins the namespace length
+   * never authorizes a prefix subscription.
+   *
    * The draft matches namespace-scoped actions on the namespace only (its
    * `moqt_publisher_exact` vector grants PUBLISH_NAMESPACE under a scope
-   * with a track match). Those actions reach every track in the namespace,
-   * and SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS name a namespace *prefix*
-   * that reaches longer namespaces, so a relay MUST still authorize each
-   * track it forwards or accepts as SUBSCRIBE / PUBLISH. With
-   * `strict_namespace_actions`, a scope that restricts the track name never
-   * authorizes a namespace-scoped action, and a scope that pins the
-   * namespace length never authorizes a prefix subscription.
+   * with a track match). Pass `false` for that only if the relay authorizes
+   * every track it forwards or accepts as SUBSCRIBE / PUBLISH itself;
+   * otherwise a token limited to some tracks receives all of them.
    */
   [[nodiscard]] bool authorizes(
       int action, std::optional<MoqtNamespace> ns,
       std::optional<MoqtBytes> track,
-      bool strict_namespace_actions = false) const noexcept {
+      bool strict_namespace_actions = true) const noexcept {
     if (!allowsAction(action)) return false;
     const auto target = moqt_actions::target_of(action, track.has_value());
     if (target == moqt_actions::Target::Session) return true;
@@ -453,7 +456,7 @@ class MoqtClaims {
   [[nodiscard]] bool isAuthorized(
       int action, std::optional<MoqtNamespace> ns,
       std::optional<MoqtBytes> track,
-      bool strict_namespace_actions = false) const noexcept {
+      bool strict_namespace_actions = true) const noexcept {
     if (unrecognized_) return false;
     return std::ranges::any_of(scopes_, [&](const MoqtScope& s) {
       return s.authorizes(action, ns, track, strict_namespace_actions);
