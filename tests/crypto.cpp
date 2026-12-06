@@ -105,6 +105,19 @@ TEST_CASE("HmacSha256SignAndVerify") {
   CHECK_FALSE(algorithm2.verify(testData, signature));
 }
 
+TEST_CASE("HmacSha256 gives the same MAC on every use of one key") {
+  // Pooled contexts are reused. On OpenSSL 3.0.2 a context re-armed without
+  // its key MACs with the wrong key after the first use.
+  const std::vector<uint8_t> key(32, 0x0b);
+  const HmacSha256Algorithm reused(key);
+  for (int i = 0; i < 4; ++i) {
+    const std::vector<uint8_t> data{'m', static_cast<uint8_t>('0' + i)};
+    const auto expected = HmacSha256Algorithm(key).sign(data);
+    CHECK(reused.sign(data) == expected);
+    CHECK(reused.verify(data, expected));
+  }
+}
+
 TEST_CASE("HmacSha256AlgorithmId") {
   auto key =
       secure_utils::to_regular_vector(HmacSha256Algorithm::generateSecureKey());

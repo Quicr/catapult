@@ -15,6 +15,14 @@ jobs:
           # Linux x86_64 (GitHub-hosted, Ubuntu 24.04)
           - os: ubuntu-latest
             arch: x64
+          # Linux x86_64 on Ubuntu 22.04 (OpenSSL 3.0.2, GCC 11): the runner
+          # moqx's `linux` CI job builds catapult on. OpenSSL 3.0.2 differs
+          # from 24.04's 3.0.13 in ways that only show up here (EVP_MAC
+          # re-initialization).
+          # Logging off as in moqx's build: GCC 11 has no <format>.
+          - os: ubuntu-22.04
+            arch: x64
+            logging: 'OFF'
           # Linux arm64 (GitHub-hosted ARM runners, publicly available since 2025-01)
           - os: ubuntu-24.04-arm
             arch: arm64
@@ -87,7 +95,7 @@ jobs:
       run: |
         mkdir build
         cd build
-        cmake -DCMAKE_BUILD_TYPE=Release -DENABLE_LOGGING=ON \
+        cmake -DCMAKE_BUILD_TYPE=Release -DENABLE_LOGGING=${{ matrix.logging || 'ON' }} \
               -DCATAPULT_ENABLE_WERROR=ON \
               -DCATAPULT_PQC_TOKEN_LIMITS=${{ matrix.pqc || 'OFF' }} \
               -DCATAPULT_INSTALL=OFF ..

@@ -399,8 +399,11 @@ struct HmacCtxPool : CtxPool<EVP_MAC_CTX, EVP_MAC_CTX_free> {
   size_t mac(std::span<const std::span<const uint8_t>> parts,
              std::array<uint8_t, EVP_MAX_MD_SIZE>& out) {
     EVP_MAC_CTX* c = take();
-    // A reused context is re-armed with the key it already holds.
-    if (c && EVP_MAC_init(c, nullptr, 0, nullptr) != 1) {
+    // A reused context is re-armed with the key passed again. OpenSSL 3.0.2
+    // (Ubuntu 22.04) reports success for EVP_MAC_init(c, nullptr, 0, nullptr)
+    // after EVP_MAC_final but does not re-key, so every MAC after the first
+    // would be wrong.
+    if (c && EVP_MAC_init(c, key_.data(), key_.size(), nullptr) != 1) {
       EVP_MAC_CTX_free(c);
       c = nullptr;
     }
