@@ -585,13 +585,15 @@ CatToken decodeClaimSet(cbor_item_t* item, size_t depth) {
         break;
 
       case CLAIM_AUD:
-        // RFC 8392 section 3.1.3 defines aud as a single StringOrURI; CAT also allows an array.
+        // RFC 8392 section 3.1.3 defines aud as a single StringOrURI; CAT also
+        // allows an array.
         if (cbor_isa_string(value_item)) {
           token.core.aud = std::vector<std::string>{extract_string(value_item)};
           break;
         }
         if (!cbor_isa_array(value_item)) {
-          throw InvalidClaimValueError("'aud' must be a text string or an array");
+          throw InvalidClaimValueError(
+              "'aud' must be a text string or an array");
         }
         {
           size_t array_size = cbor_array_size(value_item);
