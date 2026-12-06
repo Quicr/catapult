@@ -1119,8 +1119,16 @@ CatToken decodeClaimSetV(ItemView item, size_t depth,
         break;
 
       case CLAIM_AUD:
+        // RFC 8392 section 3.1.3 defines aud as a single StringOrURI; CAT also allows an array.
+        if (value_item.isText()) {
+          std::vector<std::string> audiences =
+              rc ? rc->pop(rc->lists) : std::vector<std::string>{};
+          audiences.emplace_back(owned_string(value_item));
+          token.core.aud = std::move(audiences);
+          break;
+        }
         if (!value_item.isArray()) {
-          throw InvalidClaimValueError("'aud' must be an array");
+          throw InvalidClaimValueError("'aud' must be a text string or an array");
         }
         {
           const size_t array_size = value_item.arg();
