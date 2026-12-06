@@ -41,9 +41,11 @@ int64_t nowS() {
       .count();
 }
 
-constexpr StoreCapabilities kShared{StoreAtomicity::ClusterWide,
-                                    StoreDurability::Persistent,
-                                    StoreScope::FleetWide, "test-shared"};
+// const, not constexpr: StoreCapabilities holds a std::string, which GCC 11
+// cannot evaluate at compile time.
+const StoreCapabilities kShared{StoreAtomicity::ClusterWide,
+                                StoreDurability::Persistent,
+                                StoreScope::FleetWide, "test-shared"};
 
 // Completions are queued and run by `drain()`, like a backend reply that
 // arrives on a later event-loop turn.
