@@ -370,9 +370,12 @@ def check_moqt_scopes(r, vectors):
             continue
         now = pick_now(sig["claims"])
         for i, t in enumerate(v.get("authorization_tests", [])):
-            # Honour moqt-reval and catreplay 1 as a revalidating relay would.
+            # Honour moqt-reval and catreplay 1 as a revalidating relay would,
+            # and match namespace actions as the draft does (catapult's
+            # default is stricter; see moqt_publisher_exact).
             args = ["--key", key, "--skip-dpop", "--action", str(t["action"]),
-                    "--min-reval", "1", "--connection-id", "vector-test"]
+                    "--min-reval", "1", "--connection-id", "vector-test",
+                    "--draft-namespace-matching"]
             if now is not None:
                 args += ["--now", str(now)]
             if t.get("namespace"):
