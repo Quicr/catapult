@@ -333,7 +333,7 @@ TEST_SUITE("Relay flow: composite claims") {
     CHECK_NOTHROW(v.validate(f.decoded, f.ctx(subscribe, nullptr)));
   }
 
-  TEST_CASE("Strict namespace actions refuse track-restricted announcements") {
+  TEST_CASE("Namespace actions are strict by default; the draft's matching is opt-in") {
     CatToken t;
     t.core.exp = nowS() + 600;
     t.withMoqtScope(std::vector<int>{moqt_actions::PUBLISH_NAMESPACE},
@@ -343,11 +343,11 @@ TEST_SUITE("Relay flow: composite claims") {
     MoqtTrackNamespace ns{"example.com", "alice"};
     ctx.moqt_action = moqt_actions::PUBLISH_NAMESPACE;
     ctx.moqt_namespace = ns.view();
-    CatTokenValidator spec;
-    CHECK_NOTHROW(spec.validate(t, ctx));
     CatTokenValidator strict;
-    strict.withStrictNamespaceActions();
     CHECK_THROWS_AS(strict.validate(t, ctx), InvalidClaimValueError);
+    CatTokenValidator spec;
+    spec.withStrictNamespaceActions(false);
+    CHECK_NOTHROW(spec.validate(t, ctx));
   }
 
   TEST_CASE("Composite claims survive the wire") {

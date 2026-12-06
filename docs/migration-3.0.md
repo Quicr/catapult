@@ -158,7 +158,7 @@ Removed: `DpopEncoding`, `DpopHeader`, `AuthorizationContext`,
 | `MoqtCompoundMatch` (`any`, `single`, `all`) | `MoqtNamespaceMatch(fields, exact_length)`, `::exactly({...})`, `::startingWith({...})` |
 | `MoqtBinaryMatch::any()`, `::contains()`, `is_wildcard()`, `pattern_as_string()`, public `match_type` / `pattern` | Removed; `type()`, `pattern()`; `exact/prefix/suffix` take `string_view` or `MoqtBytes` |
 | `MoqtActionScope` | `MoqtScope(actions, optional<MoqtNamespaceMatch>, optional<MoqtBinaryMatch>)`; track match requires a namespace match |
-| `isAuthorized(action, string_view ns, string_view track)` | `isAuthorized(int, optional<MoqtNamespace>, optional<MoqtBytes>, bool strict = false)` |
+| `isAuthorized(action, string_view ns, string_view track)` | `isAuthorized(int, optional<MoqtNamespace>, optional<MoqtBytes>, bool strict_namespace_actions = true)` |
 | `addCompileTimeScope<...>()`, `getTotalActionCount()` | Removed; use `addScope` / `CatToken::withMoqtActions<...>()` |
 | `MoqtClaims::setRevalidationInterval` / `getRevalidationInterval*` | `CatToken::withMoqtRevalidationInterval(seconds)` (0 allowed = must not revalidate), `ExtendedCatClaims::moqt_reval` (ms), `revalidationInterval()` |
 | `CatToken::withMoqtActionsDynamic(...)` (2 overloads) | `CatToken::withMoqtScope(actions, ns, track)` |
@@ -305,6 +305,7 @@ and `try_keys_without_kid` (trial verification for issuers that omit
 | `StaticKeyResolver` with issuer list | Token whose `iss` is not listed is rejected after signature check |
 | `forMoqtRelay()` `request_time` | Must be within 60 s of the relay clock (`request_time_tolerance`) |
 | Validation order | Nothing (DPoP `cti`, usage) is recorded unless every check passes; see `docs/moqt_scope_design.md` "Validation order" |
+| PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS under a scope that restricts the track | Rejected by default: these actions reach every track in the namespace. SUBSCRIBE_NAMESPACE / SUBSCRIBE_TRACKS under a length-pinned namespace (trailing `nil`) are rejected too. The draft's namespace-only matching is opt-in (`withStrictNamespaceActions(false)`, `MoqtRelayProfile::strict_namespace_actions = false`, `isAuthorized(..., false)`), for relays that authorize every forwarded track themselves |
 
 ## 5. Rollout
 

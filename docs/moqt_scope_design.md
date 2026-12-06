@@ -58,6 +58,16 @@ bin-match  = bstr / [ 1 (prefix) / 2 (suffix), bstr ]
 Only the parts an action addresses are matched (`moqt_actions::target_of`).
 A part the action addresses but the caller does not supply fails closed.
 
+Namespace actions (PUBLISH_NAMESPACE, SUBSCRIBE_NAMESPACE, SUBSCRIBE_TRACKS)
+reach every track in the namespace, and the two subscriptions also reach
+longer namespaces. So by default a scope that restricts the track grants
+none of them, and a length-pinned scope grants neither subscription;
+otherwise a token limited to some tracks would receive all of them. The
+draft matches these actions on the namespace alone (its
+`moqt_publisher_exact` vector grants PUBLISH_NAMESPACE under a scope with a
+track match). A relay that authorizes every track it forwards itself can opt
+into that with `withStrictNamespaceActions(false)`.
+
 ```cpp
 // SUBSCRIBE / FETCH on exactly ["cdn", "example.com"], tracks under /sports/
 token.withMoqtScope(std::vector<int>{moqt_actions::SUBSCRIBE, moqt_actions::FETCH},

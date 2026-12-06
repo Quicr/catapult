@@ -238,14 +238,14 @@ TEST_SUITE("MOQT scope dimensions") {
                   moqt_actions::PUBLISH_NAMESPACE,
                   moqt_actions::SUBSCRIBE_TRACKS}) {
       CAPTURE(a);
-      // Draft semantics: namespace only (see moqt_publisher_exact vector).
-      CHECK(c.isAuthorized(a, ns.view(), std::nullopt));
-      // Strict mode refuses the wider grant.
-      CHECK_FALSE(c.isAuthorized(a, ns.view(), std::nullopt, true));
+      // The default (strict) refuses the wider grant.
+      CHECK_FALSE(c.isAuthorized(a, ns.view(), std::nullopt));
+      // Draft semantics, on request: namespace only (moqt_publisher_exact).
+      CHECK(c.isAuthorized(a, ns.view(), std::nullopt, false));
     }
   }
 
-  TEST_CASE("Strict mode: length-pinned namespace never grants a prefix subscription") {
+  TEST_CASE("Length-pinned namespace never grants a prefix subscription") {
     MoqtClaims c;
     c.addScope(std::vector<int>{moqt_actions::SUBSCRIBE_NAMESPACE,
                                 moqt_actions::PUBLISH_NAMESPACE},
@@ -253,10 +253,10 @@ TEST_SUITE("MOQT scope dimensions") {
     MoqtTrackNamespace ns{"a", "b"};
     // A prefix of ["a","b"] would also reach ["a","b","c",...].
     CHECK_FALSE(c.isAuthorized(moqt_actions::SUBSCRIBE_NAMESPACE, ns.view(),
-                               std::nullopt, true));
+                               std::nullopt));
     // Announcing exactly ["a","b"] stays within the pinned length.
     CHECK(c.isAuthorized(moqt_actions::PUBLISH_NAMESPACE, ns.view(),
-                         std::nullopt, true));
+                         std::nullopt));
 
     MoqtClaims open;
     open.addScope(std::vector<int>{moqt_actions::SUBSCRIBE_NAMESPACE},
@@ -290,11 +290,12 @@ TEST_SUITE("MOQT scope dimensions") {
     CHECK(c.isAuthorized(moqt_actions::REQUEST_UPDATE, ns.view(), moqtBytes("t")));
     CHECK_FALSE(
         c.isAuthorized(moqt_actions::REQUEST_UPDATE, ns.view(), moqtBytes("x")));
-    // Update of a namespace subscription: namespace only (and refused in
-    // strict mode under a track-restricted scope).
-    CHECK(c.isAuthorized(moqt_actions::REQUEST_UPDATE, ns.view(), std::nullopt));
-    CHECK_FALSE(c.isAuthorized(moqt_actions::REQUEST_UPDATE, ns.view(),
-                               std::nullopt, true));
+    // Update of a namespace subscription: refused under a track-restricted
+    // scope by default; namespace only with the draft's matching.
+    CHECK_FALSE(
+        c.isAuthorized(moqt_actions::REQUEST_UPDATE, ns.view(), std::nullopt));
+    CHECK(c.isAuthorized(moqt_actions::REQUEST_UPDATE, ns.view(), std::nullopt,
+                         false));
   }
 
   TEST_CASE("Unknown action codes are kept but authorize nothing") {

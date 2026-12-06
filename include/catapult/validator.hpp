@@ -171,7 +171,7 @@ struct MoqtRelayProfile {
   /// the relay does not revalidate and such tokens are rejected.
   std::optional<std::chrono::milliseconds> min_revalidation;
   /// See `CatTokenValidator::withStrictNamespaceActions()`.
-  bool strict_namespace_actions = false;
+  bool strict_namespace_actions = true;
   int64_t clock_skew_seconds = 0;
 
   /// `Fleet` (the default) refuses to build unless the DPoP replay store
@@ -264,7 +264,7 @@ class CatTokenValidator {
   ///< Shortest `moqt-reval` interval this relay can honour. Unset means
   ///< the relay does not revalidate, so every token with a non-zero
   ///< `moqt-reval` is rejected (draft-ietf-moq-c4m §"moqt-reval claim").
-  bool strict_namespace_actions_ = false;
+  bool strict_namespace_actions_ = true;
   ///< See `withStrictNamespaceActions()`.
   std::optional<std::unordered_set<int64_t>> allowed_claims_;
   ///< See `withAllowedClaims()`.
@@ -539,10 +539,10 @@ class CatTokenValidator {
    *        the track name, and prefix subscriptions under scopes that pin
    *        the namespace length.
    *
-   * The draft matches those actions on the namespace alone, which lets a
-   * track-restricted token announce or subscribe to the whole namespace.
-   * Relays that cannot authorize every forwarded track individually should
-   * enable this. See `MoqtScope::authorizes`.
+   * On by default. The draft matches those actions on the namespace alone,
+   * which lets a track-restricted token announce or subscribe to the whole
+   * namespace; pass `false` for that only if the relay authorizes every
+   * track it forwards individually. See `MoqtScope::authorizes`.
    */
   CatTokenValidator& withStrictNamespaceActions(bool strict = true);
 
