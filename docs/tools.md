@@ -155,6 +155,18 @@ The `Web Tool (GitHub Pages)` workflow builds this site on every push,
 checks the WebAssembly build with the round-trip script and the cat-token
 vectors, and publishes it to <https://quicr.github.io/catapult/> from `main`.
 
+**Linking to a validation.** Another page can open the tool with the Validate
+tab filled in by putting the inputs in the URL fragment: `validate`, then any of
+`token`, `key`, `iss`, `aud`, `action`, `namespace`, `track` and `now`, URL-encoded
+(`iss` and `aud` may hold several lines), and `run=1` to validate at once:
+
+```
+https://quicr.github.io/catapult/#validate&token=0oRM…&key=-----BEGIN%20PUBLIC%20KEY-----…&aud=moqx&action=PUBLISH&namespace=live%2Fx&track=video&run=1
+```
+
+The fragment never reaches the server, and the page clears it from the address
+bar once read.
+
 **With a local server.** `tools/c4m_web.py` serves the same page and runs
 the native binaries for each request. It needs only Python 3.
 

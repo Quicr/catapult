@@ -585,6 +585,26 @@ $("v-run").addEventListener("click", async () => {
   } catch (e) { out.replaceChildren(banner("bad", "Could not run the validator", e.message)); }
   finally { done(); }
 });
+
+// --------------------------------------------------------------------------- links
+// Another page can open this one ready to validate a token by putting the
+// inputs in the URL fragment, e.g.
+//   #validate&token=0oRM…&key=<PEM>&iss=…&aud=…&action=PUBLISH&namespace=live/x&track=video&run=1
+// Values are URL-encoded; iss and aud may hold several lines. The fragment is
+// never sent to the server, and it is cleared from the address bar once read
+// so the token does not linger in history.
+(function prefillValidate() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  if (!params.has("validate")) return;
+  for (const name of ["token", "key", "iss", "aud", "namespace", "track", "now"]) {
+    if (params.has(name)) $("v-" + name).value = params.get(name);
+  }
+  const action = (params.get("action") || "").toUpperCase();
+  if (ACTIONS.includes(action)) $("v-action").value = action;
+  history.replaceState(null, "", location.pathname + location.search);
+  showTab("validate");
+  if (params.get("run") === "1" && $("v-token").value.trim()) $("v-run").click();
+})();
 </script>
 </body>
 </html>
