@@ -12,7 +12,10 @@
 
 #include "catapult/json_serialization.hpp"
 
+#include <optional>
+
 #include "catapult/claims.hpp"
+#include "catapult/internal/cbor_options.hpp"
 #include "catapult/moqt_claims.hpp"
 
 namespace catapult {
@@ -343,12 +346,27 @@ void to_json(nlohmann::json& j, const RequestClaims& claims) {
   }
 }
 
+// Namespace fields and track names are bytes, but usually readable text.
+// Returns the pattern as text when it is well-formed UTF-8 without control
+// characters, so JSON readers need not decode pattern_b64 to see it.
+static std::optional<std::string> printable_utf8(
+    const std::vector<uint8_t>& bytes) {
+  if (!internal::isValidUtf8(bytes)) return std::nullopt;
+  for (const uint8_t b : bytes) {
+    if (b < 0x20 || b == 0x7f) return std::nullopt;
+  }
+  return std::string(bytes.begin(), bytes.end());
+}
+
 void to_json(nlohmann::json& j, const MoqtBinaryMatch& match) {
   j = nlohmann::json::object();
   j["type"] = match.type() == BinaryMatchType::EXACT    ? "exact"
               : match.type() == BinaryMatchType::PREFIX ? "prefix"
                                                         : "suffix";
   j["pattern_b64"] = bytes_to_b64(match.pattern());
+  if (const auto text = printable_utf8(match.pattern())) {
+    j["pattern_utf8"] = *text;
+  }
 }
 
 void to_json(nlohmann::json& j, const MoqtScope& scope) {
