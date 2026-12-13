@@ -1125,5 +1125,30 @@ TEST_SUITE("JSON round-trips keep restrictions exact") {
     CHECK_THROWS(load(R"({"cat":{"catgeocoord":[{"lat":95,"lon":0}]}})"));
     CHECK_THROWS(load(R"({"cat":{"catgeocoord":[]}})"));
   }
+
+  TEST_CASE("MOQT patterns carry readable text beside their base64") {
+    static const uint8_t kNotUtf8[] = {0xff, 0x00};
+    CatToken t;
+    t.withMoqtScope(std::vector<int>{moqt_actions::PUBLISH},
+                    MoqtNamespaceMatch({MoqtBinaryMatch::exact("orgs"),
+                                        MoqtBinaryMatch::exact("moqx-demo"),
+                                        MoqtBinaryMatch::exact(MoqtBytes{kNotUtf8}),
+                                        MoqtBinaryMatch::exact(std::string_view("a\nb"))},
+                                       false),
+                    MoqtBinaryMatch::prefix(""));
+    nlohmann::json j;
+    json_serialization::to_json(j, t);
+    const auto& scope = j["extended"]["moqt"]["scopes"][0];
+    const auto& fields = scope["namespace"]["fields"];
+    CHECK(fields[0]["pattern_b64"] == "b3Jncw");
+    CHECK(fields[0]["pattern_utf8"] == "orgs");
+    CHECK(fields[1]["pattern_utf8"] == "moqx-demo");
+    // Bytes that are not UTF-8, or hold control characters, stay base64 only.
+    CHECK_FALSE(fields[2].contains("pattern_utf8"));
+    CHECK_FALSE(fields[3].contains("pattern_utf8"));
+    CHECK(scope["track"]["pattern_utf8"] == "");
+    // Still valid JSON: it serializes.
+    CHECK_NOTHROW(j.dump());
+  }
 }
 #endif
