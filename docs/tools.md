@@ -167,6 +167,14 @@ https://quicr.github.io/catapult/#validate&token=0oRM…&key=-----BEGIN%20PUBLIC
 The fragment never reaches the server, and the page clears it from the address
 bar once read.
 
+**What a token allows.** With an action filled in, the Validate tab also lists
+every MOQT action for the same namespace and track, each marked allowed or not,
+from one more validator run per action (DPoP is not checked in that list). When
+a token fails only because its scopes don't cover the request, the page reruns
+the checks without the request: if those pass, it marks signature, issuer,
+audience and times as passed and the scope check as the one that failed,
+instead of stopping at the first error.
+
 **With a local server.** `tools/c4m_web.py` serves the same page and runs
 the native binaries for each request. It needs only Python 3.
 

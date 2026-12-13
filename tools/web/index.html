@@ -98,6 +98,12 @@ ul.items.passed li::before { content: "✓"; position: absolute; left: 2px; colo
   font-weight: 700; }
 ul.items.planned li::before { content: "•"; position: absolute; left: 6px; color: var(--muted); }
 ul.items.warned li { color: var(--warn); }
+ul.items.marked li.yes::before { content: "✓"; position: absolute; left: 2px; color: var(--ok);
+  font-weight: 700; }
+ul.items.marked li.no::before { content: "✗"; position: absolute; left: 2px; color: var(--bad);
+  font-weight: 700; }
+ul.items.marked li.no { color: var(--bad); }
+ul.items.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
 ul.items.warned li::before { content: "!"; position: absolute; left: 6px; font-weight: 800; }
 details summary { cursor: pointer; color: var(--muted); font-size: 13px; margin-bottom: 6px; }
 
@@ -366,6 +372,16 @@ function listBlock(title, items, cls) {
   box.append(head, ul);
   return box;
 }
+// rows: [text, passed] pairs, marked ✓ or ✗.
+function markedBlock(title, rows, cls, meta) {
+  const box = el("div", "out");
+  const head = el("div", "out-head"); head.append(el("h3", "", title));
+  if (meta) head.append(el("span", "meta", meta));
+  const ul = el("ul", "items marked " + (cls || ""));
+  for (const [text, ok] of rows) ul.append(el("li", ok ? "yes" : "no", text));
+  box.append(head, ul);
+  return box;
+}
 function banner(kind, big, why) {
   const b = el("div", "banner " + kind);
   b.append(el("div", "big", big));
@@ -550,12 +566,37 @@ $("s-reset").addEventListener("click", () => {
   showTab("keys");
   toast("Ready for a new test");
 });
+// A request that failed on scope only: run the checks again with no MOQT
+// request. VALID then means signature, issuer, audience and times all passed.
+// The access table runs every action on the same namespace and track. Both
+// skip DPoP, since a proof is bound to one action.
+const MOQT_FIELDS = { action: "", namespace: "", track: "", proof: "", skip_dpop: true };
+async function scopeOnlyFailure(req, r) {
+  if (r.valid || r.stage !== "claims" || !r.claims_verified || !req.action) return null;
+  const base = await api("validate", { ...req, ...MOQT_FIELDS });
+  return base.valid ? base : null;
+}
+async function accessRows(req) {
+  const rows = [];
+  for (const action of ACTIONS) {
+    const r = await api("validate", { ...req, ...MOQT_FIELDS,
+      action, namespace: req.namespace, track: req.track });
+    rows.push([action, r.valid]);
+  }
+  return rows;
+}
+function requestLabel(req) {
+  return [req.namespace, req.track].filter((v) => v && v.trim()).join(" / ") || "(no namespace)";
+}
+
 $("v-run").addEventListener("click", async () => {
   const out = $("v-out"), done = busy(out, $("v-run"));
   try {
-    const r = await api("validate", collect("v", ["token", "key", "iss", "aud", "action", "namespace",
-      "track", "now", "proof", "skip_dpop", "signature_only", "decode_only"]));
+    const req = collect("v", ["token", "key", "iss", "aud", "action", "namespace",
+      "track", "now", "proof", "skip_dpop", "signature_only", "decode_only"]);
+    const r = await api("validate", req);
     setItem("result", JSON.stringify(r, null, 2), r.result || (r.valid ? "VALID" : "INVALID"));
+    const base = await scopeOnlyFailure(req, r);
     const parts = [];
     if (r.valid) {
       parts.push(banner("ok", "VALID", r.warnings && r.warnings.length
@@ -563,13 +604,26 @@ $("v-run").addEventListener("click", async () => {
         : "Passed every check below."));
     } else if ((r.result || "").startsWith("DECODED")) {
       parts.push(banner("warn", "DECODED, NOT VERIFIED", "Signature and claims were not checked."));
+    } else if (base) {
+      parts.push(banner("bad", "INVALID", `The token is genuine and current, but its MOQT scopes `
+        + `do not allow ${req.action} on ${requestLabel(req)}.`));
     } else {
       parts.push(banner("bad", "INVALID", `Stopped at the ${r.stage} step: ${r.error_type}: ${r.error}`));
     }
-    if (r.checks && r.checks.length) {
+    if (base) {
+      parts.push(markedBlock("Checks", [
+        ...base.checks.map((c) => [c, true]),
+        [`moqt scope for ${req.action} ${requestLabel(req)}: not allowed`, false],
+      ]));
+    } else if (r.checks && r.checks.length) {
       parts.push(r.valid
         ? listBlock("Checked and passed", r.checks, "passed")
         : listBlock("Checks that were run (it failed at the error above)", r.checks, "planned"));
+    }
+    if (req.action && (r.valid || base)) {
+      const dpop = req.proof.trim() && !req.skip_dpop ? "; DPoP not checked here" : "";
+      parts.push(markedBlock(`What this token allows on ${requestLabel(req)}`, await accessRows(req),
+        "grid", `each action checked like the one above${dpop}`));
     }
     if (r.warnings && r.warnings.length) parts.push(listBlock("Warnings", r.warnings, "warned"));
     if (r.header && Object.keys(r.header).length)
