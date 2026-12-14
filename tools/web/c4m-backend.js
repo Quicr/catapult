@@ -16,6 +16,7 @@
   const VALIDATE_FIELDS = {
     alg: "--alg", skew: "--skew", now: "--now", client_ip: "--client-ip",
     action: "--action", namespace: "--namespace", track: "--track",
+    min_reval: "--min-reval",
   };
   const VALIDATE_FLAGS = {
     skip_dpop: "--skip-dpop", signature_only: "--signature-only",

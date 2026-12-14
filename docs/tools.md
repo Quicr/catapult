@@ -157,8 +157,12 @@ vectors, and publishes it to <https://quicr.github.io/catapult/> from `main`.
 
 **Linking to a validation.** Another page can open the tool with the Validate
 tab filled in by putting the inputs in the URL fragment: `validate`, then any of
-`token`, `key`, `iss`, `aud`, `action`, `namespace`, `track` and `now`, URL-encoded
-(`iss` and `aud` may hold several lines), and `run=1` to validate at once:
+`token`, `key`, `iss`, `aud`, `action`, `namespace`, `track`, `now` and `min_reval`,
+URL-encoded (`iss` and `aud` may hold several lines), and `run=1` to validate at once.
+`min_reval` is `c4m_validate --min-reval`: the shortest `moqt-reval` the relay honours.
+Without it, a token carrying `moqt-reval` is rejected, as the draft requires of a
+validator that can't revalidate. Pass the relay's own minimum (moqx:
+`min_revalidation_interval_seconds`, 10 by default) to check a token the way it does:
 
 ```
 https://quicr.github.io/catapult/#validate&token=0oRM…&key=-----BEGIN%20PUBLIC%20KEY-----…&aud=moqx&action=PUBLISH&namespace=live%2Fx&track=video&run=1

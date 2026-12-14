@@ -255,6 +255,8 @@ table.items td.acts button { margin-left: 4px; }
       <div><label for="v-track">Track</label><input id="v-track" placeholder="video"></div>
       <div><label for="v-now">Validate as of (Unix time)</label>
         <input id="v-now" inputmode="numeric" placeholder="empty = now"></div>
+      <div><label for="v-min_reval">Shortest moqt-reval honoured (s)</label>
+        <input id="v-min_reval" inputmode="numeric" placeholder="empty = reject moqt-reval"></div>
       <div class="wide"><label for="v-proof">DPoP proof (for tokens bound with cnf)</label>
         <textarea id="v-proof" class="short"></textarea></div>
       <div class="wide checks">
@@ -593,7 +595,7 @@ $("v-run").addEventListener("click", async () => {
   const out = $("v-out"), done = busy(out, $("v-run"));
   try {
     const req = collect("v", ["token", "key", "iss", "aud", "action", "namespace",
-      "track", "now", "proof", "skip_dpop", "signature_only", "decode_only"]);
+      "track", "now", "min_reval", "proof", "skip_dpop", "signature_only", "decode_only"]);
     const r = await api("validate", req);
     setItem("result", JSON.stringify(r, null, 2), r.result || (r.valid ? "VALID" : "INVALID"));
     const base = await scopeOnlyFailure(req, r);
@@ -609,6 +611,11 @@ $("v-run").addEventListener("click", async () => {
         + `do not allow ${req.action} on ${requestLabel(req)}.`));
     } else {
       parts.push(banner("bad", "INVALID", `Stopped at the ${r.stage} step: ${r.error_type}: ${r.error}`));
+      if (r.error_type === "TokenRevalidationRequiredError" && !req.min_reval.trim()) {
+        parts.push(listBlock("Why", ["The token carries moqt-reval, and a validator that can't revalidate must "
+          + "reject it. Set “Shortest moqt-reval honoured” to the relay's minimum (moqx: 10 s by default) "
+          + "to check the token as that relay does."], "warned"));
+      }
     }
     if (base) {
       parts.push(markedBlock("Checks", [
@@ -643,14 +650,14 @@ $("v-run").addEventListener("click", async () => {
 // --------------------------------------------------------------------------- links
 // Another page can open this one ready to validate a token by putting the
 // inputs in the URL fragment, e.g.
-//   #validate&token=0oRM…&key=<PEM>&iss=…&aud=…&action=PUBLISH&namespace=live/x&track=video&run=1
+//   #validate&token=0oRM…&key=<PEM>&iss=…&aud=…&action=PUBLISH&namespace=live/x&track=video&min_reval=10&run=1
 // Values are URL-encoded; iss and aud may hold several lines. The fragment is
 // never sent to the server, and it is cleared from the address bar once read
 // so the token does not linger in history.
 (function prefillValidate() {
   const params = new URLSearchParams(location.hash.slice(1));
   if (!params.has("validate")) return;
-  for (const name of ["token", "key", "iss", "aud", "namespace", "track", "now"]) {
+  for (const name of ["token", "key", "iss", "aud", "namespace", "track", "now", "min_reval"]) {
     if (params.has(name)) $("v-" + name).value = params.get(name);
   }
   const action = (params.get("action") || "").toUpperCase();
